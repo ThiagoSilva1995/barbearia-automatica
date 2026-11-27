@@ -1,4 +1,6 @@
 import urllib.parse
+import logging
+from app.services.resultado_whatsapp import EstadoEnvioWhatsApp, ResultadoEnvioWhatsApp
 import httpx
 from app.models.cliente import Cliente
 
@@ -9,56 +11,56 @@ from app.models.cliente import Cliente
 
 import os
 
-API_KEY = os.getenv("EVOLUTION_API_KEY", "sua_chave_secreta_123")
-EVOLUTION_API_URL = os.getenv("EVOLUTION_API_URL", "https://barbearia-whatsapp.fly.dev")
-INSTANCE_NAME = os.getenv("INSTANCE_NAME", "Barbearia_Dev")
+API_KEY = os.getenv("EVOLUTION_API_KEY", "iOS8d66fEr6Ou2M8nhJZRz6SKAmOGQkF")
+EVOLUTION_API_URL = os.getenv("EVOLUTION_API_URL", "http://evolution_api:8080")
+INSTANCE_NAME = os.getenv("EVOLUTION_INSTANCE_NAME", os.getenv("INSTANCE_NAME", "Barbearia_Dev"))
 
 
-async def enviar_mensagem_automatica(telefone: str, mensagem: str) -> bool:
-    """Envia mensagem via Evolution API v1.8.0."""
-    # Limpa e formata o telefone
+async def enviar_mensagem_detalhada(telefone: str, mensagem: str) -> ResultadoEnvioWhatsApp:
+    """Classifica a resposta sem registrar destinatário, texto, corpo ou credenciais."""
     tel_limpo = "".join(filter(str.isdigit, telefone))
     if not tel_limpo.startswith("55"):
         tel_limpo = "55" + tel_limpo.lstrip("0")
-
-    # Payload no formato CORRETO para Evolution API v1.8.0
-    payload = {
-        "number": tel_limpo,
-        "textMessage": {"text": mensagem},  # ✅ CORRETO!
-        "presence": "composing",
-    }
-
+    payload = {"number": tel_limpo, "textMessage": {"text": mensagem},
+               "options": {"presence": "composing"}}
     headers = {"apikey": API_KEY, "Content-Type": "application/json"}
-
+    resultado = None
     try:
-        # Aumenta timeout para 30 segundos (API pode ser lenta)
         async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                f"{EVOLUTION_API_URL}/message/sendText/{INSTANCE_NAME}",
-                json=payload,
-                headers=headers,
-            )
-
-            # Log detalhado para debug
-            print(f"📤 Enviando para {tel_limpo}: Status {response.status_code}")
-            print(f"📦 Resposta: {response.text[:200]}")
-
-            if response.status_code in [200, 201, 202]:
-                print(f"✅ [AUTO] Mensagem enviada para {telefone}")
-                return True
+            try:
+                response = await client.post(
+                    f"{EVOLUTION_API_URL}/message/sendText/{INSTANCE_NAME}",
+                    json=payload, headers=headers)
+            except (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError) as error:
+                codigo = ('connect_timeout' if isinstance(error, httpx.ConnectTimeout)
+                          else 'pool_timeout' if isinstance(error, httpx.PoolTimeout) else 'conexao')
+                resultado = ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.NAO_ENVIADO, codigo, retentativa_segura=True)
+            except httpx.TransportError:
+                resultado = ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.INCERTO, 'transporte_incerto')
+            except Exception:
+                resultado = ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.INCERTO, 'erro_inesperado')
             else:
-                print(f"❌ [ERRO API] {response.status_code}: {response.text}")
-                return False
+                if response.status_code in (200, 201, 202):
+                    resultado = ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.ACEITO, status_http=response.status_code)
+                elif 400 <= response.status_code < 500:
+                    resultado = ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.REJEITADO, 'resposta_http', response.status_code)
+                else:
+                    # Erro do servidor pode ocorrer depois de encaminhar a mensagem.
+                    resultado = ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.INCERTO, 'resposta_http', response.status_code)
+    except Exception:
+        # Falha no contexto/encerramento não torna seguro repetir o POST.
+        # Havendo resposta já classificada, conservar seu resultado conhecido.
+        if resultado is None:
+            resultado = ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.INCERTO, 'erro_inesperado')
+    logging.getLogger(__name__).info(
+        'WhatsApp: resultado=%s status_http=%s codigo=%s',
+        resultado.estado.value, resultado.status_http, resultado.codigo_erro)
+    return resultado
 
-    except httpx.ConnectError as e:
-        print(f"❌ [ERRO CONEXÃO] Não foi possível conectar à Evolution API: {e}")
-        return False
-    except httpx.TimeoutException as e:
-        print(f"❌ [ERRO TIMEOUT] A API demorou demais para responder: {e}")
-        return False
-    except Exception as e:
-        print(f"❌ [ERRO DESCONHECIDO] {type(e).__name__}: {e}")
-        return False
+
+async def enviar_mensagem_automatica(telefone: str, mensagem: str) -> bool:
+    """Mantém o contrato bool: True somente para HTTP 200, 201 ou 202."""
+    return (await enviar_mensagem_detalhada(telefone, mensagem)).aceito
 
 
 def gerar_link_whatsapp(telefone: str, mensagem: str) -> str:
@@ -86,9 +88,12 @@ def gerar_mensagem_aniversario(
 
 # --- FUNÇÃO QUE ESTAVA FALTANDO ---
 async def enviar_parabens_aniversariantes(
-    db, aniversariantes, texto_personalizado=None
+    db, aniversariantes, texto_personalizado=None, *, envios_duraveis=None
 ):
-    """Envia parabéns para a lista de aniversariantes."""
+    """Envia parabéns; o adaptador opcional apenas registra na transação atual."""
+    if envios_duraveis is not None:
+        return await envios_duraveis.listar_aniversarios_painel(
+            db, aniversariantes, texto_personalizado=texto_personalizado)
     resultados = []
     for cliente in aniversariantes:
         msg = gerar_mensagem_aniversario(cliente, texto_personalizado)

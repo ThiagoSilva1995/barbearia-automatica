@@ -50,9 +50,12 @@
                     <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                         <i class="far fa-calendar-alt text-slate-400"></i>
                     </div>
-                    <input type="date" name="data_nascimento" required autocomplete="bday"
+                    <input type="date" name="data_nascimento" value="{{ data_nascimento | default('', true) }}" required autocomplete="bday"
                         class="input-modern w-full pl-10 pr-4 focus:ring-2 focus:ring-blue-500/20 [color-scheme:light]">
                 </div>
+                {% if ano_nascimento %}
+                <p class="text-xs text-slate-500 ml-1">Ano informado: {{ ano_nascimento }}. Complete a data de nascimento.</p>
+                {% endif %}
             </div>
 
             <!-- Botão de Ação -->

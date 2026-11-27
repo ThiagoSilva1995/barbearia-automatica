@@ -3,26 +3,35 @@
 {% block title %}Editar Agendamento{% endblock %}
 
 {% block content %}
-<div class="max-w-2xl mx-auto">
-    <div class="mb-6 flex justify-between items-center">
-        <h1 class="text-3xl font-bold text-gray-800">✏️ Editar Agendamento</h1>
-        <a href="/agendamentos" class="text-gray-600 hover:text-gray-900 underline">Cancelar e Voltar</a>
+<div class="mx-auto max-w-3xl">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 sm:mb-5">
+        <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Editar agendamento</h1>
+        <a href="{{ url_retorno|default('/agendamentos', true) }}" class="inline-flex min-h-[44px] items-center gap-2 rounded-lg text-sm font-medium text-slate-700 hover:text-blue-800 hover:underline focus-visible:outline-blue-700">
+            <i class="fas fa-arrow-left" aria-hidden="true"></i> Voltar à agenda
+        </a>
     </div>
 
     {% if request.query_params.get('erro') %}
-    <div class="mb-6 p-4 rounded-lg bg-red-50 border-l-4 border-red-500 text-red-800">
-        <i class="fas fa-exclamation-circle mr-2"></i> Erro: {{ request.query_params.get('erro') }}
+    <div role="alert" class="mb-4 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 p-4 text-red-900">
+        <i class="fas fa-exclamation-circle mt-0.5 shrink-0" aria-hidden="true"></i>
+        <p class="min-w-0 break-words text-sm">{{ request.query_params.get('erro')|e }}</p>
     </div>
     {% endif %}
 
-    <div class="bg-white p-8 rounded-lg shadow-md">
-        <form action="/editar-agendamento/{{ agendamento.id }}" method="POST" class="space-y-6">
+    <form action="/editar-agendamento/{{ agendamento.id }}" method="POST" class="space-y-4">
+        {% if retorno_data %}
+        <input type="hidden" name="retorno_data" value="{{ retorno_data }}">
+        {% endif %}
+        {% if retorno_barbeiro %}
+        <input type="hidden" name="retorno_barbeiro" value="{{ retorno_barbeiro }}">
+        {% endif %}
+        <div class="grid gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2">
 
             <!-- Cliente -->
-            <div>
-                <label class="block text-sm font-medium text-gray-700 mb-1">Cliente</label>
-                <select name="cliente" required
-                    class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+            <div class="min-w-0">
+                <label for="edicao-admin-cliente" class="mb-2 block text-sm font-semibold text-slate-900">Cliente</label>
+                <select id="edicao-admin-cliente" name="cliente" required
+                    class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                     {% for cliente in clientes %}
                     <option value="{{ cliente.id }}" {% if cliente.id==agendamento.cliente_id %}selected{% endif %}>
                         {{ cliente.nome }}
@@ -32,10 +41,10 @@
             </div>
 
             <!-- Barbeiro -->
-            <div>
-                <label class="block text-sm font-medium text-gray-700 mb-1">Barbeiro</label>
-                <select name="barbeiro" required
-                    class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
+            <div class="min-w-0">
+                <label for="edicao-admin-barbeiro" class="mb-2 block text-sm font-semibold text-slate-900">Barbeiro</label>
+                <select id="edicao-admin-barbeiro" name="barbeiro" required
+                    class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                     {% for barbeiro in barbeiros %}
                     <option value="{{ barbeiro.id }}" {% if barbeiro.id==agendamento.barbeiro_id %}selected{% endif %}>
                         {{ barbeiro.nome }}
@@ -43,60 +52,46 @@
                     {% endfor %}
                 </select>
             </div>
+        </div>
 
-            <!-- Data e Hora -->
-            <div class="grid grid-cols-2 gap-4">
-                <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-1">Data</label>
-                    <input type="date" name="data" required value="{{ agendamento.data.strftime('%Y-%m-%d') }}"
-                        class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-                </div>
-                <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-1">Hora</label>
-                    <select name="hora" required
-                        class="w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-                        {% set hora_atual = agendamento.hora.strftime('%H:%M') %}
-                        {% for hora_fmt in horarios_disponiveis %}
-                        <option value="{{ hora_fmt }}" {% if hora_fmt==hora_atual %}selected{% endif %}>
-                            {{ hora_fmt }}
-                        </option>
-                        {% endfor %}
-                        {# Garante que o horário atual apareça mesmo se estiver fora do turno configurado #}
-                        {% if hora_atual not in horarios_disponiveis %}
-                        <option value="{{ hora_atual }}" selected>{{ hora_atual }} (Atual)</option>
-                        {% endif %}
-                    </select>
-                </div>
+        <div class="grid gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2">
+            <div class="min-w-0">
+                <label for="edicao-admin-data" class="mb-2 block text-sm font-semibold text-slate-900">Data</label>
+                <input type="date" id="edicao-admin-data" name="data" required value="{{ agendamento.data.strftime('%Y-%m-%d') }}"
+                    class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
             </div>
+        </div>
 
-            <!-- Serviços -->
-            <div>
-                <label class="block text-sm font-medium text-gray-700 mb-2">Serviços</label>
-                <div class="border rounded-lg p-4 bg-gray-50 space-y-2 max-h-60 overflow-y-auto">
-                    {% for servico in servicos %}
-                    <label class="flex items-center space-x-3 cursor-pointer hover:bg-white p-2 rounded transition">
-                        <input type="checkbox" name="servico" value="{{ servico.id }}"
-                            class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500" {% if servico.id in
-                            servicos_atuais_ids %}checked{% endif %}>
-                        <span class="text-gray-700 flex-1">{{ servico.nome }}</span>
-                        <span class="font-bold text-gray-900">R$ {{ "%.2f"|format(servico.preco) }}</span>
-                    </label>
-                    {% endfor %}
-                </div>
+        <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="mb-3 text-lg font-semibold text-slate-900">Serviços</h2>
+            <div class="grid max-h-60 gap-2 overflow-y-auto p-1 sm:grid-cols-2">
+                {% for servico in servicos %}
+                <label class="flex min-h-[48px] min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 hover:border-blue-400 has-[:checked]:border-blue-500 has-[:checked]:bg-blue-50">
+                    <input type="checkbox" name="servico" value="{{ servico.id }}"
+                        class="h-5 w-5 shrink-0 cursor-pointer accent-blue-700 focus-visible:outline-blue-700" {% if servico.id in
+                        servicos_atuais_ids %}checked{% endif %}>
+                    <span class="min-w-0 flex-1 break-words text-sm font-medium text-slate-800">{{ servico.nome }}</span>
+                    <span class="shrink-0 whitespace-nowrap text-sm font-semibold tabular-nums text-slate-900">R$ {{ "%.2f"|format(servico.preco)|replace('.', ',') }}</span>
+                </label>
+                {% endfor %}
             </div>
+        </div>
 
-            <!-- Botões -->
-            <div class="pt-4 flex gap-4">
-                <button type="submit"
-                    class="flex-1 bg-blue-600 text-white font-bold py-3 px-4 rounded-lg hover:bg-blue-700 transition shadow-md">
-                    💾 Salvar Alterações
-                </button>
-                <a href="/agendamentos"
-                    class="flex-1 text-center bg-gray-200 text-gray-700 font-bold py-3 px-4 rounded-lg hover:bg-gray-300 transition">
-                    Cancelar
-                </a>
-            </div>
-        </form>
-    </div>
+        {% with prefixo_grade = 'edicao-admin', agendamento_grade = agendamento %}
+            {% include 'agendamentos/grade_horarios_admin.html' %}
+        {% endwith %}
+
+        <div class="grid gap-2 sm:flex sm:justify-end">
+            <button type="submit" disabled
+                class="flex min-h-[48px] items-center justify-center rounded-xl bg-blue-700 px-4 py-2 text-base font-semibold text-white hover:bg-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-600">
+                Salvar alterações
+            </button>
+            <a href="{{ url_retorno|default('/agendamentos', true) }}"
+                class="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2 text-base font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-blue-700">
+                Cancelar
+            </a>
+        </div>
+    </form>
 </div>
+<script src="/static/js/horarios_admin.js" defer></script>
 {% endblock %}

@@ -1,11 +1,14 @@
-from fastapi import APIRouter, Request, Depends, status
+from fastapi import APIRouter, Request, Depends, status, Query, Form
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal, Optional
+from urllib.parse import urlencode
 from sqlalchemy import select
 from app.database import get_db
+from app.core.auth import has_management_access
 from app.models import Cliente, Barbeiro, Servico, Produto
 from app.services import admin_service
 from app.utils.formatters import format_name
@@ -64,14 +67,21 @@ async def cadastrar_cliente_action(request: Request, db: AsyncSession = Depends(
         return RedirectResponse(url=f"/cadastrar-cliente?erro={str(e)}", status_code=303)
 
 
+def _url_lista_clientes(q, pagina, **avisos):
+    return "/lista-clientes?" + urlencode({"q": q.strip(), "pagina": pagina, **avisos})
+
+
 @router.get("/lista-clientes", response_class=HTMLResponse)
-async def listar_clientes(request: Request, db: AsyncSession = Depends(get_db)):
-    clientes_com_visitas = await admin_service.get_clientes_com_visitas(db)
+async def listar_clientes(
+    request: Request, db: AsyncSession = Depends(get_db),
+    q: str = Query("", max_length=200), pagina: int = Query(1, ge=1),
+):
+    contexto = await admin_service.get_pagina_clientes_com_visitas(db, q=q, pagina=pagina)
     return templates.TemplateResponse(
         "clientes/lista_clientes.html",
         {
             "request": request,
-            "clientes": clientes_com_visitas,
+            **contexto,
             "msg": request.query_params.get("msg"),
             "erro": request.query_params.get("erro"),
         },
@@ -80,27 +90,37 @@ async def listar_clientes(request: Request, db: AsyncSession = Depends(get_db)):
 
 @router.get("/editar-cliente/{cliente_id}", response_class=HTMLResponse)
 async def editar_cliente_form(
-    cliente_id: int, request: Request, db: AsyncSession = Depends(get_db)
+    cliente_id: int, request: Request, db: AsyncSession = Depends(get_db),
+    origem: Optional[Literal["lista"]] = Query(None),
+    q: str = Query("", max_length=200), pagina: int = Query(1, ge=1),
 ):
+    q = q.strip()
     stmt = select(Cliente).where(Cliente.id == cliente_id)
     result = await db.execute(stmt)
     cliente = result.scalars().first()
     if not cliente:
-        return RedirectResponse(url="/lista-clientes?erro=Cliente+não+encontrado", status_code=303)
+        destino = (_url_lista_clientes(q, pagina, erro="Cliente não encontrado") if origem == "lista"
+                   else "/lista-clientes?erro=Cliente+não+encontrado")
+        return RedirectResponse(url=destino, status_code=303)
     return templates.TemplateResponse(
         "clientes/editar_cliente.html",
         {
             "request": request,
             "cliente": cliente,
             "erro": request.query_params.get("erro"),
+            "origem": origem, "q": q, "pagina": pagina,
+            "url_retorno": _url_lista_clientes(q, pagina) if origem == "lista" else "/cadastrar-cliente",
         },
     )
 
 
 @router.post("/editar-cliente/{cliente_id}")
 async def editar_cliente_action(
-    cliente_id: int, request: Request, db: AsyncSession = Depends(get_db)
+    cliente_id: int, request: Request, db: AsyncSession = Depends(get_db),
+    origem: Optional[Literal["lista"]] = Form(None),
+    q: str = Form("", max_length=200), pagina: int = Form(1, ge=1),
 ):
+    q = q.strip()
     form_data = await request.form()
     try:
         await admin_service.atualizar_cliente(
@@ -110,10 +130,15 @@ async def editar_cliente_action(
             form_data["telefone"],
             datetime.strptime(form_data["data_nascimento"], "%Y-%m-%d").date(),
         )
-        return RedirectResponse(
-            url="/cadastrar-cliente?msg=Cliente+atualizado+com+sucesso", status_code=303
-        )
+        destino = (_url_lista_clientes(q, pagina, msg="Cliente atualizado com sucesso") if origem == "lista"
+                   else "/cadastrar-cliente?msg=Cliente+atualizado+com+sucesso")
+        return RedirectResponse(url=destino, status_code=303)
     except Exception as e:
+        await db.rollback()
+        if origem == "lista":
+            parametros = urlencode({"origem": "lista", "q": q, "pagina": pagina,
+                "erro": "Não foi possível atualizar o cliente. Verifique os dados e tente novamente."})
+            return RedirectResponse(url=f"/editar-cliente/{cliente_id}?" + parametros, status_code=303)
         return RedirectResponse(url=f"/editar-cliente/{cliente_id}?erro={str(e)}", status_code=303)
 
 
@@ -140,7 +165,7 @@ async def excluir_cliente(cliente_id: int, request: Request, db: AsyncSession = 
 
 @router.get("/servicos", response_class=HTMLResponse)
 async def listar_servicos(request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+restrito", status_code=303)
 
     result = await db.execute(select(Servico).order_by(Servico.nome))
@@ -167,7 +192,7 @@ async def listar_servicos(request: Request, db: AsyncSession = Depends(get_db)):
 
 @router.post("/servicos")
 async def criar_ou_editar_servico(request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+negado", status_code=303)
 
     form_data = await request.form()
@@ -212,11 +237,14 @@ async def criar_ou_editar_servico(request: Request, db: AsyncSession = Depends(g
 @router.get("/excluir-servico/{servico_id}")
 async def excluir_servico(servico_id: int, request: Request, db: AsyncSession = Depends(get_db)):
     """Exclui um serviço"""
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+negado", status_code=303)
 
     try:
         stmt = select(Servico).where(Servico.id == servico_id)
+        if db.get_bind().dialect.name == 'postgresql':
+            # Bloquear catálogo antes de remover associações, como o pagamento.
+            stmt = stmt.with_for_update()
         res = await db.execute(stmt)
         servico = res.scalars().first()
         if servico:
@@ -225,6 +253,7 @@ async def excluir_servico(servico_id: int, request: Request, db: AsyncSession = 
             return RedirectResponse(url="/servicos?msg=excluido", status_code=303)
         return RedirectResponse(url="/servicos?erro=Não+encontrado", status_code=303)
     except Exception as e:
+        await db.rollback()
         if "foreign key" in str(e).lower():
             return RedirectResponse(url="/servicos?erro=Em+uso+em+agendamentos", status_code=303)
         return RedirectResponse(url=f"/servicos?erro={str(e)}", status_code=303)
@@ -237,7 +266,7 @@ async def excluir_servico(servico_id: int, request: Request, db: AsyncSession = 
 
 @router.get("/produtos", response_class=HTMLResponse)
 async def listar_produtos(request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+restrito", status_code=303)
 
     result = await db.execute(select(Produto).order_by(Produto.nome))
@@ -253,7 +282,7 @@ async def listar_produtos(request: Request, db: AsyncSession = Depends(get_db)):
 
 @router.post("/produtos")
 async def criar_produto(request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+negado", status_code=303)
 
     form_data = await request.form()
@@ -276,11 +305,15 @@ async def criar_produto(request: Request, db: AsyncSession = Depends(get_db)):
 
 @router.get("/excluir-produto/{produto_id}")
 async def excluir_produto(produto_id: int, request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+negado", status_code=303)
 
     try:
         stmt = select(Produto).where(Produto.id == produto_id)
+        if (getattr(request.app.state, 'registro_financeiro', None) is not None
+                and db.get_bind().dialect.name == 'postgresql'):
+            # Bloquear catálogo antes de remover associações, como o pagamento.
+            stmt = stmt.with_for_update()
         res = await db.execute(stmt)
         produto = res.scalars().first()
         if produto:
@@ -289,6 +322,7 @@ async def excluir_produto(produto_id: int, request: Request, db: AsyncSession = 
             return RedirectResponse(url="/produtos?msg=excluido", status_code=303)
         return RedirectResponse(url="/produtos?erro=Não+encontrado", status_code=303)
     except Exception as e:
+        await db.rollback()
         return RedirectResponse(url=f"/produtos?erro={str(e)}", status_code=303)
 
 
@@ -299,7 +333,7 @@ async def excluir_produto(produto_id: int, request: Request, db: AsyncSession = 
 
 @router.get("/cadastrar-barbeiro", response_class=HTMLResponse)
 async def listar_barbeiros(request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(
             url="/login?erro=Acesso+restrito+apenas+para+Administradores",
             status_code=303,
@@ -322,7 +356,7 @@ async def listar_barbeiros(request: Request, db: AsyncSession = Depends(get_db))
 
 @router.post("/cadastrar-barbeiro/salvar")
 async def salvar_barbeiro(request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+negado", status_code=303)
 
     form = await request.form()
@@ -360,7 +394,7 @@ async def salvar_barbeiro(request: Request, db: AsyncSession = Depends(get_db)):
 
 @router.get("/remover-barbeiro/{barbeiro_id}")
 async def remover_barbeiro(barbeiro_id: int, request: Request, db: AsyncSession = Depends(get_db)):
-    if request.session.get("user_role") != "admin":
+    if not has_management_access(request):
         return RedirectResponse(url="/login?erro=Acesso+negado", status_code=303)
 
     stmt = select(Barbeiro).where(Barbeiro.id == barbeiro_id)

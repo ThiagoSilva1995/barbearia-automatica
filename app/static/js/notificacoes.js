@@ -28,7 +28,11 @@ document.addEventListener('DOMContentLoaded', function() {
     console.log('🔔 Sistema de Notificações Inicializado');
     
     // Carregar preferência de som do localStorage
-    somMutado = localStorage.getItem('notificacao_som_mutado') === 'true';
+    try {
+        somMutado = localStorage.getItem('notificacao_som_mutado') === 'true';
+    } catch {
+        // A preferência padrão continua disponível se o navegador bloquear o armazenamento.
+    }
     atualizarBotaoSom();
     
     // Inicializar Web Audio API
@@ -69,19 +73,50 @@ function pararPolling() {
 /**
  * Verifica se há novas notificações não lidas
  */
+async function solicitarAcaoNotificacao(url, options) {
+    const response = await fetch(url, options);
+    let data;
+    try {
+        data = await response.json();
+    } catch {
+        throw new Error('Resposta inválida ao atualizar notificações.');
+    }
+    if (!response.ok || !data || data.sucesso !== true) {
+        throw new Error('Não foi possível atualizar as notificações.');
+    }
+    return data;
+}
+
+function mostrarErroNotificacao() {
+    let feedback = document.getElementById('notificacoes-feedback');
+    if (!feedback) {
+        const dropdown = document.getElementById('notificacoes-dropdown');
+        if (!dropdown) return;
+        feedback = document.createElement('p');
+        feedback.id = 'notificacoes-feedback';
+        dropdown.prepend(feedback);
+    }
+    feedback.className = 'rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800';
+    feedback.setAttribute('role', 'alert');
+    feedback.textContent = 'Não foi possível concluir. Atualize a página e tente novamente.';
+    feedback.hidden = false;
+}
+
+function limparErroNotificacao() {
+    const feedback = document.getElementById('notificacoes-feedback');
+    if (feedback) {
+        feedback.textContent = '';
+        feedback.hidden = true;
+    }
+}
+
 async function verificarNovasNotificacoes() {
     try {
-        const response = await fetch('/notificacoes/api/notificacoes/nao-lidas');
-        const data = await response.json();
-        
-        if (data.sucesso) {
-            atualizarBadge(data.count);
-            
-            // Se há notificações não lidas, buscar detalhes
-            if (data.count > 0) {
-                await buscarNotificacoesDetalhes();
-            }
-        }
+        const data = await solicitarAcaoNotificacao('/notificacoes/api/notificacoes/nao-lidas');
+        if (!Number.isInteger(data.count) || data.count < 0) throw new Error('Contador inválido.');
+        atualizarBadge(data.count);
+        if (data.count > 0) await buscarNotificacoesDetalhes();
+        else atualizarDropdown([]);
     } catch (error) {
         console.error('❌ Erro ao verificar notificações:', error);
     }
@@ -92,25 +127,15 @@ async function verificarNovasNotificacoes() {
  */
 async function buscarNotificacoesDetalhes() {
     try {
-        const response = await fetch(`/notificacoes/api/notificacoes?limite=${CONFIG.MAX_NOTIFICACOES_DROPDOWN}&apenas_nao_lidas=true`);
-        const data = await response.json();
-        
-        if (data.sucesso && data.notificacoes.length > 0) {
-            // Verificar se há notificações realmente novas
-            const notificacoesNovas = data.notificacoes.filter(n => n.id > ultimoIdNotificacao);
-            
-            if (notificacoesNovas.length > 0) {
-                // Atualizar último ID
-                ultimoIdNotificacao = Math.max(...notificacoesNovas.map(n => n.id));
-                
-                // Tocar som e animar
-                tocarSom();
-                animarSino();
-                
-                // Atualizar dropdown
-                atualizarDropdown(data.notificacoes);
-            }
+        const data = await solicitarAcaoNotificacao(`/notificacoes/api/notificacoes?limite=${CONFIG.MAX_NOTIFICACOES_DROPDOWN}&apenas_nao_lidas=true`);
+        if (!Array.isArray(data.notificacoes)) throw new Error('Lista inválida.');
+        const novas = data.notificacoes.filter(n => Number(n.id) > ultimoIdNotificacao);
+        if (novas.length > 0) {
+            ultimoIdNotificacao = Math.max(...novas.map(n => Number(n.id)));
+            tocarSom();
+            animarSino();
         }
+        atualizarDropdown(data.notificacoes);
     } catch (error) {
         console.error('❌ Erro ao buscar detalhes das notificações:', error);
     }
@@ -186,56 +211,56 @@ function animarSino() {
 function atualizarDropdown(notificacoes) {
     const dropdown = document.getElementById('notificacoes-dropdown');
     if (!dropdown) return;
-    
-    if (notificacoes.length === 0) {
-        dropdown.innerHTML = `
-            <div class="dropdown-header">
-                <h4>🔔 Notificações</h4>
-            </div>
-            <div class="dropdown-body">
-                <p class="text-muted text-center py-3">Nenhuma notificação</p>
-            </div>
-        `;
-        return;
+    const body = dropdown.querySelector('.dropdown-body');
+    const marcarTodas = document.getElementById('notificacoes-marcar-todas');
+    if (!body || !marcarTodas) return;
+    dropdown.querySelector('#notificacoes-feedback')?.remove();
+
+    const criarElemento = (tag, classe, texto) => {
+        const elemento = document.createElement(tag);
+        elemento.className = classe;
+        if (texto !== undefined) elemento.textContent = texto;
+        return elemento;
+    };
+
+    const validas = notificacoes.filter(n => Number.isSafeInteger(Number(n.id)) && Number(n.id) > 0);
+    const marcarTodasComFoco = document.activeElement === marcarTodas;
+    marcarTodas.hidden = validas.length === 0;
+
+    const itens = validas.map(n => {
+        const id = Number(n.id);
+        const link = obterLinkSeguro(n.link);
+        const item = criarElemento('button', 'notificacao-item' + (n.lida ? '' : ' nao-lida'));
+        item.type = 'button';
+        item.dataset.id = String(id);
+        item.dataset.link = link;
+        item.addEventListener('click', () => clicarNotificacao(id, link));
+
+        const icone = criarElemento('span', 'notificacao-icone', n.icone ?? '');
+        icone.setAttribute('aria-hidden', 'true');
+        icone.style.backgroundColor = getCorHex(n.cor);
+        const conteudo = criarElemento('span', 'notificacao-conteudo');
+        conteudo.append(
+            criarElemento('span', 'notificacao-titulo', n.titulo ?? ''),
+            criarElemento('span', 'notificacao-tempo', calcularTempoRelativo(n.criada_em))
+        );
+        item.append(icone, conteudo);
+        return item;
+    });
+    const novosItens = itens.length
+        ? itens
+        : [criarElemento('p', 'text-muted text-center py-3', 'Nenhuma notificação')];
+    if (novosItens.length === body.children.length
+        && novosItens.every((item, indice) => item.isEqualNode(body.children[indice]))) return;
+
+    const itemComFoco = document.activeElement?.closest('.notificacao-item');
+    body.replaceChildren(...novosItens);
+    if (itemComFoco || (marcarTodasComFoco && marcarTodas.hidden)) {
+        const mesmoAviso = itens.find(item => item.dataset.id === itemComFoco?.dataset.id);
+        (mesmoAviso || document.getElementById('sino-notificacao'))?.focus({ preventScroll: true });
     }
-    
-    const notificacoesHTML = notificacoes.map(n => {
-        const tempoRelativo = calcularTempoRelativo(n.criada_em);
-        const link = n.link || '#';
-        
-        return `
-            <div class="notificacao-item ${n.lida ? '' : 'nao-lida'}" 
-                 data-id="${n.id}" 
-                 data-link="${link}"
-                 onclick="clicarNotificacao(${n.id}, '${link}')">
-                <div class="notificacao-icone" style="background-color: ${getCorHex(n.cor)}">
-                    ${n.icone}
-                </div>
-                <div class="notificacao-conteudo">
-                    <div class="notificacao-titulo">${n.titulo}</div>
-                    <div class="notificacao-tempo">${tempoRelativo}</div>
-                </div>
-            </div>
-        `;
-    }).join('');
-    
-    dropdown.innerHTML = `
-        <div class="dropdown-header">
-            <h4>🔔 Notificações</h4>
-            <button class="btn btn-sm btn-link" onclick="marcarTodasComoLidas()">
-                Marcar todas como lidas
-            </button>
-        </div>
-        <div class="dropdown-body">
-            ${notificacoesHTML}
-        </div>
-        <div class="dropdown-footer">
-            <a href="/notificacoes" class="btn btn-link btn-sm">
-                Ver todas as notificações →
-            </a>
-        </div>
-    `;
 }
+
 
 /**
  * Calcula tempo relativo (ex: "há 5 minutos")
@@ -269,19 +294,34 @@ function getCorHex(cor) {
 /**
  * Clique em uma notificação
  */
-async function clicarNotificacao(id, link) {
+function obterLinkSeguro(link) {
+    if (typeof link !== 'string' || !link || link === '#') return '#';
     try {
-        // Marcar como lida
-        await fetch(`/notificacoes/api/notificacoes/${id}/ler`, {
-            method: 'POST'
-        });
-        
-        // Redirecionar
-        if (link && link !== '#') {
-            window.location.href = link;
-        }
+        const destino = new URL(link, window.location.origin);
+        if (!['http:', 'https:'].includes(destino.protocol) ||
+            destino.origin !== window.location.origin ||
+            destino.pathname.startsWith('//')) return '#';
+        return destino.pathname + destino.search + destino.hash;
+    } catch {
+        return '#';
+    }
+}
+
+
+async function clicarNotificacao(id, link) {
+    id = Number(id);
+    if (!Number.isSafeInteger(id) || id <= 0) return false;
+    const linkSeguro = obterLinkSeguro(link);
+    try {
+        await solicitarAcaoNotificacao(`/notificacoes/api/notificacoes/${id}/ler`, { method: 'POST' });
+        limparErroNotificacao();
+        document.dispatchEvent(new CustomEvent('notificacoes-lidas', { detail: { id } }));
+        if (linkSeguro !== '#') window.location.href = linkSeguro;
+        return true;
     } catch (error) {
         console.error('❌ Erro ao clicar na notificação:', error);
+        mostrarErroNotificacao();
+        return false;
     }
 }
 
@@ -290,24 +330,17 @@ async function clicarNotificacao(id, link) {
  */
 async function marcarTodasComoLidas() {
     try {
-        await fetch('/notificacoes/api/notificacoes/ler-todas', {
-            method: 'POST'
-        });
-        
-        // Atualizar badge
+        await solicitarAcaoNotificacao('/notificacoes/api/notificacoes/ler-todas', { method: 'POST' });
         atualizarBadge(0);
-        
-        // Atualizar dropdown
         const dropdown = document.getElementById('notificacoes-dropdown');
-        if (dropdown) {
-            dropdown.querySelectorAll('.notificacao-item').forEach(item => {
-                item.classList.remove('nao-lida');
-            });
-        }
-        
-        console.log('✅ Todas as notificações marcadas como lidas');
+        if (dropdown) dropdown.querySelectorAll('.notificacao-item').forEach(item => item.classList.remove('nao-lida'));
+        limparErroNotificacao();
+        document.dispatchEvent(new CustomEvent('notificacoes-lidas', { detail: { todas: true } }));
+        return true;
     } catch (error) {
         console.error('❌ Erro ao marcar todas como lidas:', error);
+        mostrarErroNotificacao();
+        return false;
     }
 }
 
@@ -316,8 +349,13 @@ async function marcarTodasComoLidas() {
  */
 function toggleSom() {
     somMutado = !somMutado;
-    localStorage.setItem('notificacao_som_mutado', somMutado);
+    try {
+        localStorage.setItem('notificacao_som_mutado', String(somMutado));
+    } catch {
+        // Ainda é possível ligar ou desligar o som nesta página.
+    }
     atualizarBotaoSom();
+    liberarSom();
     
     console.log(somMutado ? '🔇 Som mutado' : '🔊 Som ativado');
 }
@@ -328,13 +366,16 @@ function toggleSom() {
 function atualizarBotaoSom() {
     const botao = document.getElementById('btn-toggle-som');
     if (!botao) return;
-    
-    if (somMutado) {
-        botao.innerHTML = '🔇';
-        botao.title = 'Ativar som';
-    } else {
-        botao.innerHTML = '🔊';
-        botao.title = 'Mutar som';
+
+    botao.querySelector('.som-icone').textContent = somMutado ? '🔇' : '🔊';
+    botao.querySelector('.som-estado').textContent = somMutado ? 'Som desligado' : 'Som ligado';
+    botao.setAttribute('aria-pressed', String(!somMutado));
+    botao.title = somMutado ? 'Ligar som' : 'Desligar som';
+}
+
+function liberarSom() {
+    if (!somMutado && audioContext?.state === 'suspended') {
+        audioContext.resume().catch(error => console.warn('Não foi possível ativar o áudio de notificações.', error));
     }
 }
 
@@ -342,25 +383,32 @@ function atualizarBotaoSom() {
  * Configura event listeners
  */
 function configurarEventListeners() {
-    // Toggle do dropdown
+    document.getElementById('btn-toggle-som')?.addEventListener('click', toggleSom);
+    document.getElementById('notificacoes-marcar-todas')?.addEventListener('click', marcarTodasComoLidas);
+
     const sino = document.getElementById('sino-notificacao');
-    if (sino) {
-        sino.addEventListener('click', function(e) {
-            e.stopPropagation();
-            const dropdown = document.getElementById('notificacoes-dropdown');
-            if (dropdown) {
-                dropdown.style.display = dropdown.style.display === 'none' ? 'block' : 'none';
-            }
-        });
-    }
-    
-    // Fechar dropdown ao clicar fora
-    document.addEventListener('click', function(e) {
-        const dropdown = document.getElementById('notificacoes-dropdown');
-        const sino = document.getElementById('sino-notificacao');
-        
-        if (dropdown && sino && !sino.contains(e.target) && !dropdown.contains(e.target)) {
-            dropdown.style.display = 'none';
-        }
+    const dropdown = document.getElementById('notificacoes-dropdown');
+    if (!sino || !dropdown) return;
+
+    const estaDentro = alvo => sino.contains(alvo) || dropdown.contains(alvo);
+    const mostrarDropdown = aberto => {
+        dropdown.style.display = aberto ? 'block' : 'none';
+        sino.setAttribute('aria-expanded', String(aberto));
+    };
+
+    sino.addEventListener('click', () => {
+        liberarSom();
+        mostrarDropdown(dropdown.style.display === 'none');
+    });
+
+    document.addEventListener('click', evento => {
+        if (!estaDentro(evento.target)) mostrarDropdown(false);
+    });
+
+    document.addEventListener('keydown', evento => {
+        if (evento.key !== 'Escape' || dropdown.style.display === 'none' || !estaDentro(evento.target)) return;
+        evento.preventDefault();
+        mostrarDropdown(false);
+        sino.focus();
     });
 }

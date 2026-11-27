@@ -1,0 +1,29 @@
+{% set erro_agendamento = request.query_params.get('erro') %}
+{% if erro_agendamento %}
+<div id="errorModal" data-campo-foco="{{ campo_foco_erro }}"
+    class="mb-4 rounded-2xl border border-red-200 bg-red-50 p-4 text-red-900">
+    <div id="agendamento-erro-mensagem" role="alert" tabindex="-1"
+        class="rounded-lg focus:outline focus:outline-2 focus:outline-offset-4 focus:outline-red-700">
+        <h3 class="flex items-center gap-2 text-sm font-semibold">
+            <i class="fas fa-exclamation-circle" aria-hidden="true"></i> Não foi possível salvar
+        </h3>
+        <p class="mt-1 text-sm [overflow-wrap:anywhere]">{{ erro_agendamento|e }}</p>
+    </div>
+    <button type="button"
+        class="mt-2 inline-flex min-h-[44px] items-center rounded-lg border border-red-300 bg-white px-3 text-sm font-semibold text-red-900 hover:bg-red-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-700">
+        Entendi, vou ajustar
+    </button>
+</div>
+<script>
+    document.addEventListener('DOMContentLoaded', () => {
+        const aviso = document.getElementById('errorModal');
+        const mensagem = document.getElementById('agendamento-erro-mensagem');
+
+        aviso.querySelector('button').addEventListener('click', () => {
+            aviso.hidden = true;
+            document.getElementById(aviso.dataset.campoFoco).focus();
+        });
+        mensagem.focus();
+    }, { once: true });
+</script>
+{% endif %}

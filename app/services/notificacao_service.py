@@ -181,11 +181,16 @@ class NotificacaoService:
         db: AsyncSession,
         limite: int = 50,
         apenas_nao_lidas: bool = False,
-        tipo: str = None
+        tipo: str = None,
+        *, deslocamento: int = 0
     ) -> list:
         """Lista notificações com filtros"""
+        if type(limite) is not int or not 1 <= limite <= 200:
+            raise ValueError("O limite deve estar entre 1 e 200.")
+        if type(deslocamento) is not int or deslocamento < 0:
+            raise ValueError("O deslocamento deve ser inteiro não negativo.")
         try:
-            stmt = select(Notificacao).order_by(Notificacao.criada_em.desc())
+            stmt = select(Notificacao).order_by(Notificacao.criada_em.desc(), Notificacao.id.desc())
             
             if apenas_nao_lidas:
                 stmt = stmt.where(Notificacao.lida == False)
@@ -193,14 +198,44 @@ class NotificacaoService:
             if tipo:
                 stmt = stmt.where(Notificacao.tipo == tipo)
             
-            stmt = stmt.limit(limite)
+            stmt = stmt.limit(limite).offset(deslocamento)
             
             result = await db.execute(stmt)
             return result.scalars().all()
         except Exception as e:
-            logger.error(f"❌ Erro ao listar notificações: {e}")
-            return []
+            logger.error("❌ Erro ao listar notificações")
+            await db.rollback()
+            raise
     
+    @staticmethod
+    async def paginar_notificacoes(db: AsyncSession, *, pagina: int = 1, limite: int = 100,
+                                  apenas_nao_lidas: bool = False, tipo: str = None) -> dict:
+        """Conta o mesmo recorte e retorna página limitada, sem commit/escrita."""
+        if type(pagina) is not int or not 1 <= pagina <= 2147483647:
+            raise ValueError("A página deve estar entre 1 e 2147483647.")
+        if type(limite) is not int or not 1 <= limite <= 200:
+            raise ValueError("O limite deve estar entre 1 e 200.")
+        try:
+            stmt = select(func.count(Notificacao.id))
+            if apenas_nao_lidas:
+                stmt = stmt.where(Notificacao.lida == False)
+            if tipo:
+                stmt = stmt.where(Notificacao.tipo == tipo)
+            total = (await db.execute(stmt)).scalar() or 0
+            total_paginas = max(1, (total + limite - 1) // limite)
+            efetiva = min(pagina, total_paginas)
+            itens = await NotificacaoService.listar_notificacoes(
+                db, limite=limite, apenas_nao_lidas=apenas_nao_lidas, tipo=tipo,
+                deslocamento=(efetiva - 1) * limite)
+            return {"notificacoes": itens, "paginacao": {
+                "pagina": efetiva, "limite": limite, "total": total,
+                "total_paginas": total_paginas, "tem_anterior": efetiva > 1,
+                "tem_proxima": efetiva < total_paginas}}
+        except Exception:
+            logger.error("Erro ao paginar notificações")
+            await db.rollback()
+            raise
+
     @staticmethod
     async def contar_nao_lidas(db: AsyncSession) -> int:
         """Conta notificações não lidas"""
@@ -209,8 +244,9 @@ class NotificacaoService:
             result = await db.execute(stmt)
             return result.scalar() or 0
         except Exception as e:
-            logger.error(f"❌ Erro ao contar notificações não lidas: {e}")
-            return 0
+            logger.error("❌ Erro ao contar notificações não lidas")
+            await db.rollback()
+            raise
     
     @staticmethod
     async def marcar_como_lida(db: AsyncSession, notificacao_id: int) -> bool:
@@ -221,13 +257,13 @@ class NotificacaoService:
                 .where(Notificacao.id == notificacao_id)
                 .values(lida=True, lida_em=func.now())
             )
-            await db.execute(stmt)
+            result = await db.execute(stmt)
             await db.commit()
-            return True
+            return result.rowcount > 0
         except Exception as e:
-            logger.error(f"❌ Erro ao marcar notificação como lida: {e}")
+            logger.error("❌ Erro ao marcar notificação como lida")
             await db.rollback()
-            return False
+            raise
     
     @staticmethod
     async def marcar_todas_como_lidas(db: AsyncSession) -> bool:
@@ -242,29 +278,31 @@ class NotificacaoService:
             await db.commit()
             return True
         except Exception as e:
-            logger.error(f"❌ Erro ao marcar todas como lidas: {e}")
+            logger.error("❌ Erro ao marcar todas como lidas")
             await db.rollback()
-            return False
+            raise
     
     @staticmethod
     async def excluir_notificacao(db: AsyncSession, notificacao_id: int) -> bool:
         """Exclui uma notificação"""
         try:
             stmt = delete(Notificacao).where(Notificacao.id == notificacao_id)
-            await db.execute(stmt)
+            result = await db.execute(stmt)
             await db.commit()
-            return True
+            return result.rowcount > 0
         except Exception as e:
-            logger.error(f"❌ Erro ao excluir notificação: {e}")
+            logger.error("❌ Erro ao excluir notificação")
             await db.rollback()
-            return False
+            raise
     
     @staticmethod
     async def limpar_notificacoes_antigas(db: AsyncSession, dias: int = 30) -> int:
         """Remove notificações com mais de X dias"""
+        if type(dias) is not int or not 1 <= dias <= 3650:
+            raise ValueError("Os dias devem estar entre 1 e 3650.")
         try:
-            from datetime import timedelta
-            data_limite = datetime.now() - timedelta(days=dias)
+            from datetime import timedelta, timezone
+            data_limite = datetime.now(timezone.utc) - timedelta(days=dias)
             
             stmt = delete(Notificacao).where(Notificacao.criada_em < data_limite)
             result = await db.execute(stmt)
@@ -274,6 +312,6 @@ class NotificacaoService:
             logger.info(f"🧹 {quantidade} notificações antigas removidas")
             return quantidade
         except Exception as e:
-            logger.error(f"❌ Erro ao limpar notificações antigas: {e}")
+            logger.error("❌ Erro ao limpar notificações antigas")
             await db.rollback()
-            return 0
+            raise

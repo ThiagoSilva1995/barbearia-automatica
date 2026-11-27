@@ -6,6 +6,7 @@ from typing import List, Tuple, Optional
 
 from app.models.bloqueio import BloqueioHorario
 from app.models import Agendamento
+from app.utils.intervalos_agenda import buscar_ocupacoes_intervalo
 
 tz_br = pytz.timezone("America/Sao_Paulo")
 
@@ -71,119 +72,117 @@ def _verificar_sobreposição(
 # app/utils/horarios.py
 
 
+async def _obter_periodos_funcionamento(db, config, data_alvo: date):
+    """Resolve expediente e exceções da data para consulta e confirmação."""
+    inicio_m = _parse_horario_config(getattr(config, "horario_inicio_manha", None), DEFAULT_HORARIOS["inicio_m"])
+    fim_m = _parse_horario_config(getattr(config, "horario_fim_manha", None), DEFAULT_HORARIOS["fim_m"])
+    inicio_t = _parse_horario_config(getattr(config, "horario_inicio_tarde", None), DEFAULT_HORARIOS["inicio_t"])
+    fim_t = _parse_horario_config(getattr(config, "horario_fim_tarde", None), DEFAULT_HORARIOS["fim_t"])
+    bloqueio = (await db.execute(select(BloqueioHorario).where(
+        BloqueioHorario.data == data_alvo))).scalars().first()
+
+    if bloqueio:
+        if bloqueio.tipo == "FECHADO":
+            return []
+        if bloqueio.tipo == "SO_MANHA":
+            inicio_t, fim_t = None, None
+        elif bloqueio.tipo == "SO_TARDE":
+            inicio_m, fim_m = None, None
+        elif bloqueio.tipo == "PERSONALIZADO":
+            inicio_m = bloqueio.horario_inicio_manha
+            fim_m = bloqueio.horario_fim_manha
+            inicio_t = bloqueio.horario_inicio_tarde
+            fim_t = bloqueio.horario_fim_tarde
+    else:
+        if data_alvo.weekday() == 6:
+            return []
+        if data_alvo.weekday() == 5:
+            fim_m = min(fim_m, time(12))
+            inicio_t, fim_t = None, None
+
+    periodos = []
+    for inicio, fim in ((inicio_m, fim_m), (inicio_t, fim_t)):
+        if isinstance(inicio, str):
+            inicio = _parse_horario_config(inicio, None)
+        if isinstance(fim, str):
+            fim = _parse_horario_config(fim, None)
+        if inicio and fim and inicio < fim:
+            periodos.append((inicio, fim))
+    return periodos
+
+
+def _slots_dos_periodos(data_alvo, periodos, passo_minutos=10):
+    agora = datetime.now(tz_br).replace(tzinfo=None)
+    if data_alvo < agora.date():
+        return []
+    return [slot for inicio, fim in periodos
+            for slot in _gerar_periodo_slots(data_alvo, inicio, fim, passo_minutos)
+            if datetime.combine(data_alvo, time.fromisoformat(slot)) > agora]
+
+
 async def gerar_slots_disponiveis(
     db, config, data_alvo: date, passo_minutos: int = 10
 ) -> List[str]:
+    """Gera slots futuros do expediente efetivo da data."""
+    periodos = await _obter_periodos_funcionamento(db, config, data_alvo)
+    return _slots_dos_periodos(data_alvo, periodos, passo_minutos)
+
+
+async def gerar_horarios_livres_cliente(
+    db, config, data_alvo: date, duracao_necessaria: int,
+    barbeiro_id: Optional[int] = None, exclude_id: Optional[int] = None,
+    hora_candidata: Optional[time] = None,
+) -> List[str]:
+    """Aplica as mesmas regras à lista pública e ao horário recebido ao salvar.
+
+    A confirmação aceita horários válidos fora da grade visual de dez minutos,
+    preservando os horários recebidos pela API. O intervalo entre clientes é 10min.
     """
-    Gera slots disponíveis considerando configurações gerais e bloqueios específicos.
-    """
-    hoje = datetime.now(tz_br).date()
-    agora = datetime.now(tz_br)
-    dia_semana = data_alvo.weekday()
-
-    # 1. Obter horários base da configuração
-    base_inicio_m = _parse_horario_config(config.horario_inicio_manha, DEFAULT_HORARIOS["inicio_m"])
-    base_fim_m = _parse_horario_config(config.horario_fim_manha, DEFAULT_HORARIOS["fim_m"])
-    base_inicio_t = _parse_horario_config(config.horario_inicio_tarde, DEFAULT_HORARIOS["inicio_t"])
-    base_fim_t = _parse_horario_config(config.horario_fim_tarde, DEFAULT_HORARIOS["fim_t"])
-
-    # 2. Verificar bloqueios específicos do dia
-    stmt = select(BloqueioHorario).where(BloqueioHorario.data == data_alvo)
-    res = await db.execute(stmt)
-    bloqueio = res.scalars().first()
-
-    # Variáveis para armazenar os horários efetivos do dia
-    inicio_m, fim_m = None, None
-    inicio_t, fim_t = None, None
-
-    if bloqueio:
-        print(f"🔍 Bloqueio encontrado para {data_alvo}: Tipo={bloqueio.tipo}")
-
-        if bloqueio.tipo == "FECHADO":
-            return []
-
-        elif bloqueio.tipo == "SO_MANHA":
-            inicio_m, fim_m = base_inicio_m, base_fim_m
-
-        elif bloqueio.tipo == "SO_TARDE":
-            inicio_t, fim_t = base_inicio_t, base_fim_t
-
-        elif bloqueio.tipo == "PERSONALIZADO":
-            # ✅ CORREÇÃO: Acessa os atributos corretamente e converte para time se necessário
-            # Assumindo que o modelo salva como string 'HH:MM' ou objeto time
-
-            # Tenta pegar Manhã
-            h_inicio_m = getattr(bloqueio, "horario_inicio_manha", None)
-            h_fim_m = getattr(bloqueio, "horario_fim_manha", None)
-
-            if h_inicio_m and h_fim_m:
-                # Se já for objeto time, usa direto. Se for string, converte.
-                if isinstance(h_inicio_m, str):
-                    try:
-                        inicio_m = datetime.strptime(h_inicio_m, "%H:%M").time()
-                        fim_m = datetime.strptime(h_fim_m, "%H:%M").time()
-                    except Exception as e:
-                        print(f"⚠️ Erro ao converter horário manhã personalizado: {e}")
-                else:
-                    inicio_m = h_inicio_m
-                    fim_m = h_fim_m
-
-            # Tenta pegar Tarde
-            h_inicio_t = getattr(bloqueio, "horario_inicio_tarde", None)
-            h_fim_t = getattr(bloqueio, "horario_fim_tarde", None)
-
-            if h_inicio_t and h_fim_t:
-                if isinstance(h_inicio_t, str):
-                    try:
-                        inicio_t = datetime.strptime(h_inicio_t, "%H:%M").time()
-                        fim_t = datetime.strptime(h_fim_t, "%H:%M").time()
-                    except Exception as e:
-                        print(f"⚠️ Erro ao converter horário tarde personalizado: {e}")
-                else:
-                    inicio_t = h_inicio_t
-                    fim_t = h_fim_t
-
-            print(
-                f"🕒 Horários Personalizados Definidos: M={inicio_m}-{fim_m} | T={inicio_t}-{fim_t}"
-            )
-
-        else:
-            inicio_m, fim_m = base_inicio_m, base_fim_m
-            inicio_t, fim_t = base_inicio_t, base_fim_t
+    periodos = await _obter_periodos_funcionamento(db, config, data_alvo)
+    if not periodos or duracao_necessaria <= 0:
+        return []
+    if hora_candidata is None:
+        horarios = [time.fromisoformat(slot) for slot in _slots_dos_periodos(data_alvo, periodos)]
     else:
-        # Lógica padrão sem bloqueio
-        if dia_semana == 6:  # Domingo
-            return []
+        horarios = [hora_candidata]
+    if not horarios:
+        return []
+    inicio_consulta = min(datetime.combine(data_alvo, hora) for hora in horarios)
+    fim_consulta = max(datetime.combine(data_alvo, hora) for hora in horarios) + timedelta(minutes=duracao_necessaria)
+    ocupados = await buscar_ocupacoes_intervalo(
+        db, inicio_consulta, fim_consulta, barbeiro_id, exclude_id, buffer=10)
+    agora = datetime.now(tz_br).replace(tzinfo=None)
+    intervalo = timedelta(minutes=10)
+    livres = []
+    for hora in horarios:
+        inicio = datetime.combine(data_alvo, hora)
+        fim = inicio + timedelta(minutes=duracao_necessaria)
+        if inicio <= agora:
+            continue
+        if not any(datetime.combine(data_alvo, abertura) <= inicio
+                   and fim <= datetime.combine(data_alvo, fechamento)
+                   for abertura, fechamento in periodos):
+            continue
+        if any(inicio < datetime.combine(data_ocupada, hora_ocupada)
+               + timedelta(minutes=duracao_ocupada or 30) + intervalo
+               and fim + intervalo > datetime.combine(data_ocupada, hora_ocupada)
+               for data_ocupada, hora_ocupada, duracao_ocupada in ocupados):
+            continue
+        livres.append(hora.strftime("%H:%M"))
+    return livres
 
-        inicio_m, fim_m = base_inicio_m, base_fim_m
-        inicio_t, fim_t = base_inicio_t, base_fim_t
 
-        # Regra Sábado: Fecha meio-dia (padrão)
-        if dia_semana == 5:
-            limite_sabado = time(12, 0)
-            if fim_m > limite_sabado:
-                fim_m = limite_sabado
-            inicio_t, fim_t = None, None  # Invalida tarde no sábado padrão
-
-    # 3. Gerar slots brutos
-    slots_gerados = []
-
-    # Gera manhã SE houver horários válidos definidos
-    if inicio_m and fim_m and inicio_m < fim_m:
-        slots_gerados.extend(_gerar_periodo_slots(data_alvo, inicio_m, fim_m, passo_minutos))
-        print(f"✅ Slots Manhã gerados: {len(slots_gerados)}")
-
-    # Gera tarde SE houver horários válidos definidos
-    if inicio_t and fim_t and inicio_t < fim_t:
-        slots_gerados.extend(_gerar_periodo_slots(data_alvo, inicio_t, fim_t, passo_minutos))
-        print(f"✅ Slots Tarde gerados. Total agora: {len(slots_gerados)}")
-
-    # 4. Filtrar slots passados se for hoje
-    if data_alvo == hoje:
-        hora_atual_str = agora.strftime("%H:%M")
-        slots_gerados = [s for s in slots_gerados if s > hora_atual_str]
-
-    return slots_gerados
+async def validar_horario_cliente(
+    db, config, data: date, hora_inicio: time, duracao_minutos: int,
+    barbeiro_id: int, exclude_id: Optional[int] = None,
+) -> None:
+    livres = await gerar_horarios_livres_cliente(
+        db, config, data, duracao_minutos, barbeiro_id, exclude_id,
+        hora_candidata=hora_inicio)
+    if not livres:
+        raise ValueError(
+            "Horário indisponível: verifique expediente, bloqueios, duração e intervalo entre atendimentos."
+        )
 
 
 def filtrar_conflitos(
@@ -359,6 +358,7 @@ async def gerar_slots_admin(
     buffer: int = 10,
     barbeiro_id: Optional[int] = None,
     exclude_id: Optional[int] = None,
+    horario_limite: time = time(23, 0),
 ) -> List[str]:
     """
     Gera horários para ADMIN sem restrição de horário de funcionamento.
@@ -371,36 +371,31 @@ async def gerar_slots_admin(
         buffer: Minutos de buffer entre agendamentos (limpeza)
         barbeiro_id: Se fornecido, filtra conflitos apenas desse barbeiro
         exclude_id: ID de agendamento a ser ignorado no cálculo de conflitos (útil em edições)
+        horario_limite: Último início candidato (padrão 23:00, preservado nos usos existentes)
     """
-    # 1. Gerar todos os slots possíveis do dia (de 00:00 a 23:00)
+    # 1. Gerar os slots do dia até o último início solicitado.
     slots_gerados = []
     inicio_dia = datetime.combine(data_alvo, time(0, 0))
-    fim_dia = datetime.combine(data_alvo, time(23, 0))
+    fim_dia = datetime.combine(data_alvo, horario_limite)
 
     atual = inicio_dia
     while atual <= fim_dia:
         slots_gerados.append(atual.strftime("%H:%M"))
         atual += timedelta(minutes=passo_minutos)
 
-    # 2. Buscar agendamentos ocupados do dia
-    stmt_ocupados = select(Agendamento.hora, Agendamento.duracao_minutos).where(
-        Agendamento.data == data_alvo
-    )
-    if barbeiro_id is not None:
-        stmt_ocupados = stmt_ocupados.where(Agendamento.barbeiro_id == barbeiro_id)
-    if exclude_id is not None:
-        stmt_ocupados = stmt_ocupados.where(Agendamento.id != exclude_id)
-
-    ocupados_res = await db.execute(stmt_ocupados)
-    ocupados = ocupados_res.all()
-
-    # 3. Filtrar conflitos — SEM passar horários de fechamento,
-    #    de forma que filtrar_conflitos valide APENAS sobreposição com outros agendamentos
-    horarios_livres = filtrar_conflitos(
-        slots_gerados,
-        ocupados,
-        duracao_necessaria=duracao_necessaria,
-        buffer=buffer,
-    )
-
+    # Inclui ocupações de outras datas que podem atingir algum slot candidato.
+    fim_consulta = fim_dia + timedelta(minutes=duracao_necessaria)
+    ocupados = await buscar_ocupacoes_intervalo(
+        db, inicio_dia, fim_consulta, barbeiro_id, exclude_id, buffer)
+    intervalo = timedelta(minutes=buffer)
+    horarios_livres = []
+    for slot in slots_gerados:
+        inicio = datetime.combine(data_alvo, time.fromisoformat(slot))
+        fim = inicio + timedelta(minutes=duracao_necessaria)
+        if any(inicio < datetime.combine(data_ocupada, hora_ocupada.replace(second=0, microsecond=0))
+               + timedelta(minutes=duracao_ocupada or 30) + intervalo
+               and fim + intervalo > datetime.combine(data_ocupada, hora_ocupada.replace(second=0, microsecond=0))
+               for data_ocupada, hora_ocupada, duracao_ocupada in ocupados):
+            continue
+        horarios_livres.append(slot)
     return horarios_livres

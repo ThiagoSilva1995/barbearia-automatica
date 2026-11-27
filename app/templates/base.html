@@ -14,20 +14,22 @@
 
     <!-- ✅ Só mostra o Header se estiver LOGADO -->
     {% if request.session.get('is_logged') %}
+    {% set perfil_menu = request.session.get('user_role') %}
+    {% set exibe_gestao = perfil_menu in ['admin', 'super_admin'] %}
     <header class="bg-white shadow-sm sticky top-0 z-50 border-b border-gray-200">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <div class="flex justify-between h-16 items-center">
+            <div class="flex h-16 items-center justify-between gap-3">
                 
                 <!-- Logo -->
-                <div class="flex-shrink-0 flex items-center gap-2 cursor-pointer" onclick="window.location.href='/home'">
-                    <div class="w-8 h-8 bg-blue-600 rounded-lg flex items-center justify-center text-white">
+                <a href="/home" class="flex min-w-0 items-center gap-2 rounded-lg focus-visible:outline-blue-700">
+                    <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-blue-700 text-white" aria-hidden="true">
                         <i class="fas fa-cut"></i>
                     </div>
-                    <span class="font-bold text-xl text-slate-800 hidden sm:block">BarbeariaDoThales</span>
-                </div>
+                    <span class="truncate text-sm font-bold text-slate-900 sm:text-lg">Barbearia do Thales</span>
+                </a>
 
                 <!-- Menu Desktop -->
-                <nav class="hidden md:flex space-x-1">
+                <nav aria-label="Menu principal" class="hidden shrink-0 space-x-1 lg:flex">
                     
                     <!-- 1. AGENDA (Visível para Todos Logados) -->
                     <a href="/agendamentos" class="px-3 py-2 rounded-md text-sm font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-1">
@@ -35,19 +37,18 @@
                     </a>
 
                     <!-- 2. CADASTROS (Dropdown) -->
-                    <div class="relative group">
-                        <button class="px-3 py-2 rounded-md text-sm font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-1 focus:outline-none">
-                            <i class="fas fa-users"></i> Pessoas <i class="fas fa-chevron-down text-xs ml-1"></i>
+                    <div class="relative group" data-submenu-admin>
+                        <button type="button" aria-controls="submenu-pessoas" class="px-3 py-2 rounded-md text-sm font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-1 focus-visible:outline-blue-700">
+                            <i class="fas fa-users" aria-hidden="true"></i> Pessoas <i class="fas fa-chevron-down text-xs ml-1" aria-hidden="true"></i>
                         </button>
                         
-                        <div class="absolute left-0 mt-0 pt-2 w-48 hidden group-hover:block">
+                        <div id="submenu-pessoas" class="absolute left-0 mt-0 pt-2 w-48 hidden group-hover:block group-focus-within:block">
                             <div class="bg-white rounded-md shadow-lg py-1 border border-gray-100 ring-1 ring-black ring-opacity-5">
                                 <a href="/cadastrar-cliente" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-user mr-2 text-gray-400"></i> Clientes
                                 </a>
                                 
-                                <!-- ✅ Barbeiros SÓ PARA ADMIN -->
-                                {% if request.session.get('user_role') in ['admin', 'super_admin'] %}
+                                {% if exibe_gestao %}
                                 <a href="/cadastrar-barbeiro" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-user-tie mr-2 text-gray-400"></i> Barbeiros
                                 </a>
@@ -56,40 +57,38 @@
                         </div>
                     </div>
 
-                    <!-- ✅ SERVIÇOS SÓ PARA ADMIN -->
-                    {% if request.session.get('user_role') in ['admin', 'super_admin'] %}
+                    {% if exibe_gestao %}
                     <a href="/servicos" class="px-3 py-2 rounded-md text-sm font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-1">
                         <i class="fas fa-cut"></i> Serviços
                     </a>
-                    {% endif %}
 
-                    <!-- ✅ PRODUTOS SÓ PARA ADMIN -->
-                    {% if request.session.get('user_role') in ['admin', 'super_admin'] %}
                     <a href="/produtos" class="px-3 py-2 rounded-md text-sm font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-1">
                         <i class="fas fa-box-open"></i> Produtos
                     </a>
-                    {% endif %}
 
-                    <!-- ✅ GESTÃO SÓ PARA ADMIN -->
-                    {% if request.session.get('user_role') in ['admin', 'super_admin'] %}
-                    <div class="relative group">
-                        <button class="px-3 py-2 rounded-md text-sm font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-1 focus:outline-none">
-                            <i class="fas fa-cog"></i> Gestão <i class="fas fa-chevron-down text-xs ml-1"></i>
+                    <div class="relative group" data-submenu-admin>
+                        <button type="button" aria-controls="submenu-gestao" class="px-3 py-2 rounded-md text-sm font-medium text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition flex items-center gap-1 focus-visible:outline-blue-700">
+                            <i class="fas fa-cog" aria-hidden="true"></i> Gestão <i class="fas fa-chevron-down text-xs ml-1" aria-hidden="true"></i>
                         </button>
                         
-                        <div class="absolute right-0 mt-0 pt-2 w-56 hidden group-hover:block">
+                        <div id="submenu-gestao" class="absolute right-0 mt-0 pt-2 w-56 hidden group-hover:block group-focus-within:block">
                             <div class="bg-white rounded-md shadow-lg py-1 border border-gray-100 ring-1 ring-black ring-opacity-5">
+                                {% if perfil_menu == 'admin' %}
                                 <a href="/admin/configuracoes" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-sliders-h mr-2 text-gray-400"></i> Configurações
                                 </a>
                                 <a href="/admin/perfil" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-user-shield mr-2 text-gray-400"></i> Perfil & Senha
                                 </a>
+                                {% endif %}
                                 <a href="/admin/bloqueios" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-calendar-times mr-2 text-gray-400"></i> Feriados/Bloqueios
                                 </a>
                                 <a href="/estatisticas" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-chart-line mr-2 text-gray-400"></i> Relatórios
+                                </a>
+                                <a href="/auditoria" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
+                                    <i class="fas fa-search mr-2 text-gray-400" aria-hidden="true"></i> Auditoria
                                 </a>
                             </div>
                         </div>
@@ -98,10 +97,10 @@
                 </nav>
 
                 <!-- Perfil / Notificações / Logout / Mobile Toggle -->
-                <div class="flex items-center gap-4">
+                <div class="flex shrink-0 items-center gap-1 sm:gap-2">
                     <!-- User Info -->
-                    <div class="hidden sm:flex flex-col items-end mr-2">
-                        <span class="text-sm font-bold text-slate-700">{{ request.session.get('user_name', 'Usuário') }}</span>
+                    <div class="mr-2 hidden max-w-[8rem] flex-col text-right sm:flex">
+                        <span class="truncate text-sm font-bold text-slate-800">{{ request.session.get('user_name', 'Usuário') }}</span>
                         {% if request.session.get('user_role') == 'super_admin' %}
                         <span class="text-xs text-purple-600 uppercase font-bold">👑 Super Admin</span>
                         {% else %}
@@ -110,26 +109,28 @@
                     </div>
 
                     <!-- 🔔 SINO DE NOTIFICAÇÕES -->
-                    <div class="relative" id="container-notificacao">
-                        <button id="sino-notificacao" class="relative p-2 text-slate-600 hover:text-blue-600 transition rounded-full hover:bg-blue-50" title="Notificações">
-                            <i class="fas fa-bell text-xl"></i>
-                            <span id="notificacao-badge" class="absolute -top-1 -right-1 bg-red-500 text-white text-xs font-bold rounded-full min-w-[20px] h-5 flex items-center justify-center px-1" style="display: none;">0</span>
+                    <div class="lg:relative" id="container-notificacao">
+                        <button type="button" id="sino-notificacao" aria-label="Notificações" aria-controls="notificacoes-dropdown" aria-expanded="false"
+                            class="relative flex h-11 w-11 items-center justify-center rounded-full text-slate-700 hover:bg-blue-50 hover:text-blue-800 focus-visible:outline-blue-700" title="Notificações">
+                            <i class="fas fa-bell text-lg" aria-hidden="true"></i>
+                            <span id="notificacao-badge" class="absolute -top-0.5 -right-0.5 bg-red-700 text-white text-xs font-bold rounded-full min-w-[20px] h-5 flex items-center justify-center px-1" style="display: none;">0</span>
                         </button>
                         
                         <!-- Dropdown de Notificações -->
-                        <div id="notificacoes-dropdown" class="absolute right-0 mt-2 w-80 bg-white rounded-lg shadow-lg border border-gray-200" style="display: none; z-index: 1000;">
-                            <div class="dropdown-header p-3 border-b border-gray-200 flex justify-between items-center">
-                                <h4 class="font-bold text-slate-700">🔔 Notificações</h4>
-                                <div class="flex gap-2">
-                                    <button id="btn-toggle-som" class="text-sm text-blue-600 hover:text-blue-800" title="Mutar/Ativar som">🔊</button>
-                                    <button onclick="marcarTodasComoLidas()" class="text-sm text-blue-600 hover:text-blue-800">Marcar todas</button>
-                                </div>
+                        <div id="notificacoes-dropdown" class="rounded-2xl border border-slate-200 bg-white shadow-xl" style="display: none; z-index: 1000;">
+                            <div class="dropdown-header">
+                                <h4>Notificações</h4>
+                                <button type="button" id="btn-toggle-som" aria-label="Som das notificações" aria-pressed="true" title="Desligar som">
+                                    <span class="som-icone" aria-hidden="true">🔊</span>
+                                    <span class="som-estado">Som ligado</span>
+                                </button>
+                                <button type="button" id="notificacoes-marcar-todas" hidden>Marcar todas como lidas</button>
                             </div>
-                            <div class="dropdown-body max-h-96 overflow-y-auto">
+                            <div class="dropdown-body">
                                 <p class="text-muted text-center py-3 text-gray-500">Carregando...</p>
                             </div>
-                            <div class="dropdown-footer p-2 border-t border-gray-200 text-center">
-                                <a href="/notificacoes" class="text-sm text-blue-600 hover:text-blue-800">
+                            <div class="dropdown-footer">
+                                <a href="/notificacoes">
                                     Ver todas as notificações →
                                 </a>
                             </div>
@@ -137,20 +138,21 @@
                     </div>
 
                     <!-- Logout Button -->
-                    <a href="/logout" class="text-red-500 hover:text-red-700 transition p-2 rounded-full hover:bg-red-50" title="Sair">
-                        <i class="fas fa-sign-out-alt text-lg"></i>
+                    <a href="/logout" class="flex h-11 w-11 items-center justify-center rounded-full text-red-700 hover:bg-red-50 hover:text-red-800 focus-visible:outline-red-700" title="Sair" aria-label="Sair">
+                        <i class="fas fa-sign-out-alt text-lg" aria-hidden="true"></i>
                     </a>
 
                     <!-- Mobile Menu Button -->
-                    <button id="mobile-menu-btn" class="md:hidden text-slate-600 hover:text-blue-600 focus:outline-none">
-                        <i class="fas fa-bars text-2xl"></i>
+                    <button type="button" id="mobile-menu-btn" aria-label="Menu principal" aria-controls="mobile-menu" aria-expanded="false"
+                        class="flex h-11 w-11 items-center justify-center rounded-full text-slate-700 hover:bg-blue-50 hover:text-blue-800 focus-visible:outline-blue-700 lg:hidden">
+                        <i class="fas fa-bars text-lg" aria-hidden="true"></i>
                     </button>
                 </div>
             </div>
         </div>
 
         <!-- Mobile Menu (Hidden by default) -->
-        <div id="mobile-menu" class="hidden md:hidden bg-white border-t border-gray-200">
+        <nav id="mobile-menu" aria-label="Menu principal" class="hidden overflow-y-auto border-t border-slate-200 bg-white lg:hidden">
             <div class="px-2 pt-2 pb-3 space-y-1 sm:px-3">
                 <a href="/agendamentos" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-calendar-alt w-6"></i> Agenda
@@ -159,8 +161,7 @@
                     <i class="fas fa-users w-6"></i> Clientes
                 </a>
                 
-                <!-- ✅ Itens de Admin no Mobile -->
-                {% if request.session.get('user_role') in ['admin', 'super_admin'] %}
+                {% if exibe_gestao %}
                 <a href="/cadastrar-barbeiro" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-user-tie w-6"></i> Barbeiros
                 </a>
@@ -172,21 +173,26 @@
                 </a>
                 
                 <div class="border-t border-gray-200 my-2"></div>
+                {% if perfil_menu == 'admin' %}
                 <a href="/admin/configuracoes" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-cog w-6"></i> Configurações
                 </a>
                 <a href="/admin/perfil" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-user-shield w-6"></i> Perfil & Senha
                 </a>
+                {% endif %}
                 <a href="/admin/bloqueios" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-calendar-times w-6"></i> Feriados
                 </a>
                 <a href="/estatisticas" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-chart-line w-6"></i> Relatórios
                 </a>
+                <a href="/auditoria" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
+                    <i class="fas fa-search w-6" aria-hidden="true"></i> Auditoria
+                </a>
                 {% endif %}
             </div>
-        </div>
+        </nav>
     </header>
     {% endif %}
 
@@ -207,9 +213,71 @@
         const btn = document.getElementById('mobile-menu-btn');
         const menu = document.getElementById('mobile-menu');
 
-        btn.addEventListener('click', () => {
-            menu.classList.toggle('hidden');
+        btn?.addEventListener('click', () => {
+            const recolhido = menu.classList.toggle('hidden');
+            btn.setAttribute('aria-expanded', String(!recolhido));
         });
+
+        (() => {
+            let ativo = null;
+            let fixo = false;
+
+            function fechar() {
+                if (!ativo) return;
+                ativo.painel.hidden = true;
+                ativo.botao.setAttribute('aria-expanded', 'false');
+                ativo = null;
+                fixo = false;
+            }
+
+            function abrir(submenu, manterAberto) {
+                if (ativo !== submenu) fechar();
+                ativo = submenu;
+                fixo = manterAberto;
+                submenu.painel.hidden = false;
+                submenu.botao.setAttribute('aria-expanded', 'true');
+            }
+
+            document.querySelectorAll('[data-submenu-admin]').forEach(grupo => {
+                const botao = grupo.querySelector('button[aria-controls]');
+                const painel = document.getElementById(botao.getAttribute('aria-controls'));
+                const submenu = { grupo, botao, painel };
+
+                painel.hidden = true;
+                painel.classList.remove('hidden', 'group-hover:block', 'group-focus-within:block');
+                botao.setAttribute('aria-expanded', 'false');
+
+                botao.addEventListener('click', evento => {
+                    if (ativo === submenu && (fixo || evento.detail === 0)) fechar();
+                    else abrir(submenu, true);
+                });
+                grupo.addEventListener('pointerenter', evento => {
+                    if (evento.pointerType === 'mouse' && ativo !== submenu
+                        && !ativo?.painel.contains(document.activeElement)) abrir(submenu, false);
+                });
+                grupo.addEventListener('pointerleave', evento => {
+                    if (evento.pointerType === 'mouse' && ativo === submenu
+                        && !fixo && !painel.contains(document.activeElement)) fechar();
+                });
+                grupo.addEventListener('focusout', evento => {
+                    if (ativo === submenu && !grupo.contains(evento.relatedTarget)) fechar();
+                });
+            });
+
+            document.addEventListener('click', evento => {
+                if (ativo && !ativo.grupo.contains(evento.target)) fechar();
+            });
+            document.addEventListener('keydown', evento => {
+                if (evento.key !== 'Escape' || !ativo) return;
+                const { grupo, botao } = ativo;
+                const devolverFoco = grupo.contains(evento.target);
+                fechar();
+                if (devolverFoco) {
+                    evento.preventDefault();
+                    botao.focus();
+                }
+            });
+        })();
 
         // 🔄 Estados de Carregamento (Loading) em Botões de Submit
         // Previne cliques múltiplos e duplicidade de ações
@@ -274,6 +342,81 @@
     {% if request.session.get('is_logged') %}
     <script src="/static/js/notificacoes.js"></script>
     <style>
+        #mobile-menu {
+            max-height: calc(100vh - 4rem);
+            max-height: calc(100dvh - 4rem);
+        }
+
+        #notificacoes-dropdown {
+            position: absolute;
+            top: 4rem;
+            right: 0.75rem;
+            width: min(24rem, calc(100% - 1.5rem));
+            max-height: calc(100vh - 5rem);
+            max-height: calc(100dvh - 5rem);
+            overflow: auto;
+            overscroll-behavior: contain;
+        }
+
+        @media (min-width: 1024px) {
+            #notificacoes-dropdown {
+                top: calc(100% + 0.5rem);
+                right: 0;
+                width: 24rem;
+            }
+        }
+
+        #notificacoes-dropdown .dropdown-header {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.25rem 0.75rem;
+            padding: 0.625rem 0.75rem;
+            border-bottom: 1px solid #e2e8f0;
+        }
+
+        #notificacoes-dropdown .dropdown-header h4 {
+            font-weight: 700;
+            color: #0f172a;
+        }
+
+        #notificacoes-dropdown .dropdown-body {
+            max-height: min(24rem, 50vh);
+            overflow-y: auto;
+            overscroll-behavior: contain;
+        }
+
+        #notificacoes-dropdown .dropdown-footer {
+            padding: 0 0.75rem;
+            border-top: 1px solid #e2e8f0;
+            text-align: center;
+        }
+
+        #notificacoes-dropdown .dropdown-header button:not([hidden]),
+        #notificacoes-dropdown .dropdown-footer a {
+            display: inline-flex;
+            min-height: 44px;
+            min-width: 44px;
+            align-items: center;
+            justify-content: center;
+            border-radius: 0.5rem;
+            padding-inline: 0.5rem;
+            color: #1e40af;
+            font-size: 0.875rem;
+            font-weight: 600;
+        }
+
+        #btn-toggle-som {
+            gap: 0.375rem;
+        }
+
+        #notificacoes-dropdown .dropdown-header button:hover,
+        #notificacoes-dropdown .dropdown-footer a:hover {
+            background-color: #eff6ff;
+            text-decoration: underline;
+        }
+
         /* Animação de pulse para o badge */
         @keyframes pulse {
             0%, 100% { transform: scale(1); }
@@ -296,17 +439,27 @@
         /* Estilo dos itens de notificação */
         .notificacao-item {
             display: flex;
+            width: 100%;
             gap: 12px;
             padding: 12px;
             border-bottom: 1px solid #e5e7eb;
+            text-align: left;
             cursor: pointer;
             transition: background-color 0.2s;
+        }
+        .notificacao-item:focus-visible {
+            outline: 2px solid #1d4ed8;
+            outline-offset: -2px;
         }
         .notificacao-item:hover {
             background-color: #f3f4f6;
         }
         .notificacao-item.nao-lida {
             background-color: #eff6ff;
+            box-shadow: inset 3px 0 #2563eb;
+        }
+        .notificacao-item.nao-lida:hover {
+            background-color: #dbeafe;
         }
         .notificacao-icone {
             width: 40px;
@@ -322,15 +475,21 @@
             flex: 1;
             min-width: 0;
         }
+        .notificacao-titulo,
+        .notificacao-tempo {
+            display: block;
+        }
         .notificacao-titulo {
             font-weight: 600;
             font-size: 14px;
-            color: #1f2937;
-            margin-bottom: 4px;
+            line-height: 1.4;
+            color: #0f172a;
+            margin-bottom: 2px;
+            overflow-wrap: anywhere;
         }
         .notificacao-tempo {
             font-size: 12px;
-            color: #6b7280;
+            color: #475569;
         }
     </style>
     {% endif %}

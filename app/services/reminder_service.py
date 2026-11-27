@@ -45,9 +45,11 @@ async def _reset_aniversariantes_diario(db: AsyncSession, hoje: date):
         print(f"🔄 Reset diário: {len(aniversariantes_hoje_com_flag)} flags resetadas.")
 
 
-async def verificar_e_enviar_aniversariantes(db: AsyncSession):
+async def verificar_e_enviar_aniversariantes(db: AsyncSession, *, envios_duraveis=None):
     """Verifica aniversariantes e envia APENAS UMA VEZ no dia."""
     agora = datetime.now(tz_br)
+    if envios_duraveis is not None:
+        return await envios_duraveis.preparar_aniversarios(db, agora=agora)
     hoje = agora.date()
     hora_atual = agora.time()
 
@@ -99,12 +101,75 @@ async def verificar_e_enviar_aniversariantes(db: AsyncSession):
 # app/services/reminder_service.py
 
 
-async def verificar_e_enviar_lembretes_agendamento(db: AsyncSession):
+def selecionar_conteudo_lembrete(agd, agora, *, tipo_fixo=None):
+    """Compartilha texto e regras; tipo_fixo serve apenas para conferir um evento."""
+    if not agd.cliente or not agd.cliente.telefone:
+        return None
+
+    dt_agendamento = tz_br.localize(datetime.combine(agd.data, agd.hora))
+    diferenca = dt_agendamento - agora
+    minutos_restantes = diferenca.total_seconds() / 60
+
+    # Pula se já passou ou se é muito distante (> 25 horas / 1500 min)
+    if tipo_fixo is None and (minutos_restantes < 0 or minutos_restantes > 1500):
+        return None
+
+    mensagem = ""
+    tipo_lembrete = ""
+    deve_enviar = False
+
+    if tipo_fixo == "24h" or (tipo_fixo is None and 1380 <= minutos_restantes <= 1500 and not agd.lembrete_24h_enviado):
+        lista_servicos = ", ".join([s.nome for s in agd.servicos])
+        mensagem = (
+            f"📅 *LEMBRETE: Seu horário é amanhã!*\n\n"
+            f"Olá, *{agd.cliente.nome.split()[0]}*! 👋\n\n"
+            f"Passando para lembrar do seu horário na Barbearia:\n"
+            f"✂️ *Serviços:* {lista_servicos}\n"
+            f"📅 *Data:* {agd.data.strftime('%d/%m')}\n"
+            f"⏰ *Horário:* {agd.hora.strftime('%H:%M')}\n"
+            f"💇‍♂️ *Barbeiro:* {agd.barbeiro.nome if agd.barbeiro else 'Equipe'}\n\n"
+            f"Te esperamos! 💈✨"
+        )
+        tipo_lembrete = "24h"
+        deve_enviar = True
+
+    elif tipo_fixo == "1h" or (tipo_fixo is None and 50 <= minutos_restantes <= 70 and not agd.lembrete_1h_enviado):
+        lista_servicos = ", ".join([s.nome for s in agd.servicos])
+        mensagem = (
+            f"⏰ *LEMBRETE: Seu horário é em ~1 hora!*\n\n"
+            f"Olá, *{agd.cliente.nome.split()[0]}*! 👋\n\n"
+            f"✂️ *Serviços:* {lista_servicos}\n"
+            f"📅 *Data:* {agd.data.strftime('%d/%m')}\n"
+            f"⏰ *Horário:* {agd.hora.strftime('%H:%M')}\n"
+            f"💇‍♂️ *Barbeiro:* {agd.barbeiro.nome if agd.barbeiro else 'Equipe'}\n\n"
+            f"Te esperamos! 💈✨"
+        )
+        tipo_lembrete = "1h"
+        deve_enviar = True
+
+    elif tipo_fixo == "30min" or (tipo_fixo is None and 20 <= minutos_restantes <= 40 and not agd.lembrete_30min_enviado):
+        mensagem = (
+            f"🚨 *FALTA POUCO!*\n\n"
+            f"Olá, *{agd.cliente.nome.split()[0]}*!\n\n"
+            f"Seu horário na Barbearia é daqui a *~30 minutos*:\n"
+            f"⏰ {agd.hora.strftime('%H:%M')}\n"
+            f"📍 {agd.barbeiro.nome if agd.barbeiro else 'Equipe'}\n\n"
+            f"Já estamos te esperando! 💈✂️"
+        )
+        tipo_lembrete = "30min"
+        deve_enviar = True
+
+    return (tipo_lembrete, mensagem, minutos_restantes) if deve_enviar and mensagem else None
+
+
+async def verificar_e_enviar_lembretes_agendamento(db: AsyncSession, *, envios_duraveis=None):
     """
     Envia lembretes automáticos: 1h antes e 30min antes do agendamento.
     CORREÇÃO: Usa flags no banco para garantir envio único.
     """
     agora = datetime.now(tz_br)
+    if envios_duraveis is not None:
+        return await envios_duraveis.preparar_lembretes(db, agora=agora)
     hoje = agora.date()
     amanha = hoje + timedelta(days=1)
 
@@ -125,46 +190,11 @@ async def verificar_e_enviar_lembretes_agendamento(db: AsyncSession):
     agendamentos = result.scalars().all()
 
     for agd in agendamentos:
-        if not agd.cliente or not agd.cliente.telefone:
+        conteudo = selecionar_conteudo_lembrete(agd, agora)
+        if conteudo is None:
             continue
-
-        dt_agendamento = tz_br.localize(datetime.combine(agd.data, agd.hora))
-        diferenca = dt_agendamento - agora
-        minutos_restantes = diferenca.total_seconds() / 60
-
-        # Pula se já passou ou se é muito distante (> 70min)
-        if minutos_restantes < 0 or minutos_restantes > 70:
-            continue
-
-        mensagem = ""
-        tipo_lembrete = ""
-        deve_enviar = False
-
-        if 50 <= minutos_restantes <= 70 and not agd.lembrete_1h_enviado:
-            lista_servicos = ", ".join([s.nome for s in agd.servicos])
-            mensagem = (
-                f"⏰ *LEMBRETE: Seu horário é em ~1 hora!*\n\n"
-                f"Olá, *{agd.cliente.nome.split()[0]}*! 👋\n\n"
-                f"✂️ *Serviços:* {lista_servicos}\n"
-                f"📅 *Data:* {agd.data.strftime('%d/%m')}\n"
-                f"⏰ *Horário:* {agd.hora.strftime('%H:%M')}\n"
-                f"💇‍♂️ *Barbeiro:* {agd.barbeiro.nome if agd.barbeiro else 'Equipe'}\n\n"
-                f"Te esperamos! 💈✨"
-            )
-            tipo_lembrete = "1h"
-            deve_enviar = True
-
-        elif 20 <= minutos_restantes <= 40 and not agd.lembrete_30min_enviado:
-            mensagem = (
-                f"🚨 *FALTA POUCO!*\n\n"
-                f"Olá, *{agd.cliente.nome.split()[0]}*!\n\n"
-                f"Seu horário na Barbearia é daqui a *~30 minutos*:\n"
-                f"⏰ {agd.hora.strftime('%H:%M')}\n"
-                f"📍 {agd.barbeiro.nome if agd.barbeiro else 'Equipe'}\n\n"
-                f"Já estamos te esperando! 💈✂️"
-            )
-            tipo_lembrete = "30min"
-            deve_enviar = True
+        tipo_lembrete, mensagem, minutos_restantes = conteudo
+        deve_enviar = True
 
         if deve_enviar and mensagem:
             try:
@@ -176,7 +206,9 @@ async def verificar_e_enviar_lembretes_agendamento(db: AsyncSession):
                     )
 
                     # ✅ MARCA COMO ENVIADO NO BANCO E SALVA
-                    if tipo_lembrete == "1h":
+                    if tipo_lembrete == "24h":
+                        agd.lembrete_24h_enviado = True
+                    elif tipo_lembrete == "1h":
                         agd.lembrete_1h_enviado = True
                     elif tipo_lembrete == "30min":
                         agd.lembrete_30min_enviado = True

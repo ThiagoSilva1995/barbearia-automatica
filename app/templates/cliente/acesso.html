@@ -2,44 +2,47 @@
 {% block title %}Entrar{% endblock %}
 
 {% block content %}
-<div class="flex flex-col items-center justify-center min-h-[70vh] text-center space-y-8 animate-fade-in">
-
-    <div class="space-y-2">
-        <h2 class="text-3xl font-extrabold text-slate-900">Bem-vindo!</h2>
-        <p class="text-slate-500 text-lg">Agende seu corte em menos de 1 minuto.</p>
+<div class="mx-auto max-w-md space-y-4">
+    <div>
+        <h2 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Área do cliente</h2>
+        <p class="mt-1.5 text-sm text-slate-700">Entre para marcar um horário ou consultar seus agendamentos.</p>
     </div>
 
-    {% if request.query_params.get('erro') %}
-    <div
-        class="bg-red-50 text-red-600 px-4 py-3 rounded-xl text-sm font-medium border border-red-100 flex items-center gap-2">
-        <i class="fas fa-exclamation-circle"></i> {{ request.query_params.get('erro') }}
+    {% set erro = request.query_params.get('erro') %}
+    {% if erro %}
+    <div role="alert" class="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-900">
+        <i class="fas fa-exclamation-circle mt-0.5 shrink-0" aria-hidden="true"></i>
+        <span class="min-w-0 break-words">{{ erro|e }}</span>
     </div>
     {% endif %}
 
-    <form action="/cliente/acessar" method="POST" class="w-full space-y-4">
+    <form action="/cliente/acessar" method="POST" class="card-modern space-y-4 p-4 sm:p-5">
         {% if request.query_params.get('redirect') %}
         <input type="hidden" name="redirect" value="{{ request.query_params.get('redirect') }}">
         {% endif %}
 
-        <div class="text-left space-y-2">
-            <label class="text-sm font-bold text-slate-700 ml-1">Seu WhatsApp</label>
-            <div class="relative">
-                <div class="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
-                    <i class="fab fa-whatsapp text-slate-400 text-lg"></i>
-                </div>
-                <input type="tel" name="telefone" placeholder="(DD) 99999-9999" required
-                    class="input-modern w-full pl-12 pr-4 focus:ring-2 focus:ring-blue-500/20" minlength="10"
-                    maxlength="11" inputmode="numeric">
-            </div>
+        <div>
+            <label for="cliente-telefone" class="mb-2 block text-sm font-semibold text-slate-900">WhatsApp com DDD</label>
+            <input type="tel" id="cliente-telefone" name="telefone" placeholder="Ex: 11999999999" required
+                minlength="10" maxlength="11" inputmode="numeric" aria-describedby="cliente-telefone-ajuda"
+                class="input-modern min-h-[48px] w-full text-slate-800 focus:ring-2 focus:ring-blue-500/20">
+            <p id="cliente-telefone-ajuda" class="mt-1.5 text-sm text-slate-600">Digite o DDD e o número, sem espaços ou pontuação.</p>
         </div>
 
-        <button type="submit" class="btn-primary text-lg mt-4 flex items-center justify-center gap-2">
-            Continuar <i class="fas fa-arrow-right"></i>
+        <div>
+            <label for="cliente-data-nascimento" class="mb-2 block text-sm font-semibold text-slate-900">Ano de nascimento</label>
+            <input type="text" id="cliente-data-nascimento" name="data_nascimento" required autocomplete="bday-year"
+                inputmode="numeric" pattern="[0-9]{4}" minlength="4" maxlength="4" placeholder="Ex: 1995"
+                class="input-modern min-h-[48px] w-full text-slate-800 focus:ring-2 focus:ring-blue-500/20">
+        </div>
+
+        <button type="submit" class="btn-primary flex min-h-[48px] items-center justify-center gap-2 text-base focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">
+            Continuar <i class="fas fa-arrow-right" aria-hidden="true"></i>
         </button>
     </form>
 
-    <p class="text-xs text-slate-400 max-w-xs mx-auto leading-relaxed">
-        Ao continuar, você concorda com nossos termos. Seus dados estão seguros conosco. 🔒
+    <p class="text-center text-xs leading-relaxed text-slate-600">
+        Ao continuar, você concorda com nossos termos. Seus dados estão seguros conosco.
     </p>
 </div>
 {% endblock %}

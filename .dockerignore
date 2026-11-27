@@ -87,3 +87,27 @@ tests/data/
 media/
 uploads/
 temp/
+
+# Dados exclusivos do ambiente de teste local
+/local_data/
+
+
+# Complemento: segredos e artefatos locais fora do contexto de build
+.env.*
+*.env
+*.env.*
+.envrc
+firebase-service-account.json
+service-account.json
+*.p12
+*.pfx
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.log.*
+
+# Ferramentas de desenvolvimento e workflow não usados por uvicorn app.main:app
+/.github/
+/local_dev.py
+/local_automacoes.py
+/teste_rapido_24h.py

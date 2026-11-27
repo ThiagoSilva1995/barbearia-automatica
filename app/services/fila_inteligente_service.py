@@ -150,9 +150,10 @@ class FilaInteligenteService:
         self,
         fila_id: int,
         aceitou: bool,
-    ):
+    ) -> bool:
         """
-        Processa a resposta do cliente (aceitou ou recusou)
+        Processa a resposta do cliente (aceitou ou recusou).
+        Retorna True quando concluído e False se a oferta não existe ou há falha.
         """
         async with AsyncSessionLocal() as db:
             try:
@@ -170,15 +171,17 @@ class FilaInteligenteService:
 
                 if not fila:
                     logger.error(f"❌ Fila {fila_id} não encontrada")
-                    return
+                    return False
 
                 if aceitou:
                     await self._processar_aceite(db, fila)
                 else:
                     await self._processar_recusa(db, fila)
+                return True
             except Exception as e:
                 logger.error(f"❌ Erro ao processar resposta: {e}")
                 await db.rollback()
+                return False
 
     async def _processar_aceite(self, db: AsyncSession, fila: FilaEspera):
         """
@@ -228,6 +231,7 @@ class FilaInteligenteService:
                 f"✅ Cascata continua: próximo cliente {proximo_agd.cliente_id}"
             )
         else:
+            await db.commit()
             logger.info(
                 f"🔚 Cascata encerrada: sem mais clientes após {fila.proximo_cliente_id}"
             )

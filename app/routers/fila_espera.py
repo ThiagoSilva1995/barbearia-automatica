@@ -5,6 +5,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 from app.database import get_db
+from app.core.cliente_auth import obter_cliente_autenticado
+from app.services.agendamento_service import (
+    reiniciar_lembretes_remarcacao, bloquear_remarcacao_agendamento, verificar_disponibilidade,
+)
 from app.models import FilaEspera, Agendamento, Cliente
 from app.models.configuracao import Configuracao
 from app.services.fila_inteligente_service import FilaInteligenteService
@@ -21,6 +25,21 @@ templates = Jinja2Templates(directory="app/templates")
 BASE_URL = os.getenv("BASE_URL", "http://localhost:8000")
 
 
+async def _preparar_remarcacao_fila(db, agendamento, fila, cliente_id):
+    atual = await bloquear_remarcacao_agendamento(db, agendamento.id, cliente_id=cliente_id)
+    if atual is None or atual.data != fila.horario_vago.date():
+        raise ValueError("Oferta inválida para o agendamento atual.")
+    if atual.pago:
+        raise ValueError("Agendamento pago: alteração ou exclusão bloqueada.")
+    # Preserva as exceções de expediente da fila; verifica o intervalo completo.
+    if await verificar_disponibilidade(
+        db, atual.barbeiro_id, atual.data, fila.horario_vago.time(),
+        duracao_minutos=atual.duracao_minutos or 30, exclude_id=atual.id,
+    ):
+        raise ValueError("Horário indisponível para a duração selecionada.")
+    return atual
+
+
 @router.get("/fila-espera/confirmar/{fila_id}", response_class=HTMLResponse)
 async def pagina_confirmacao_fila(
     fila_id: int,
@@ -32,7 +51,7 @@ async def pagina_confirmacao_fila(
     Requer autenticação do cliente
     """
     # ← VERIFICAR SE CLIENTE ESTÁ LOGADO
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
 
     if not cliente_id:
         # ← NÃO LOGADO: Redirecionar para login, salvando URL de retorno
@@ -115,7 +134,7 @@ async def processar_resposta_fila(
         raise HTTPException(status_code=400, detail="Ação inválida")
 
     # ← VERIFICAR SE CLIENTE ESTÁ LOGADO
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(
             url="/cliente",
@@ -145,6 +164,7 @@ async def processar_resposta_fila(
     # ← DEFINIR MENSAGEM PADRÃO (evita UnboundLocalError)
     msg = "Tudo bem! Agradecemos o retorno. 💈"
 
+    horario_salvo = False
     fila_service = FilaInteligenteService()
     aceitou = acao == "aceitar"
 
@@ -158,6 +178,12 @@ async def processar_resposta_fila(
         )
         result_agd = await db.execute(stmt_agd)
         agendamento = result_agd.scalars().first()
+        if agendamento:
+            try:
+                agendamento = await _preparar_remarcacao_fila(db, agendamento, fila, cliente_id)
+            except ValueError as exc:
+                await db.rollback()
+                return RedirectResponse(url=f"/cliente/meus-agendamentos?erro={str(exc)}", status_code=303)
 
         logger.info(
             f"🔍 Buscando agendamento: cliente={cliente_id}, data={fila.horario_vago.date()}"
@@ -172,8 +198,12 @@ async def processar_resposta_fila(
                 f"🔍 Atualizando: {agendamento.hora} → {fila.horario_vago.time()}"
             )
             # Atualizar para o horário vago
+            reiniciar_lembretes_remarcacao(
+                agendamento, fila.horario_vago.date(), fila.horario_vago.time()
+            )
             agendamento.hora = fila.horario_vago.time()
             await db.commit()
+            horario_salvo = True
             logger.info(f"✅ Agendamento {agendamento.id} atualizado!")
             msg = f"✅ Horário confirmado para {fila.horario_vago.strftime('%H:%M')}! Te esperamos! 💈"
 
@@ -224,13 +254,23 @@ async def processar_resposta_fila(
             )
             result_fallback = await db.execute(stmt_fallback)
             agd_fallback = result_fallback.scalars().first()
+            if agd_fallback:
+                try:
+                    agd_fallback = await _preparar_remarcacao_fila(db, agd_fallback, fila, cliente_id)
+                except ValueError as exc:
+                    await db.rollback()
+                    return RedirectResponse(url=f"/cliente/meus-agendamentos?erro={str(exc)}", status_code=303)
 
             if agd_fallback:
                 # Salvar horário antigo para notificação
                 horario_antigo_str = agd_fallback.hora.strftime("%H:%M")
 
+                reiniciar_lembretes_remarcacao(
+                    agd_fallback, fila.horario_vago.date(), fila.horario_vago.time()
+                )
                 agd_fallback.hora = fila.horario_vago.time()
                 await db.commit()
+                horario_salvo = True
                 logger.info(f"✅ Fallback: agendamento {agd_fallback.id} atualizado!")
                 msg = f"✅ Horário confirmado para {fila.horario_vago.strftime('%H:%M')}! Te esperamos! 💈"
 
@@ -271,7 +311,24 @@ async def processar_resposta_fila(
                 # Não atualiza, mas ainda processa a cascata
 
     # ← Processar cascata SEMPRE (mesmo se não encontrou agendamento)
-    await fila_service.processar_resposta(fila_id, aceitou)
+    try:
+        resposta_processada = await fila_service.processar_resposta(fila_id, aceitou)
+    except Exception:
+        logger.error("Falha inesperada ao processar resposta da fila.")
+        resposta_processada = False
+
+    if resposta_processada is not True:
+        await db.rollback()
+        mensagem_erro = "Não foi possível processar sua resposta na fila. Tente novamente."
+        if horario_salvo:
+            mensagem_erro = (
+                "Seu horário está salvo, mas houve uma falha no processamento da fila. "
+                "Confira seus agendamentos."
+            )
+        return RedirectResponse(
+            url=f"/cliente/meus-agendamentos?erro={mensagem_erro}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
 
     # ← Redirecionar com mensagem (agora sempre definida)
     return RedirectResponse(

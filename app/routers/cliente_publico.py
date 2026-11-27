@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Request, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,11 +14,14 @@ from app.models.servico import agendamento_servico
 from app.schemas.agendamento import AgendamentoCreate
 from app.services.agendamento_service import (
     criar_agendamento,
-    verificar_disponibilidade,
+    reiniciar_lembretes_remarcacao,
+    bloquear_remarcacao_agendamento,
 )
 from app.services.auditoria_service import registrar_auditoria
-from app.utils.horarios import gerar_slots_disponiveis, filtrar_conflitos, validar_horario_funcionamento
-from app.utils.phone_utils import normalize_phone_for_search
+from app.utils.horarios import gerar_horarios_livres_cliente, validar_horario_cliente
+from app.core.cliente_auth import (
+    autenticar_cliente, limpar_sessao_cliente, obter_cliente_autenticado, require_cliente_api,
+)
 from app.services import whatsapp_service
 from app.services.notificacao_service import NotificacaoService
 
@@ -35,27 +38,41 @@ async def area_cliente_home(request: Request):
 @router.post("/cliente/acessar")
 async def area_cliente_acessar(request: Request, db: AsyncSession = Depends(get_db)):
     form = await request.form()
+    limpar_sessao_cliente(request)
     telefone = "".join(filter(str.isdigit, form.get("telefone", "")))
+    telefone_nacional = (telefone[2:] if len(telefone) in (12, 13)
+                         and telefone.startswith("55") else telefone)
+    erro = "/cliente?erro=Telefone+ou+ano+de+nascimento+inválidos"
+    if len(telefone_nacional) not in (10, 11):
+        return RedirectResponse(url=erro, status_code=303)
+    ano_texto = form.get("data_nascimento", "")
+    if (not isinstance(ano_texto, str) or len(ano_texto) != 4
+            or not ano_texto.isascii() or not ano_texto.isdigit()):
+        return RedirectResponse(url=erro, status_code=303)
+    ano = int(ano_texto)
+    if not 1000 <= ano <= datetime.now(tz_br).year:
+        return RedirectResponse(url=erro, status_code=303)
 
-    if not telefone:
-        return RedirectResponse(url="/cliente?erro=Telefone+inválido", status_code=303)
+    # Aceita DDD com/sem 55, sem autenticar por fragmentos de outro telefone.
+    telefones = (telefone_nacional, "55" + telefone_nacional)
+    stmt = select(Cliente).where(
+        Cliente.telefone.in_(telefones),
+        Cliente.data_nascimento.between(date(ano, 1, 1), date(ano, 12, 31))).limit(2)
+    clientes = (await db.execute(stmt)).scalars().all()
+    if not clientes:
+        telefone_existe = await db.scalar(select(Cliente.id).where(
+            Cliente.telefone.in_(telefones)).limit(1))
+        if telefone_existe is None:
+            return templates.TemplateResponse(
+                "cliente/cadastro.html", {"request": request, "telefone": telefone,
+                                          "ano_nascimento": ano}
+            )
+        return RedirectResponse(url=erro, status_code=303)
+    if len(clientes) != 1:
+        return RedirectResponse(url=erro, status_code=303)
 
-    # ✅ CORREÇÃO: Normalizar telefone para busca flexível
-    telefone_normalizado = normalize_phone_for_search(telefone)
-    
-    # Busca flexível: tenta encontrar cliente com telefone que termina com os dígitos informados
-    stmt = select(Cliente).where(Cliente.telefone.like(f"%{telefone_normalizado}"))
-    res = await db.execute(stmt)
-    cliente = res.scalars().first()
-
-    if cliente:
-        request.session["cliente_id"] = cliente.id
-        request.session["cliente_nome"] = cliente.nome
-        return RedirectResponse(url="/cliente/meus-agendamentos", status_code=303)
-    else:
-        return templates.TemplateResponse(
-            "cliente/cadastro.html", {"request": request, "telefone": telefone}
-        )
+    autenticar_cliente(request, clientes[0])
+    return RedirectResponse(url="/cliente/meus-agendamentos", status_code=303)
 
 
 @router.post("/cliente/cadastrar")
@@ -72,8 +89,7 @@ async def area_cliente_cadastrar(request: Request, db: AsyncSession = Depends(ge
         await db.commit()
         await db.refresh(novo_cliente)
 
-        request.session["cliente_id"] = novo_cliente.id
-        request.session["cliente_nome"] = novo_cliente.nome
+        autenticar_cliente(request, novo_cliente)
         return RedirectResponse(url="/cliente/agendar", status_code=303)
     except Exception as e:
         return RedirectResponse(url=f"/cliente?erro=Erro+ao+cadastrar:+{str(e)}", status_code=303)
@@ -81,7 +97,7 @@ async def area_cliente_cadastrar(request: Request, db: AsyncSession = Depends(ge
 
 @router.get("/cliente/agendar", response_class=HTMLResponse)
 async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_db)):
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -122,46 +138,9 @@ async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_
         except Exception:
             pass
 
-    # 1. Gera TODOS os slots possíveis (passo de 10min) usando a nova função COM DB
-    slots_gerados = await gerar_slots_disponiveis(db, config, data_selecionada, passo_minutos=10)
-
-    # 2. Busca ocupações do banco
-    stmt_ocupados = select(Agendamento.hora, Agendamento.duracao_minutos).where(
-        Agendamento.data == data_selecionada
-    )
-    if barbeiro_id:
-        stmt_ocupados = stmt_ocupados.where(Agendamento.barbeiro_id == int(barbeiro_id))
-
-    ocupados_res = await db.execute(stmt_ocupados)
-    ocupados = ocupados_res.all()  # Lista de tuplas (time, int)
-
-    # 3. Filtra conflitos usando a duração real do serviço selecionado + buffer de 10min
-    # ✅ CORREÇÃO: Passa os horários de ambos os períodos (manhã e tarde) para validar corretamente
-    # Agora slots no final da manhã que ultrapassam 12:00 são bloqueados (ex: 11:50 + 55min = 12:45)
-    
-    # Extrair horários de fechamento da config para passar para filtrar_conflitos
-    horario_fim_manha = None
-    horario_inicio_tarde = None
-    horario_fim_tarde = None
-    
-    if config:
-        try:
-            if config.horario_fim_manha:
-                horario_fim_manha = datetime.strptime(config.horario_fim_manha, "%H:%M").time()
-            if config.horario_inicio_tarde:
-                horario_inicio_tarde = datetime.strptime(config.horario_inicio_tarde, "%H:%M").time()
-            if config.horario_fim_tarde:
-                horario_fim_tarde = datetime.strptime(config.horario_fim_tarde, "%H:%M").time()
-        except (ValueError, TypeError):
-            pass
-    
-    horarios_livres = filtrar_conflitos(
-        slots_gerados, ocupados, 
-        duracao_necessaria=duracao_total, 
-        buffer=10,
-        horario_fim_manha=horario_fim_manha,
-        horario_inicio_tarde=horario_inicio_tarde,
-        horario_fim_tarde=horario_fim_tarde,
+    horarios_livres = await gerar_horarios_livres_cliente(
+        db, config, data_selecionada, duracao_total,
+        barbeiro_id=int(barbeiro_id) if barbeiro_id else None,
     )
 
     # ✅ Obter horário selecionado (para manter marcado)
@@ -191,7 +170,7 @@ async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_
 @router.post("/cliente/agendar/confirmar")
 async def area_cliente_confirmar(request: Request, db: AsyncSession = Depends(get_db)):
     form = await request.form()
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=303)
 
@@ -269,7 +248,7 @@ async def area_cliente_confirmar(request: Request, db: AsyncSession = Depends(ge
 
 @router.get("/cliente/meus-agendamentos", response_class=HTMLResponse)
 async def area_cliente_meus_agendamentos(request: Request, db: AsyncSession = Depends(get_db)):
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=303)
 
@@ -293,6 +272,7 @@ async def area_cliente_meus_agendamentos(request: Request, db: AsyncSession = De
             "request": request,
             "agendamentos": agendamentos,
             "msg": request.query_params.get("msg"),
+            "erro": request.query_params.get("erro"),
             "hoje": hoje,
             "hora_atual": hora_atual,
         },
@@ -304,11 +284,67 @@ async def area_cliente_meus_agendamentos(request: Request, db: AsyncSession = De
 # =============================================================================
 
 
+@router.get("/cliente/editar/{agendamento_id}/horarios-disponiveis",
+            dependencies=[Depends(require_cliente_api)])
+async def consultar_horarios_edicao_cliente(
+    response: Response,
+    agendamento_id: int = Path(..., gt=0),
+    data: date = Query(...),
+    barbeiro: int = Query(..., gt=0),
+    servico: list[int] | None = Query(None),
+    cliente_id: int = Depends(require_cliente_api),
+    db: AsyncSession = Depends(get_db),
+):
+    """Consulta somente a origem do cliente, sem reservar ou alterar a agenda."""
+    headers = {"Cache-Control": "no-store"}
+    response.headers.update(headers)
+    ids = list(dict.fromkeys(servico or []))
+    if any(identifier <= 0 for identifier in ids):
+        raise HTTPException(status_code=422, detail="Informe IDs de serviços positivos.", headers=headers)
+    try:
+        agendamento = (await db.execute(select(
+            Agendamento.id, Agendamento.data, Agendamento.hora,
+            Agendamento.barbeiro_id, Agendamento.pago,
+        ).where(Agendamento.id == agendamento_id,
+                Agendamento.cliente_id == cliente_id))).first()
+        if agendamento is None:
+            raise HTTPException(status_code=404, detail="Agendamento não encontrado.", headers=headers)
+        inicio_original = tz_br.localize(datetime.combine(agendamento.data, agendamento.hora))
+        if agendamento.pago or inicio_original < datetime.now(tz_br):
+            raise HTTPException(status_code=409, detail="Este agendamento não pode ser editado.", headers=headers)
+        if await db.scalar(select(Barbeiro.id).where(Barbeiro.id == barbeiro)) is None:
+            raise HTTPException(status_code=404, detail="Profissional não encontrado.", headers=headers)
+        servicos = (await db.execute(select(Servico.id, Servico.duracao_minutos).where(
+            Servico.id.in_(ids)))).all()
+        if {item.id for item in servicos} != set(ids):
+            raise HTTPException(status_code=404, detail="Um ou mais serviços não foram encontrados.", headers=headers)
+        # Mesma soma por serviço único do POST público; seleção vazia usa 30min.
+        duracao = sum(item.duracao_minutos for item in servicos) if servicos else 30
+        config = (await db.execute(select(Configuracao).limit(1))).scalars().first()
+        horarios = await gerar_horarios_livres_cliente(
+            db, config, data, duracao, barbeiro_id=barbeiro, exclude_id=agendamento.id)
+        if agendamento.data == data and agendamento.barbeiro_id == barbeiro:
+            # Conservar o minuto salvo só se as regras atuais ainda o aceitarem.
+            hora_atual = agendamento.hora.replace(second=0, microsecond=0)
+            valor_atual = hora_atual.strftime("%H:%M")
+            if valor_atual not in horarios and await gerar_horarios_livres_cliente(
+                    db, config, data, duracao, barbeiro_id=barbeiro,
+                    exclude_id=agendamento.id, hora_candidata=hora_atual):
+                horarios = sorted(set(horarios) | {valor_atual})
+        return {"agendamento_id": agendamento.id, "data": data.isoformat(),
+                "barbeiro_id": barbeiro, "servico_ids": ids, "duracao_minutos": duracao,
+                "passo_minutos": 10, "buffer_minutos": 10, "horarios_disponiveis": horarios}
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=500, detail="Não foi possível consultar os horários.", headers=headers) from None
+
+
 @router.get("/cliente/editar/{agendamento_id}", response_class=HTMLResponse)
 async def cliente_editar_agendamento(
     agendamento_id: int, request: Request, db: AsyncSession = Depends(get_db)
 ):
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=303)
 
@@ -343,45 +379,9 @@ async def cliente_editar_agendamento(
 
     duracao_atual = agendamento.duracao_minutos or 30
 
-    # 1. Gera slots
-    slots_gerados = await gerar_slots_disponiveis(db, config, agendamento.data, passo_minutos=10)
-
-    # 2. Busca ocupados (excluindo o próprio agendamento sendo editado)
-    stmt_ocupados = select(Agendamento.hora, Agendamento.duracao_minutos).where(
-        Agendamento.data == agendamento.data,
-        Agendamento.barbeiro_id == agendamento.barbeiro_id,
-        Agendamento.id != agendamento_id,
-    )
-    ocupados_res = await db.execute(stmt_ocupados)
-    ocupados = ocupados_res.all()
-
-    # 3. Filtra
-    # ✅ CORREÇÃO: Passa os horários de ambos os períodos (manhã e tarde) para validar corretamente
-    # Agora slots no final da manhã que ultrapassam 12:00 são bloqueados (ex: 11:50 + 55min = 12:45)
-    
-    # Extrair horários de fechamento da config para passar para filtrar_conflitos
-    horario_fim_manha = None
-    horario_inicio_tarde = None
-    horario_fim_tarde = None
-    
-    if config:
-        try:
-            if config.horario_fim_manha:
-                horario_fim_manha = datetime.strptime(config.horario_fim_manha, "%H:%M").time()
-            if config.horario_inicio_tarde:
-                horario_inicio_tarde = datetime.strptime(config.horario_inicio_tarde, "%H:%M").time()
-            if config.horario_fim_tarde:
-                horario_fim_tarde = datetime.strptime(config.horario_fim_tarde, "%H:%M").time()
-        except (ValueError, TypeError):
-            pass
-    
-    horarios_livres = filtrar_conflitos(
-        slots_gerados, ocupados, 
-        duracao_necessaria=duracao_atual, 
-        buffer=10,
-        horario_fim_manha=horario_fim_manha,
-        horario_inicio_tarde=horario_inicio_tarde,
-        horario_fim_tarde=horario_fim_tarde,
+    horarios_livres = await gerar_horarios_livres_cliente(
+        db, config, agendamento.data, duracao_atual,
+        barbeiro_id=agendamento.barbeiro_id, exclude_id=agendamento_id,
     )
 
     agora_edit = datetime.now(tz_br)
@@ -412,39 +412,55 @@ async def cliente_editar_agendamento(
 async def cliente_editar_agendamento_action(
     agendamento_id: int, request: Request, db: AsyncSession = Depends(get_db)
 ):
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=303)
 
     form = await request.form()
 
-    # Buscar agendamento original
-    stmt = (
-        select(Agendamento)
-        .options(
-            selectinload(Agendamento.cliente),
-            selectinload(Agendamento.barbeiro),
-            selectinload(Agendamento.servicos),
-        )
-        .where(Agendamento.id == agendamento_id, Agendamento.cliente_id == cliente_id)
-    )
-    res = await db.execute(stmt)
-    agendamento = res.scalars().first()
-
-    if not agendamento:
-        return RedirectResponse(
-            url="/cliente/meus-agendamentos?erro=Agendamento+não+encontrado",
-            status_code=303,
-        )
-
-    # Salvar dados antigos para notificação
-    data_antiga = agendamento.data.strftime("%d/%m/%Y")
-    hora_antiga = agendamento.hora.strftime("%H:%M")
-    barbeiro_nome = agendamento.barbeiro.nome
-    cliente_nome = agendamento.cliente.nome
-    servicos_nomes_antigos = [s.nome for s in agendamento.servicos]
-
     try:
+        await bloquear_remarcacao_agendamento(
+            db, agendamento_id,
+            form.get("barbeiro") or None,
+            cliente_id=cliente_id,
+        )
+        # Buscar agendamento original
+        stmt = (
+            select(Agendamento)
+            .options(
+                selectinload(Agendamento.cliente),
+                selectinload(Agendamento.barbeiro),
+                selectinload(Agendamento.servicos),
+            )
+            .where(Agendamento.id == agendamento_id, Agendamento.cliente_id == cliente_id)
+        )
+        res = await db.execute(stmt)
+        agendamento = res.scalars().first()
+
+        if not agendamento:
+            return RedirectResponse(
+                url="/cliente/meus-agendamentos?erro=Agendamento+não+encontrado",
+                status_code=303,
+            )
+
+        if agendamento.pago:
+            return RedirectResponse(url="/cliente/meus-agendamentos?erro=Agendamento+pago:+alteração+ou+exclusão+bloqueada", status_code=303)
+
+        inicio_original = tz_br.localize(datetime.combine(agendamento.data, agendamento.hora))
+        if inicio_original < datetime.now(tz_br):
+            await db.rollback()
+            return RedirectResponse(
+                url="/cliente/meus-agendamentos?erro=Este+agendamento+não+pode+ser+editado",
+                status_code=303,
+            )
+
+        # Salvar dados antigos para notificação
+        data_antiga = agendamento.data.strftime("%d/%m/%Y")
+        hora_antiga = agendamento.hora.strftime("%H:%M")
+        barbeiro_nome = agendamento.barbeiro.nome
+        cliente_nome = agendamento.cliente.nome
+        servicos_nomes_antigos = [s.nome for s in agendamento.servicos]
+
         nova_data = datetime.strptime(form["data"], "%Y-%m-%d").date()
         nova_hora = datetime.strptime(form["hora"], "%H:%M").time()
         novo_barbeiro_id = int(form["barbeiro"])
@@ -456,45 +472,16 @@ async def cliente_editar_agendamento_action(
         servicos_sel = res_serv.scalars().all()
         nova_duracao = sum(s.duracao_minutos for s in servicos_sel) if servicos_sel else 30
 
-        # ✅ 2. Verificar Disponibilidade (Conflito com outros clientes)
-        # Usamos a função verificar_disponibilidade que já checa sobreposição baseada na duração
-        # ✅ CORREÇÃO: Passa buffer=10 para validar conflitos com margem de limpeza
-        ocupado = await verificar_disponibilidade(
-            db,
-            novo_barbeiro_id,
-            nova_data,
-            nova_hora,
-            duracao_minutos=nova_duracao,
-            exclude_id=agendamento_id,  # Exclui o próprio agendamento da verificação
-            buffer=10,  # ✅ Buffer de 10min entre agendamentos
+        config = (await db.execute(select(Configuracao).limit(1))).scalars().first()
+        await validar_horario_cliente(
+            db, config, nova_data, nova_hora, nova_duracao,
+            novo_barbeiro_id, exclude_id=agendamento_id,
         )
-
-        if ocupado:
-            return RedirectResponse(
-                url=f"/cliente/editar/{agendamento_id}?erro=Horário+indisponível+para+a+nova+duração+selecionada.",
-                status_code=303,
-            )
-
-        # ✅ 3. Verificar Horário de Funcionamento (Ex: Sábado até 12h)
-        from app.models.configuracao import Configuracao
-
-        stmt_config = select(Configuracao).limit(1)
-        res_config = await db.execute(stmt_config)
-        config = res_config.scalars().first()
-
-        if config:
-            # ✅ Usa a função utilitária que valida corretamente os dois períodos (manhã/tarde)
-            await validar_horario_funcionamento(
-                data=nova_data,
-                hora_inicio=nova_hora,
-                duracao_minutos=nova_duracao,
-                config=config,
-                tolerancia_minutos=5,
-            )
 
         # --- Se passou pelas validações, atualiza o banco ---
 
         # Atualizar dados básicos
+        reiniciar_lembretes_remarcacao(agendamento, nova_data, nova_hora)
         agendamento.data = nova_data
         agendamento.hora = nova_hora
         agendamento.barbeiro_id = novo_barbeiro_id
@@ -572,10 +559,11 @@ async def cliente_editar_agendamento_action(
 async def cliente_cancelar_agendamento(
     agendamento_id: int, request: Request, db: AsyncSession = Depends(get_db)
 ):
-    cliente_id = request.session.get("cliente_id")
+    cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=303)
 
+    await bloquear_remarcacao_agendamento(db, agendamento_id, cliente_id=cliente_id)
     stmt = (
         select(Agendamento)
         .options(
@@ -597,7 +585,10 @@ async def cliente_cancelar_agendamento(
         data_iso = agendamento.data.strftime("%Y-%m-%d")
         agendamento_id_para_notificacao = agendamento.id
 
-        # 🔔 Criar notificação in-app de cancelamento ANTES de deletar o agendamento
+        # Agora sim, deletar o agendamento
+        await db.delete(agendamento)
+        await db.commit()
+        # 🔔 Criar notificação in-app de cancelamento APÓS excluir o agendamento
         try:
             await NotificacaoService.criar_notificacao(
                 db=db,
@@ -613,9 +604,10 @@ async def cliente_cancelar_agendamento(
                 icone="❌",
                 cor="red",
                 link=f"/agendamentos?data={data_iso}",
-                agendamento_id=agendamento_id_para_notificacao,
+                agendamento_id=None,
                 data_agendamento=data_iso,
                 dados_extra={
+                    "agendamento_id": agendamento_id_para_notificacao,
                     "cliente_nome": cliente_nome,
                     "barbeiro_nome": barbeiro_nome,
                     "servicos": servicos_nomes,
@@ -627,9 +619,6 @@ async def cliente_cancelar_agendamento(
         except Exception as e:
             print(f"⚠️ Erro ao criar notificação de cancelamento: {e}")
 
-        # Agora sim, deletar o agendamento
-        await db.delete(agendamento)
-        await db.commit()
         
         # 🔍 Registrar auditoria de cancelamento pelo cliente
         try:
@@ -843,6 +832,5 @@ async def enviar_notificacoes_cancelamento(
 
 @router.get("/cliente/sair")
 async def cliente_logout(request: Request):
-    request.session.pop("cliente_id", None)
-    request.session.pop("cliente_nome", None)
+    limpar_sessao_cliente(request)
     return RedirectResponse(url="/cliente", status_code=303)

@@ -1,5 +1,9 @@
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.staticfiles import StaticFiles
+from app.core.auth import (
+    require_staff_page, require_staff_api,
+    require_notifications_access, require_audit_access, require_blocks_access,
+)
 from starlette.middleware.sessions import SessionMiddleware
 from app.database import engine, Base, AsyncSessionLocal
 from app.models.configuracao import Configuracao
@@ -10,6 +14,7 @@ from app.routers import (
     relatorios,
     cliente_publico,
     admin_config,
+    admin_bloqueios,
     fila_espera,
     api_clientes,
     api_agendamentos,
@@ -179,18 +184,19 @@ app.mount("/static", StaticFiles(directory=static_path), name="static")
 
 # Incluir routers
 app.include_router(auth.router)
-app.include_router(agenda.router)
-app.include_router(cadastros.router)
-app.include_router(relatorios.router)
+app.include_router(agenda.router, dependencies=[Depends(require_staff_page)])
+app.include_router(cadastros.router, dependencies=[Depends(require_staff_page)])
+app.include_router(relatorios.router, dependencies=[Depends(require_staff_page)])
 app.include_router(cliente_publico.router)
-app.include_router(admin_config.router)
+app.include_router(admin_config.router, dependencies=[Depends(require_staff_page)])
+app.include_router(admin_bloqueios.router, dependencies=[Depends(require_blocks_access)])
 app.include_router(fila_espera.router)
-app.include_router(notificacoes.router)
-app.include_router(auditoria.router)  # ← NOVO: Auditoria de agendamentos
+app.include_router(notificacoes.router, dependencies=[Depends(require_notifications_access)])
+app.include_router(auditoria.router, dependencies=[Depends(require_audit_access)])  # ← NOVO: Auditoria de agendamentos
 
 # Incluir routers de API REST
-app.include_router(api_clientes.router)
-app.include_router(api_agendamentos.router)
+app.include_router(api_clientes.router, dependencies=[Depends(require_staff_api)])
+app.include_router(api_agendamentos.router, dependencies=[Depends(require_staff_api)])
 
 
 @app.get(

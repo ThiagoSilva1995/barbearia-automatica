@@ -13,6 +13,7 @@ from typing import List, Optional
 from datetime import date
 
 from app.database import get_db
+from app.services import admin_service
 from app.models import Cliente
 from app.schemas.cliente import ClienteCreate, ClienteResponse, ClienteUpdate
 from app.utils.phone_utils import format_phone_for_storage
@@ -283,19 +284,16 @@ async def excluir_cliente(
     ⚠️ **ATENÇÃO**: Esta ação não pode ser desfeita.
     Se o cliente tiver agendamentos, considere desativar em vez de excluir.
     """
-    stmt = select(Cliente).where(Cliente.id == cliente_id)
-    result = await db.execute(stmt)
-    cliente = result.scalars().first()
-    
-    if not cliente:
+    try:
+        sucesso = await admin_service.excluir_cliente(db, cliente_id)
+    except ValueError as error:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail=str(error))
+    if not sucesso:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Cliente com ID {cliente_id} não encontrado"
+            detail=f"Cliente com ID {cliente_id} não encontrado",
         )
-    
-    await db.delete(cliente)
-    await db.commit()
-    
     return None
 
 

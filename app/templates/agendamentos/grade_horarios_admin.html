@@ -1,0 +1,28 @@
+<section data-grade-horarios="{{ prefixo_grade }}"
+    {% if agendamento_grade %}data-agendamento-id="{{ agendamento_grade.id }}" data-hora-atual="{{ agendamento_grade.hora.strftime('%H:%M') }}"{% endif %}
+    class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+    <h2 id="{{ prefixo_grade }}-horarios-titulo" class="text-lg font-semibold text-slate-900">Horários disponíveis</h2>
+    <p id="{{ prefixo_grade }}-horarios-status" role="status" class="mt-1 text-sm text-slate-700">
+        {% if agendamento_grade %}Consultando horários disponíveis…{% else %}Escolha a data, o barbeiro e pelo menos um serviço para ver as vagas.{% endif %}
+    </p>
+    <div id="{{ prefixo_grade }}-horarios-opcoes" class="mt-3 space-y-3" hidden>
+        <div>
+            <label for="{{ prefixo_grade }}-periodo" class="mb-1.5 block text-sm font-semibold text-slate-900">Período</label>
+            <select id="{{ prefixo_grade }}-periodo"
+                class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:outline-blue-700 sm:w-auto"></select>
+        </div>
+        <div id="{{ prefixo_grade }}-grade-horarios" role="radiogroup" aria-labelledby="{{ prefixo_grade }}-horarios-titulo"
+            class="grid grid-cols-2 gap-2 min-[360px]:grid-cols-3 sm:grid-cols-5 lg:grid-cols-6"></div>
+    </div>
+    <select id="{{ prefixo_grade }}-hora" name="hora" required hidden disabled>
+        <option value="">Selecione um horário</option>
+    </select>
+    <button id="{{ prefixo_grade }}-horarios-repetir" type="button" hidden
+        class="mt-2 min-h-[44px] rounded-lg px-2 text-sm font-semibold text-blue-800 underline focus-visible:outline-blue-700">
+        Tentar novamente
+    </button>
+    <a id="{{ prefixo_grade }}-horarios-entrar" href="/login" hidden
+        class="mt-2 text-sm font-semibold text-blue-800 underline focus-visible:outline-blue-700">Entrar novamente</a>
+    <noscript><p class="mt-2 text-sm text-red-900">Ative o JavaScript para consultar os horários disponíveis.</p></noscript>
+</section>
+<p id="{{ prefixo_grade }}-hora-selecionada" class="text-sm font-semibold text-slate-800 sm:text-right" role="status"></p>

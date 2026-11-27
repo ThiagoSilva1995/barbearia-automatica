@@ -1,5 +1,5 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, case, or_
 from sqlalchemy.orm import selectinload
 from datetime import date, timedelta
 from decimal import Decimal
@@ -9,6 +9,7 @@ import re
 from app.utils.formatters import format_name
 
 from app.models import Cliente, Barbeiro, Servico, Produto, Agendamento
+from app.services.coordenacao_agenda import bloquear_exclusao_cliente
 
 # ==========================================
 # CLIENTES
@@ -60,6 +61,53 @@ async def get_clientes_com_visitas(db: AsyncSession):
         )
 
     return clientes_com_visitas
+
+
+async def get_pagina_clientes_com_visitas(db: AsyncSession, *, q: str = "", pagina: int = 1):
+    """Filtra/pagina clientes e agrega as visitas só dos IDs exibidos, sem escrita."""
+    if not isinstance(q, str) or len(q) > 200:
+        raise ValueError("Busca deve ter até 200 caracteres.")
+    if type(pagina) is not int or pagina < 1:
+        raise ValueError("Página deve ser um inteiro positivo.")
+    q = q.strip()
+    criterios = []
+    if q:
+        busca = Cliente.nome.icontains(q, autoescape=True)
+        # Formatos nacionais/com 55 e pontuação comum; não alterar dados salvos.
+        if re.fullmatch(r"[0-9\s()+.\-]+", q) and re.search(r"[0-9]", q):
+            digitos = re.sub(r"[^0-9]", "", q)
+            telefone = Cliente.telefone
+            for separador in (" ", "+", "(", ")", "-", ".", "\t", "\r", "\n"):
+                telefone = func.replace(telefone, separador, "")
+            busca = or_(busca, telefone.contains(digitos, autoescape=True))
+        criterios.append(busca)
+    total = await db.scalar(select(func.count(Cliente.id)).where(*criterios)) or 0
+    por_pagina = 25
+    total_paginas = max(1, (total + por_pagina - 1) // por_pagina)
+    pagina = min(pagina, total_paginas)
+    offset = (pagina - 1) * por_pagina
+    clientes = (await db.execute(select(Cliente).where(*criterios)
+        .order_by(Cliente.nome, Cliente.id).offset(offset).limit(por_pagina))).scalars().all()
+    contagens = {}
+    if clientes:
+        # Preserva o mesmo hoje/corte semanal do helper legado.
+        hoje = date.today()
+        rows = (await db.execute(select(
+            Agendamento.cliente_id, func.count(Agendamento.id).label("total"),
+            func.sum(case((Agendamento.data >= hoje - timedelta(days=7), 1), else_=0)).label("semana"),
+        ).where(Agendamento.cliente_id.in_([c.id for c in clientes]), Agendamento.data <= hoje)
+          .group_by(Agendamento.cliente_id))).all()
+        contagens = {row.cliente_id: (int(row.total), int(row.semana)) for row in rows}
+    itens = []
+    for cliente in clientes:
+        historico, semana = contagens.get(cliente.id, (0, 0))
+        itens.append({"cliente": cliente, "visitas_ultima_semana": semana, "visitas_total": historico})
+    return {
+        "clientes": itens, "q": q, "pagina": pagina, "por_pagina": por_pagina,
+        "total_clientes": total, "total_paginas": total_paginas,
+        "inicio": offset + 1 if clientes else 0, "fim": offset + len(clientes) if clientes else 0,
+        "tem_anterior": pagina > 1, "tem_proxima": pagina < total_paginas,
+    }
 
 
 async def criar_cliente(
@@ -120,14 +168,22 @@ async def atualizar_cliente(
 
 
 async def excluir_cliente(db: AsyncSession, cliente_id: int):
-    stmt = select(Cliente).where(Cliente.id == cliente_id)
-    result = await db.execute(stmt)
-    cliente = result.scalars().first()
-    if cliente:
+    try:
+        cliente = await bloquear_exclusao_cliente(db, cliente_id)
+        if cliente is None:
+            await db.rollback()
+            return False
+        pago_id = (await db.execute(select(Agendamento.id).where(
+            Agendamento.cliente_id == cliente_id, Agendamento.pago.is_(True)
+        ).limit(1))).scalar_one_or_none()
+        if pago_id is not None:
+            raise ValueError("Cliente possui agendamento pago e não pode ser excluído.")
         await db.delete(cliente)
         await db.commit()
         return True
-    return False
+    except Exception:
+        await db.rollback()
+        raise
 
 
 # ==========================================

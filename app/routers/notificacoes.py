@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,42 +14,52 @@ templates = Jinja2Templates(directory="app/templates")
 
 
 @router.get("/", response_class=HTMLResponse)
-async def notificacoes_page(request: Request, db: AsyncSession = Depends(get_db)):
+async def notificacoes_page(request: Request, db: AsyncSession = Depends(get_db),
+                            pagina: int = Query(1, ge=1, le=2147483647)):
     """Página completa de notificações"""
-    # Verificar se está logado
-    if not request.session.get("user"):
-        return RedirectResponse(url="/login", status_code=303)
-    
-    notificacoes = await NotificacaoService.listar_notificacoes(db, limite=100)
+    # A sessão e os três papéis são verificados pela dependência central do router.
+    try:
+        resultado = await NotificacaoService.paginar_notificacoes(db, pagina=pagina, limite=100)
+        notificacoes = resultado["notificacoes"]
+    except Exception:
+        logger.error("Erro ao carregar a página de notificações")
+        raise HTTPException(status_code=500, detail="Não foi possível carregar as notificações.")
     
     return templates.TemplateResponse(
         "notificacoes.html",
         {
             "request": request,
             "notificacoes": notificacoes,
-            "user": request.session.get("user"),
+            "paginacao": resultado["paginacao"],
+            "user": {"name": request.session.get("user_name") or "Equipe",
+                     "role": request.session.get("user_role")},
         }
     )
 
 
 @router.get("/api/notificacoes")
 async def api_listar_notificacoes(
-    limite: int = 10,
+    limite: int = Query(10, ge=1, le=200),
+    pagina: Optional[int] = Query(None, ge=1, le=2147483647),
     apenas_nao_lidas: bool = False,
     tipo: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ):
     """API: Lista notificações"""
     try:
-        notificacoes = await NotificacaoService.listar_notificacoes(
-            db, 
-            limite=limite, 
-            apenas_nao_lidas=apenas_nao_lidas,
-            tipo=tipo
-        )
-        
+        paginacao = None
+        if pagina is None:
+            # O polling existente mantém seu contrato e não acrescenta COUNT.
+            notificacoes = await NotificacaoService.listar_notificacoes(
+                db, limite=limite, apenas_nao_lidas=apenas_nao_lidas, tipo=tipo)
+        else:
+            resultado = await NotificacaoService.paginar_notificacoes(
+                db, pagina=pagina, limite=limite, apenas_nao_lidas=apenas_nao_lidas, tipo=tipo)
+            notificacoes, paginacao = resultado["notificacoes"], resultado["paginacao"]
+
         return {
             "sucesso": True,
+            **({"paginacao": paginacao} if paginacao is not None else {}),
             "notificacoes": [
                 {
                     "id": n.id,
@@ -69,8 +79,8 @@ async def api_listar_notificacoes(
             ]
         }
     except Exception as e:
-        logger.error(f"Erro ao listar notificações: {e}")
-        return {"sucesso": False, "erro": str(e)}
+        logger.error("Erro ao listar notificações")
+        return {"sucesso": False, "erro": "Não foi possível listar as notificações."}
 
 
 @router.get("/api/notificacoes/nao-lidas")
@@ -80,7 +90,7 @@ async def api_contar_nao_lidas(db: AsyncSession = Depends(get_db)):
         count = await NotificacaoService.contar_nao_lidas(db)
         return {"sucesso": True, "count": count}
     except Exception as e:
-        logger.error(f"Erro ao contar notificações não lidas: {e}")
+        logger.error("Erro ao contar notificações não lidas")
         return {"sucesso": False, "count": 0}
 
 
@@ -99,8 +109,8 @@ async def api_marcar_como_lida(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Erro ao marcar notificação como lida: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Erro ao marcar notificação como lida")
+        raise HTTPException(status_code=500, detail="Não foi possível concluir a operação de notificação.")
 
 
 @router.post("/api/notificacoes/ler-todas")
@@ -115,8 +125,8 @@ async def api_marcar_todas_como_lidas(db: AsyncSession = Depends(get_db)):
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Erro ao marcar todas como lidas: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Erro ao marcar todas como lidas")
+        raise HTTPException(status_code=500, detail="Não foi possível concluir a operação de notificação.")
 
 
 @router.delete("/api/notificacoes/{notificacao_id}")
@@ -134,13 +144,13 @@ async def api_excluir_notificacao(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Erro ao excluir notificação: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Erro ao excluir notificação")
+        raise HTTPException(status_code=500, detail="Não foi possível concluir a operação de notificação.")
 
 
 @router.post("/api/notificacoes/limpar-antigas")
 async def api_limpar_antigas(
-    dias: int = 30,
+    dias: int = Query(30, ge=1, le=3650),
     db: AsyncSession = Depends(get_db)
 ):
     """API: Limpa notificações antigas"""
@@ -152,5 +162,5 @@ async def api_limpar_antigas(
             "quantidade": quantidade
         }
     except Exception as e:
-        logger.error(f"Erro ao limpar notificações antigas: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Erro ao limpar notificações antigas")
+        raise HTTPException(status_code=500, detail="Não foi possível concluir a operação de notificação.")
