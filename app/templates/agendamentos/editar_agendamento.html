@@ -80,6 +80,11 @@
         {% with prefixo_grade = 'edicao-admin', agendamento_grade = agendamento %}
             {% include 'agendamentos/grade_horarios_admin.html' %}
         {% endwith %}
+        {% if exibir_promocoes_admin|default(false) %}
+            {% with contexto_promocoes = 'admin' %}
+                {% include 'cliente/resumo_promocoes.html' %}
+            {% endwith %}
+        {% endif %}
 
         <div class="grid gap-2 sm:flex sm:justify-end">
             <button type="submit" disabled

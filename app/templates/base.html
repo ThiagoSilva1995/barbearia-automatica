@@ -16,6 +16,10 @@
     {% if request.session.get('is_logged') %}
     {% set perfil_menu = request.session.get('user_role') %}
     {% set exibe_gestao = perfil_menu in ['admin', 'super_admin'] %}
+    {% set app_menu = request.scope.get('app') if request.scope is defined else none %}
+    {% set exibe_menu_promocoes = exibe_gestao and request.session.get('is_logged') is sameas true
+        and app_menu and app_menu.state.exibir_menu_promocoes|default(false) is sameas true
+        and app_menu.state.promocoes|default(none) is not none %}
     <header class="bg-white shadow-sm sticky top-0 z-50 border-b border-gray-200">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="flex h-16 items-center justify-between gap-3">
@@ -87,6 +91,11 @@
                                 <a href="/estatisticas" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-chart-line mr-2 text-gray-400"></i> Relatórios
                                 </a>
+                                {% if exibe_menu_promocoes %}
+                                <a href="/admin/promocoes" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
+                                    <i class="fas fa-tags mr-2 text-gray-400" aria-hidden="true"></i> Promoções
+                                </a>
+                                {% endif %}
                                 <a href="/auditoria" class="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 hover:text-blue-600 transition">
                                     <i class="fas fa-search mr-2 text-gray-400" aria-hidden="true"></i> Auditoria
                                 </a>
@@ -187,6 +196,11 @@
                 <a href="/estatisticas" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-chart-line w-6"></i> Relatórios
                 </a>
+                {% if exibe_menu_promocoes %}
+                <a href="/admin/promocoes" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
+                    <i class="fas fa-tags w-6" aria-hidden="true"></i> Promoções
+                </a>
+                {% endif %}
                 <a href="/auditoria" class="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-blue-600 hover:bg-gray-50">
                     <i class="fas fa-search w-6" aria-hidden="true"></i> Auditoria
                 </a>
@@ -280,61 +294,91 @@
         })();
 
         // 🔄 Estados de Carregamento (Loading) em Botões de Submit
-        // Previne cliques múltiplos e duplicidade de ações
+        // Previne cliques múltiplos e duplicidade de ações (respeitando defaultPrevented e bfcache)
         document.addEventListener('submit', function(e) {
+            if (e.defaultPrevented) return;
             const form = e.target;
-            const submitBtn = form.querySelector('button[type="submit"]') || form.querySelector('input[type="submit"]');
-            
+            if (!form || !(form instanceof HTMLFormElement)) return;
+            const isPost = (form.method || '').toLowerCase() === 'post';
+            if (isPost && form.dataset.emEnvio === '1') {
+                e.preventDefault();
+                return;
+            }
+            const submitBtn = e.submitter || form.querySelector('button[type="submit"]') || form.querySelector('input[type="submit"]');
+            if (isPost) {
+                form.dataset.emEnvio = '1';
+            }
+
             if (submitBtn && !submitBtn.disabled) {
-                // Salva o texto original
-                const originalText = submitBtn.innerHTML;
-                const originalClasses = submitBtn.className;
-                
-                // Desabilita o botão
+                submitBtn.dataset.originalHtml = submitBtn.innerHTML;
+                submitBtn.dataset.originalClasses = submitBtn.className;
                 submitBtn.disabled = true;
-                
-                // Adiciona estado de loading visual
-                submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Processando...';
+                submitBtn.setAttribute('aria-busy', 'true');
+                if (submitBtn.tagName === 'INPUT') {
+                    submitBtn.dataset.originalValue = submitBtn.value;
+                    submitBtn.value = 'Processando...';
+                } else {
+                    submitBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Processando...';
+                }
                 submitBtn.classList.add('opacity-75', 'cursor-not-allowed');
-                
-                // Se for um link que age como submit (ex: alguns forms customizados), restaura após 3s por segurança
-                setTimeout(() => {
-                    if (submitBtn.disabled) {
-                        submitBtn.disabled = false;
-                        submitBtn.innerHTML = originalText;
-                        submitBtn.className = originalClasses;
-                    }
-                }, 5000);
             }
         });
 
-        // Também aplica loading em botões de ação críticos (ex: confirmar pagamento, excluir)
+        // Também protege links/botões de ação críticos contra duplo clique (inclusive após confirm())
         document.addEventListener('click', function(e) {
             const btn = e.target.closest('button') || e.target.closest('a');
             if (!btn) return;
-            
-            // Verifica se é um botão de ação crítica (tem classe de perigo ou é um link de ação)
-            const isCriticalAction = btn.classList.contains('btn-danger') || 
-                                     btn.classList.contains('bg-red-600') ||
-                                     btn.href?.includes('remover') ||
-                                     btn.href?.includes('confirmar');
-            
-            if (isCriticalAction && !btn.disabled && !btn.classList.contains('opacity-75')) {
-                // Não desabilitar se tiver onclick com confirm() que pode cancelar
-                if (btn.getAttribute('onclick')?.includes('confirm')) return;
-                
-                const originalText = btn.innerHTML;
-                btn.disabled = true;
-                btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
-                btn.classList.add('opacity-75', 'cursor-not-allowed');
-                
-                // Restaura após 3 segundos por segurança
-                setTimeout(() => {
-                    btn.disabled = false;
-                    btn.innerHTML = originalText;
-                    btn.classList.remove('opacity-75', 'cursor-not-allowed');
-                }, 3000);
+            if (btn.dataset.emEnvio === '1') {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                return;
             }
+            if (e.defaultPrevented) return;
+
+            if (btn.tagName === 'A' && (btn.target === '_blank' || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0)) return;
+
+            const isCriticalAction = btn.classList.contains('btn-danger') ||
+                                     btn.classList.contains('bg-red-600') ||
+                                     (btn.href && (btn.href.includes('remover') || btn.href.includes('confirmar')));
+
+            if (isCriticalAction && !btn.disabled) {
+                if (btn.tagName === 'BUTTON' && (!btn.type || btn.type.toLowerCase() === 'submit') && btn.form) {
+                    return;
+                }
+                btn.dataset.emEnvio = '1';
+                btn.dataset.originalHtml = btn.innerHTML;
+                if (btn.tagName === 'BUTTON') {
+                    btn.disabled = true;
+                } else {
+                    btn.setAttribute('aria-disabled', 'true');
+                }
+                btn.classList.add('opacity-75', 'cursor-not-allowed', 'pointer-events-none');
+                btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+            }
+        });
+
+        window.addEventListener('pageshow', function() {
+            document.querySelectorAll('form[data-em-envio="1"]').forEach(function(form) {
+                delete form.dataset.emEnvio;
+            });
+            document.querySelectorAll('[aria-busy="true"], [data-em-envio="1"]').forEach(function(el) {
+                delete el.dataset.emEnvio;
+                el.disabled = false;
+                el.removeAttribute('aria-busy');
+                el.removeAttribute('aria-disabled');
+                el.classList.remove('opacity-75', 'cursor-not-allowed', 'pointer-events-none');
+                if (el.tagName === 'INPUT' && el.dataset.originalValue !== undefined) {
+                    el.value = el.dataset.originalValue;
+                    delete el.dataset.originalValue;
+                } else if (el.dataset.originalHtml !== undefined) {
+                    el.innerHTML = el.dataset.originalHtml;
+                    delete el.dataset.originalHtml;
+                }
+                if (el.dataset.originalClasses !== undefined) {
+                    el.className = el.dataset.originalClasses;
+                    delete el.dataset.originalClasses;
+                }
+            });
         });
     </script>
 

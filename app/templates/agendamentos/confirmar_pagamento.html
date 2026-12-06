@@ -3,6 +3,7 @@
 {% block title %}Confirmar Pagamento - Gestão de Barbearia{% endblock %}
 
 {% block content %}
+{% set resumo_promocoes_ativo = exibir_promocoes_pagamento|default(false) %}
 <div class="mx-auto max-w-5xl">
     <div class="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 sm:mb-5">
         <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Confirmar pagamento</h1>
@@ -97,30 +98,81 @@
         </div>
 
         <!-- Rodapé: Totais e Botão -->
-        <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:col-span-2">
+        <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:col-span-2"{% if resumo_promocoes_ativo %} data-promocoes-pagamento="{{ agendamento.id }}"{% endif %}>
             <h2 class="mb-3 text-lg font-semibold text-slate-900">Resumo do pagamento</h2>
-            <dl class="space-y-2 tabular-nums">
+            {% if resumo_promocoes_ativo %}
+            <p data-pagamento-status role="status" aria-atomic="true" tabindex="-1"
+                class="mb-3 rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-800 focus-visible:outline-blue-700">
+                Aguardando os valores do pagamento.
+            </p>
+            <button type="button" data-pagamento-repetir hidden
+                class="mb-3 min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm font-semibold text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-700">
+                Atualizar valores
+            </button>
+            <a href="/login" data-pagamento-entrar hidden
+                class="mb-3 min-h-[44px] px-2 py-3 text-sm font-semibold text-blue-800 underline focus-visible:outline-blue-700">
+                Entrar novamente
+            </a>
+            <div data-pagamento-garantia hidden class="mb-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+                <p class="font-semibold">Oferta garantida</p>
+                <p data-pagamento-oferta class="break-words"></p>
+                <p data-pagamento-situacao-garantia class="mt-1"></p>
+            </div>
+            {% endif %}
+            <dl class="space-y-2 tabular-nums"{% if resumo_promocoes_ativo %} data-pagamento-valores aria-busy="false"{% endif %}>
                 <div class="flex justify-between gap-3 text-sm">
                     <dt class="text-slate-600">Serviços</dt>
-                    <dd id="total-servicos" class="text-right font-semibold text-slate-900">R$ 0,00</dd>
+                    <dd id="total-servicos" class="text-right font-semibold text-slate-900">{{ '—' if resumo_promocoes_ativo else 'R$ 0,00' }}</dd>
                 </div>
                 <div class="flex justify-between gap-3 text-sm">
                     <dt class="text-slate-600">Produtos</dt>
-                    <dd id="total-produtos" class="text-right font-semibold text-slate-900">R$ 0,00</dd>
+                    <dd id="total-produtos" class="text-right font-semibold text-slate-900">{{ '—' if resumo_promocoes_ativo else 'R$ 0,00' }}</dd>
                 </div>
+                {% if resumo_promocoes_ativo %}
+                <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 border-t border-slate-200 pt-2 text-sm">
+                    <dt class="text-slate-600">Subtotal bruto</dt>
+                    <dd data-pagamento-subtotal class="font-semibold text-slate-900">—</dd>
+                </div>
+                <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 text-sm">
+                    <dt class="text-emerald-800">Desconto</dt>
+                    <dd data-pagamento-desconto class="font-semibold text-emerald-800">—</dd>
+                </div>
+                {% endif %}
                 <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-slate-200 pt-3">
-                    <dt class="font-semibold text-slate-900">Valor total</dt>
-                    <dd id="total-geral" class="text-2xl font-bold leading-tight text-green-800 sm:text-3xl">R$ 0,00</dd>
+                    <dt class="font-semibold text-slate-900">{{ 'Total líquido' if resumo_promocoes_ativo else 'Valor total' }}</dt>
+                    <dd id="total-geral" class="text-2xl font-bold leading-tight text-green-800 sm:text-3xl">{{ '—' if resumo_promocoes_ativo else 'R$ 0,00' }}</dd>
                 </div>
             </dl>
-            <button type="submit"
-                class="mt-4 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-green-800 px-4 py-2 text-base font-semibold text-white hover:bg-green-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-800 sm:ml-auto sm:w-auto">
+            {% if resumo_promocoes_ativo and request.session.get('is_logged') is sameas true and request.session.get('user_role') in ['admin', 'super_admin'] %}
+            <fieldset data-pagamento-retirada hidden class="mt-4 rounded-lg border border-slate-200 p-3">
+                <legend class="sr-only">Retirada da garantia</legend>
+                <label for="pagamento-retirar-garantia" class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm font-semibold text-slate-900">
+                    <input type="checkbox" id="pagamento-retirar-garantia" class="h-5 w-5 shrink-0 accent-blue-700 focus-visible:outline-blue-700">
+                    Retirar garantia
+                </label>
+                <div data-pagamento-motivo hidden>
+                    <label for="pagamento-motivo-retirada" class="mb-1 block text-sm font-semibold text-slate-900">Motivo da retirada</label>
+                    <textarea id="pagamento-motivo-retirada" rows="2" aria-describedby="pagamento-motivo-ajuda"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 text-base text-slate-900 focus-visible:outline-blue-700"></textarea>
+                    <p id="pagamento-motivo-ajuda" class="mt-1 text-sm text-slate-600">Informe o motivo da retirada, com até 500 caracteres.</p>
+                </div>
+            </fieldset>
+            {% endif %}
+            {% if resumo_promocoes_ativo %}
+            <button type="button" data-pagamento-aceitar hidden
+                class="mt-4 min-h-[48px] rounded-xl border border-blue-700 px-4 py-2 text-sm font-semibold text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-700">
+                Aceitar valores
+            </button>
+            {% endif %}
+            <button type="submit"{% if resumo_promocoes_ativo %} disabled{% endif %}
+                class="mt-4 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-green-800 px-4 py-2 text-base font-semibold text-white hover:bg-green-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-800{% if resumo_promocoes_ativo %} disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-700{% endif %} sm:ml-auto sm:w-auto">
                 <i class="fas fa-check" aria-hidden="true"></i> Confirmar pagamento
             </button>
         </div>
     </form>
 </div>
 
+{% if not resumo_promocoes_ativo %}
 <!-- Script de Cálculo em Tempo Real -->
 <script>
     function formatMoney(value) {
@@ -158,4 +210,7 @@
     // Calcular ao carregar a página (para pegar os valores iniciais)
     calculateTotal();
 </script>
+{% else %}
+<script type="module" src="/static/js/promocoes_pagamento.js"></script>
+{% endif %}
 {% endblock %}

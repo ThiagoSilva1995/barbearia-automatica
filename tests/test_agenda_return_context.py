@@ -1,4 +1,5 @@
 """Origem da Agenda: parâmetros de navegação sem alterar os dados da reserva."""
+from exclusoes_test_support import excluir_com_csrf
 from datetime import date, time
 from urllib.parse import parse_qs, urlsplit
 import unittest
@@ -251,7 +252,7 @@ class AgendaReturnContextTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_removal_success_keeps_origin_and_stock(self):
         from app.models import Agendamento, Produto
-        response = await self.client.get('/remover-agendamento/1',params=ORIGIN)
+        response = await excluir_com_csrf(self.client,'/remover-agendamento/1',params=ORIGIN)
         self.assert_agenda(response)
         async with self.sessions() as db:
             self.assertIsNone(await db.get(Agendamento,1))

@@ -1,10 +1,13 @@
+from app.core.csrf_exclusoes import confirmar_exclusao, validar_exclusao
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, date, time, timedelta
+import logging
+from urllib.parse import quote_plus
 import pytz
-from sqlalchemy import select, delete, insert
+from sqlalchemy import select, delete, insert, func
 from sqlalchemy.orm import selectinload
 import asyncio
 
@@ -25,9 +28,12 @@ from app.core.cliente_auth import (
 from app.services import whatsapp_service
 from app.services.notificacao_service import NotificacaoService
 
+from app.services.promocao_integracao import iniciar, preparar_destino, resposta_cotacao, resposta_formulario
+
 router = APIRouter()
 templates = Jinja2Templates(directory="app/templates")
 tz_br = pytz.timezone("America/Sao_Paulo")
+logger = logging.getLogger(__name__)
 
 
 @router.get("/cliente", response_class=HTMLResponse)
@@ -78,21 +84,95 @@ async def area_cliente_acessar(request: Request, db: AsyncSession = Depends(get_
 @router.post("/cliente/cadastrar")
 async def area_cliente_cadastrar(request: Request, db: AsyncSession = Depends(get_db)):
     form = await request.form()
-    nome = form.get("nome")
-    telefone = form.get("telefone")
-    data_nasc_str = form.get("data_nascimento")
+    nome = (form.get("nome") or "").strip()
+    telefone_bruto = (form.get("telefone") or "").strip()
+    data_nasc_str = (form.get("data_nascimento") or "").strip()
+
+    if not nome or len(nome) > 100:
+        return RedirectResponse(
+            url=f"/cliente?erro={quote_plus('Informe seu nome completo.')}",
+            status_code=303,
+        )
+
+    tel_digitos = "".join(filter(str.isdigit, telefone_bruto))
+    if tel_digitos.startswith("0055") and len(tel_digitos[4:]) in (10, 11):
+        telefone_nacional = tel_digitos[4:]
+    elif len(tel_digitos) in (12, 13) and tel_digitos.startswith("55"):
+        telefone_nacional = tel_digitos[2:]
+    elif (
+        tel_digitos.startswith("0")
+        and not tel_digitos.startswith("00")
+        and len(tel_digitos[1:]) in (10, 11)
+    ):
+        telefone_nacional = tel_digitos[1:]
+    else:
+        telefone_nacional = tel_digitos
+
+    if len(telefone_nacional) not in (10, 11):
+        return RedirectResponse(
+            url=f"/cliente?erro={quote_plus('Informe um telefone válido com DDD.')}",
+            status_code=303,
+        )
 
     try:
         data_nasc = datetime.strptime(data_nasc_str, "%Y-%m-%d").date()
-        novo_cliente = Cliente(nome=nome, telefone=telefone, data_nascimento=data_nasc)
+    except ValueError:
+        return RedirectResponse(
+            url=f"/cliente?erro={quote_plus('Informe uma data de nascimento válida.')}",
+            status_code=303,
+        )
+
+    hoje = datetime.now(tz_br).date()
+    if data_nasc.year < 1900 or data_nasc > hoje:
+        return RedirectResponse(
+            url=f"/cliente?erro={quote_plus('Informe uma data de nascimento válida.')}",
+            status_code=303,
+        )
+
+    telefone_padronizado = "55" + telefone_nacional
+
+    try:
+        tel_col = Cliente.telefone
+        for sep in (" ", "+", "(", ")", "-", "."):
+            tel_col = func.replace(tel_col, sep, "")
+        variantes_telefone = (
+            telefone_nacional,
+            telefone_padronizado,
+            "0" + telefone_nacional,
+            "0055" + telefone_nacional,
+        )
+        ja_cadastrado = await db.scalar(
+            select(Cliente.id).where(tel_col.in_(variantes_telefone)).limit(1)
+        )
+        if ja_cadastrado is not None:
+            return RedirectResponse(
+                url=(
+                    "/cliente?erro="
+                    + quote_plus(
+                        "Este WhatsApp já possui cadastro. Use a aba Já sou cliente para entrar."
+                    )
+                ),
+                status_code=303,
+            )
+
+        novo_cliente = Cliente(
+            nome=nome,
+            telefone=telefone_padronizado,
+            data_nascimento=data_nasc,
+        )
         db.add(novo_cliente)
         await db.commit()
         await db.refresh(novo_cliente)
 
         autenticar_cliente(request, novo_cliente)
         return RedirectResponse(url="/cliente/agendar", status_code=303)
-    except Exception as e:
-        return RedirectResponse(url=f"/cliente?erro=Erro+ao+cadastrar:+{str(e)}", status_code=303)
+    except Exception:
+        await db.rollback()
+        logger.exception("Erro inesperado ao cadastrar cliente público")
+        return RedirectResponse(
+            url=f"/cliente?erro={quote_plus('Não foi possível concluir o cadastro. Tente novamente.')}",
+            status_code=303,
+        )
 
 
 @router.get("/cliente/agendar", response_class=HTMLResponse)
@@ -146,10 +226,20 @@ async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_
     # ✅ Obter horário selecionado (para manter marcado)
     hora_selecionada = request.query_params.get("hora")
 
+    exibir_familia = bool(getattr(request.app.state, "familia_agendamentos", False))
+    dependentes_cliente = []
+    if exibir_familia:
+        from app.services.familia_agendamento_service import listar_dependentes
+
+        dependentes_cliente = await listar_dependentes(db, cliente_id)
+
     return templates.TemplateResponse(
         "cliente/agendar.html",
         {
             "request": request,
+            "exibir_promocoes_cliente": getattr(request.app.state,"promocoes",None) is not None,
+            "exibir_familia": exibir_familia,
+            "dependentes_cliente": dependentes_cliente,
             "cliente": cliente_atual,
             "barbeiros": barbeiros,
             "servicos": servicos,
@@ -172,9 +262,10 @@ async def area_cliente_confirmar(request: Request, db: AsyncSession = Depends(ge
     form = await request.form()
     cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
-        return RedirectResponse(url="/cliente", status_code=303)
+        return resposta_formulario(request, url="/cliente", status_code=303)
 
     try:
+        cotacao = await iniciar(request,db,form)
         servico_ids = [int(x) for x in form.getlist("servico")]
 
         # ✅ Calcular duração total dos serviços selecionados para salvar no agendamento
@@ -193,11 +284,10 @@ async def area_cliente_confirmar(request: Request, db: AsyncSession = Depends(ge
         )
 
         # Chama o serviço que já contém a validação de horário de funcionamento
-        novo_agd = await criar_agendamento(db, dados)
+        novo_agd = await criar_agendamento(db, dados, **({"cotacao":cotacao} if cotacao is not None else {}))
 
-        # Disparo do WhatsApp para novo agendamento (Background)
+        # Disparo do WhatsApp para novo agendamento (supervisionado em segundo plano)
         try:
-            await asyncio.sleep(0.5)
             await enviar_notificacoes_agendamento(novo_agd.id)
         except Exception as e:
             print(f"⚠️ Erro ao enviar WhatsApp: {e}")
@@ -230,18 +320,25 @@ async def area_cliente_confirmar(request: Request, db: AsyncSession = Depends(ge
         except Exception as e:
             print(f"⚠️ Erro ao criar notificação in-app: {e}")
 
-        return RedirectResponse(
+        return resposta_formulario(request,
             url="/cliente/meus-agendamentos?msg=Agendamento+realizado!", status_code=303
         )
 
     except ValueError as e:
+        await db.rollback()
+        resposta = resposta_cotacao(e)
+        if resposta is not None:
+            return resposta
         # Captura erros específicos como "Horário ultrapassa funcionamento"
         print(f"⚠️ [BLOQUEIO DE AGENDAMENTO] Cliente ID: {cliente_id} | Erro: {str(e)}")
-        return RedirectResponse(url=f"/cliente/agendar?erro={str(e)}", status_code=303)
+        return resposta_formulario(
+            request, url=f"/cliente/agendar?erro={quote_plus(str(e))}", status_code=303
+        )
 
     except Exception as e:
+        await db.rollback()
         print(f"❌ [ERRO CRÍTICO] Falha ao agendar: {e}")
-        return RedirectResponse(
+        return resposta_formulario(request,
             url="/cliente/agendar?erro=Erro+interno+do+sistema", status_code=303
         )
 
@@ -266,11 +363,22 @@ async def area_cliente_meus_agendamentos(request: Request, db: AsyncSession = De
     hoje = agora.date()
     hora_atual = agora.time()
 
+    exibir_familia = bool(getattr(request.app.state, "familia_agendamentos", False))
+    grupos_mapa = {}
+    if exibir_familia and agendamentos:
+        from app.services.familia_agendamento_service import obter_mapa_grupo_por_agendamentos
+
+        grupos_mapa = await obter_mapa_grupo_por_agendamentos(
+            db, [agd.id for agd in agendamentos]
+        )
+
     return templates.TemplateResponse(
         "cliente/meus_agendamentos.html",
         {
             "request": request,
             "agendamentos": agendamentos,
+            "exibir_familia": exibir_familia,
+            "grupos_mapa": grupos_mapa,
             "msg": request.query_params.get("msg"),
             "erro": request.query_params.get("erro"),
             "hoje": hoje,
@@ -287,6 +395,7 @@ async def area_cliente_meus_agendamentos(request: Request, db: AsyncSession = De
 @router.get("/cliente/editar/{agendamento_id}/horarios-disponiveis",
             dependencies=[Depends(require_cliente_api)])
 async def consultar_horarios_edicao_cliente(
+    request: Request,
     response: Response,
     agendamento_id: int = Path(..., gt=0),
     data: date = Query(...),
@@ -321,15 +430,21 @@ async def consultar_horarios_edicao_cliente(
         # Mesma soma por serviço único do POST público; seleção vazia usa 30min.
         duracao = sum(item.duracao_minutos for item in servicos) if servicos else 30
         config = (await db.execute(select(Configuracao).limit(1))).scalars().first()
+        irmaos_grupo = set()
+        if getattr(request.app.state, "familia_agendamentos", False):
+            from app.services.familia_agendamento_service import obter_ids_irmaos_grupo
+            irmaos_grupo = await obter_ids_irmaos_grupo(db, agendamento.id)
         horarios = await gerar_horarios_livres_cliente(
-            db, config, data, duracao, barbeiro_id=barbeiro, exclude_id=agendamento.id)
+            db, config, data, duracao, barbeiro_id=barbeiro, exclude_id=agendamento.id,
+            sem_buffer_ids=irmaos_grupo or None)
         if agendamento.data == data and agendamento.barbeiro_id == barbeiro:
             # Conservar o minuto salvo só se as regras atuais ainda o aceitarem.
             hora_atual = agendamento.hora.replace(second=0, microsecond=0)
             valor_atual = hora_atual.strftime("%H:%M")
             if valor_atual not in horarios and await gerar_horarios_livres_cliente(
                     db, config, data, duracao, barbeiro_id=barbeiro,
-                    exclude_id=agendamento.id, hora_candidata=hora_atual):
+                    exclude_id=agendamento.id, hora_candidata=hora_atual,
+                    sem_buffer_ids=irmaos_grupo or None):
                 horarios = sorted(set(horarios) | {valor_atual})
         return {"agendamento_id": agendamento.id, "data": data.isoformat(),
                 "barbeiro_id": barbeiro, "servico_ids": ids, "duracao_minutos": duracao,
@@ -378,10 +493,15 @@ async def cliente_editar_agendamento(
     servicos = (await db.execute(select(Servico).order_by(Servico.nome))).scalars().all()
 
     duracao_atual = agendamento.duracao_minutos or 30
+    irmaos_grupo = set()
+    if getattr(request.app.state, "familia_agendamentos", False):
+        from app.services.familia_agendamento_service import obter_ids_irmaos_grupo
+        irmaos_grupo = await obter_ids_irmaos_grupo(db, agendamento_id)
 
     horarios_livres = await gerar_horarios_livres_cliente(
         db, config, agendamento.data, duracao_atual,
         barbeiro_id=agendamento.barbeiro_id, exclude_id=agendamento_id,
+        sem_buffer_ids=irmaos_grupo or None,
     )
 
     agora_edit = datetime.now(tz_br)
@@ -392,6 +512,7 @@ async def cliente_editar_agendamento(
         "cliente/editar_agendamento.html",
         {
             "request": request,
+            "exibir_promocoes_cliente": getattr(request.app.state,"promocoes",None) is not None,
             "agendamento": agendamento,
             "barbeiros": barbeiros,
             "servicos": servicos,
@@ -414,11 +535,12 @@ async def cliente_editar_agendamento_action(
 ):
     cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
-        return RedirectResponse(url="/cliente", status_code=303)
+        return resposta_formulario(request, url="/cliente", status_code=303)
 
     form = await request.form()
 
     try:
+        cotacao = await iniciar(request,db,form)
         await bloquear_remarcacao_agendamento(
             db, agendamento_id,
             form.get("barbeiro") or None,
@@ -438,18 +560,18 @@ async def cliente_editar_agendamento_action(
         agendamento = res.scalars().first()
 
         if not agendamento:
-            return RedirectResponse(
+            return resposta_formulario(request,
                 url="/cliente/meus-agendamentos?erro=Agendamento+não+encontrado",
                 status_code=303,
             )
 
         if agendamento.pago:
-            return RedirectResponse(url="/cliente/meus-agendamentos?erro=Agendamento+pago:+alteração+ou+exclusão+bloqueada", status_code=303)
+            return resposta_formulario(request, url="/cliente/meus-agendamentos?erro=Agendamento+pago:+alteração+ou+exclusão+bloqueada", status_code=303)
 
         inicio_original = tz_br.localize(datetime.combine(agendamento.data, agendamento.hora))
         if inicio_original < datetime.now(tz_br):
             await db.rollback()
-            return RedirectResponse(
+            return resposta_formulario(request,
                 url="/cliente/meus-agendamentos?erro=Este+agendamento+não+pode+ser+editado",
                 status_code=303,
             )
@@ -464,19 +586,33 @@ async def cliente_editar_agendamento_action(
         nova_data = datetime.strptime(form["data"], "%Y-%m-%d").date()
         nova_hora = datetime.strptime(form["hora"], "%H:%M").time()
         novo_barbeiro_id = int(form["barbeiro"])
-        novos_servico_ids = [int(x) for x in form.getlist("servico")]
+        novos_servico_ids = list(
+            dict.fromkeys(int(x) for x in form.getlist("servico") if str(x).strip())
+        )
+        if not novos_servico_ids or any(sid <= 0 for sid in novos_servico_ids):
+            raise ValueError("Selecione pelo menos um serviço.")
 
         # ✅ 1. Calcular NOVA duração total
         stmt_serv = select(Servico).where(Servico.id.in_(novos_servico_ids))
         res_serv = await db.execute(stmt_serv)
         servicos_sel = res_serv.scalars().all()
-        nova_duracao = sum(s.duracao_minutos for s in servicos_sel) if servicos_sel else 30
+        if len(servicos_sel) != len(novos_servico_ids):
+            raise ValueError("Selecione pelo menos um serviço válido.")
+        nova_duracao = sum(s.duracao_minutos for s in servicos_sel) or 30
 
         config = (await db.execute(select(Configuracao).limit(1))).scalars().first()
+        irmaos_grupo = set()
+        if getattr(request.app.state, "familia_agendamentos", False):
+            from app.services.familia_agendamento_service import obter_ids_irmaos_grupo
+            irmaos_grupo = await obter_ids_irmaos_grupo(db, agendamento_id)
         await validar_horario_cliente(
             db, config, nova_data, nova_hora, nova_duracao,
             novo_barbeiro_id, exclude_id=agendamento_id,
+            sem_buffer_ids=irmaos_grupo or None,
         )
+
+        await preparar_destino(cotacao,db,cliente_id=cliente_id,barbeiro_id=novo_barbeiro_id,
+            data=nova_data,hora=nova_hora,servico_ids=novos_servico_ids,original=agendamento)
 
         # --- Se passou pelas validações, atualiza o banco ---
 
@@ -501,6 +637,8 @@ async def cliente_editar_agendamento_action(
                     )
                 )
 
+        if cotacao is not None:
+            await cotacao.gravar(db,agendamento)
         await db.commit()
 
         # 🔔 Criar notificação in-app de alteração
@@ -542,20 +680,54 @@ async def cliente_editar_agendamento_action(
         except Exception as e:
             print(f"⚠️ Erro ao enviar WhatsApp de alteração: {e}")
 
-        return RedirectResponse(
+        return resposta_formulario(request,
             url="/cliente/meus-agendamentos?msg=Agendamento+atualizado+com+sucesso!",
             status_code=303,
         )
 
-    except Exception as e:
+    except ValueError as e:
         await db.rollback()
+        resposta = resposta_cotacao(e)
+        if resposta is not None:
+            return resposta
         print(f"ERRO AO EDITAR: {e}")
-        return RedirectResponse(
-            url=f"/cliente/editar/{agendamento_id}?erro={str(e)}", status_code=303
+        return resposta_formulario(
+            request,
+            url=f"/cliente/editar/{agendamento_id}?erro={quote_plus(str(e))}",
+            status_code=303,
+        )
+    except (KeyError, TypeError):
+        await db.rollback()
+        return resposta_formulario(
+            request,
+            url=f"/cliente/editar/{agendamento_id}?erro={quote_plus('Dados inválidos para atualizar o agendamento.')}",
+            status_code=303,
+        )
+    except Exception:
+        await db.rollback()
+        logger.exception("Erro inesperado ao editar agendamento %s (cliente)", agendamento_id)
+        return resposta_formulario(
+            request,
+            url=f"/cliente/editar/{agendamento_id}?erro={quote_plus('Erro interno ao atualizar agendamento.')}",
+            status_code=303,
         )
 
 
 @router.get("/cliente/cancelar/{agendamento_id}")
+async def confirmar_cancelamento_cliente(agendamento_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    cliente_id = obter_cliente_autenticado(request)
+    if not cliente_id:
+        return RedirectResponse(url="/cliente", status_code=303)
+    agendamento = await db.scalar(select(Agendamento).where(
+        Agendamento.id == agendamento_id, Agendamento.cliente_id == cliente_id))
+    if agendamento is None or agendamento.pago:
+        return RedirectResponse(url="/cliente/meus-agendamentos?erro=Não+foi+possível+cancelar", status_code=303)
+    return confirmar_exclusao(request, titulo="Cancelar agendamento", cliente=True,
+        descricao=f"Cancelar o atendimento de {agendamento.data:%d/%m/%Y} às {agendamento.hora:%H:%M}?",
+        cancelar_url="/cliente/meus-agendamentos")
+
+
+@router.post("/cliente/cancelar/{agendamento_id}")
 async def cliente_cancelar_agendamento(
     agendamento_id: int, request: Request, db: AsyncSession = Depends(get_db)
 ):
@@ -563,6 +735,7 @@ async def cliente_cancelar_agendamento(
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=303)
 
+    await validar_exclusao(request)
     await bloquear_remarcacao_agendamento(db, agendamento_id, cliente_id=cliente_id)
     stmt = (
         select(Agendamento)
@@ -582,8 +755,20 @@ async def cliente_cancelar_agendamento(
         hora_str = agendamento.hora.strftime("%H:%M")
         barbeiro_nome = agendamento.barbeiro.nome if agendamento.barbeiro else "Equipe"
         servicos_nomes = [s.nome for s in agendamento.servicos]
+        servicos_snapshot = [
+            {"id": s.id, "nome": s.nome, "preco": float(s.preco) if s.preco else 0.0}
+            for s in agendamento.servicos
+        ]
         data_iso = agendamento.data.strftime("%Y-%m-%d")
         agendamento_id_para_notificacao = agendamento.id
+        snapshot_auditoria = {
+            "agendamento_id": agendamento.id,
+            "cliente_nome": cliente_nome,
+            "barbeiro_nome": barbeiro_nome,
+            "data_agendamento": data_iso,
+            "hora_agendamento": hora_str,
+            "servicos": servicos_snapshot,
+        }
 
         # Agora sim, deletar o agendamento
         await db.delete(agendamento)
@@ -620,16 +805,17 @@ async def cliente_cancelar_agendamento(
             print(f"⚠️ Erro ao criar notificação de cancelamento: {e}")
 
         
-        # 🔍 Registrar auditoria de cancelamento pelo cliente
+        # 🔍 Registrar auditoria de cancelamento pelo cliente (usa snapshot pré-extraído antes do delete)
         try:
             await registrar_auditoria(
                 db=db,
                 acao="cancelado_cliente",
-                agendamento=agendamento,
+                agendamento_id=agendamento_id_para_notificacao,
                 usuario_tipo="cliente",
                 usuario_id=cliente_id,
                 usuario_nome=cliente_nome,
-                ip_origem=request.client.host if request.client else None
+                ip_origem=request.client.host if request.client else None,
+                snapshot=snapshot_auditoria,
             )
         except Exception as e:
             print(f"⚠️ Erro ao registrar auditoria de cancelamento: {e}")
@@ -661,8 +847,9 @@ async def cliente_cancelar_agendamento(
 
 
 async def enviar_notificacoes_agendamento(agendamento_id: int):
-    """Envia confirmações para barbearia e cliente após novo agendamento"""
+    """Envia confirmações para barbearia e cliente sem segurar sessão ou travar a tela."""
     try:
+        mensagens = []
         async with AsyncSessionLocal() as db_temp:
             stmt = (
                 select(Agendamento)
@@ -675,7 +862,7 @@ async def enviar_notificacoes_agendamento(agendamento_id: int):
             )
             res = await db_temp.execute(stmt)
             agd = res.scalars().first()
-            if not agd:
+            if not agd or not agd.cliente:
                 return
 
             stmt_cfg = select(Configuracao).limit(1)
@@ -685,25 +872,36 @@ async def enviar_notificacoes_agendamento(agendamento_id: int):
             servicos_nomes = [s.nome for s in agd.servicos]
             data_str = agd.data.strftime("%d/%m/%Y")
             hora_str = agd.hora.strftime("%H:%M")
+            barbeiro_nome = agd.barbeiro.nome if agd.barbeiro else "Equipe"
+            cliente_nome = agd.cliente.nome or "Cliente"
+            cliente_telefone = agd.cliente.telefone
+            partes_nome = cliente_nome.strip().split()
+            primeiro_nome = partes_nome[0] if partes_nome else "Cliente"
 
             if tel_barbearia:
                 msg_barb = whatsapp_service.gerar_mensagem_novo_agendamento(
-                    agd.cliente.nome,
+                    cliente_nome,
                     servicos_nomes,
                     data_str,
                     hora_str,
-                    agd.barbeiro.nome if agd.barbeiro else "Equipe",
+                    barbeiro_nome,
                 )
-                await whatsapp_service.enviar_mensagem_automatica(tel_barbearia, msg_barb)
+                mensagens.append((tel_barbearia, msg_barb))
 
-            msg_cliente = whatsapp_service.gerar_mensagem_confirmacao_cliente(
-                agd.cliente.nome.split()[0],
-                data_str,
-                hora_str,
-                agd.barbeiro.nome if agd.barbeiro else "Equipe",
-                servicos_nomes,
+            if cliente_telefone:
+                msg_cliente = whatsapp_service.gerar_mensagem_confirmacao_cliente(
+                    primeiro_nome,
+                    data_str,
+                    hora_str,
+                    barbeiro_nome,
+                    servicos_nomes,
+                )
+                mensagens.append((cliente_telefone, msg_cliente))
+
+        if mensagens:
+            await whatsapp_service.agendar_envios_em_lote(
+                mensagens, nome=f"whatsapp-novo-{agendamento_id}"
             )
-            await whatsapp_service.enviar_mensagem_automatica(agd.cliente.telefone, msg_cliente)
 
     except Exception as e:
         print(f"⚠️ Erro ao enviar notificação de agendamento: {e}")
@@ -714,8 +912,9 @@ async def enviar_notificacoes_alteracao(
     data_antiga: str,
     hora_antiga: str,
 ):
-    """Envia notificação de alteração para barbearia e cliente usando sessão própria."""
+    """Envia notificação de alteração para barbearia e cliente sem travar a requisição HTTP."""
     try:
+        mensagens = []
         async with AsyncSessionLocal() as db_temp:
             stmt = (
                 select(Agendamento)
@@ -728,7 +927,7 @@ async def enviar_notificacoes_alteracao(
             )
             res = await db_temp.execute(stmt)
             agd = res.scalars().first()
-            if not agd:
+            if not agd or not agd.cliente:
                 print("⚠️ Agendamento não encontrado para envio de notificação de alteração")
                 return
 
@@ -740,7 +939,7 @@ async def enviar_notificacoes_alteracao(
             servicos_nomes_novos = [s.nome for s in agd.servicos]
             data_nova_str = agd.data.strftime("%d/%m/%Y")
             hora_nova_str = agd.hora.strftime("%H:%M")
-            cliente_nome = agd.cliente.nome
+            cliente_nome = agd.cliente.nome or "Cliente"
             barbeiro_nome = agd.barbeiro.nome if agd.barbeiro else "Equipe"
             cliente_telefone = agd.cliente.telefone
 
@@ -754,11 +953,12 @@ async def enviar_notificacoes_alteracao(
                     hora_nova=hora_nova_str,
                     servicos_nomes=servicos_nomes_novos,
                 )
-                await whatsapp_service.enviar_mensagem_automatica(tel_barbearia, msg_barb)
+                mensagens.append((tel_barbearia, msg_barb))
 
             # 2. Enviar para o CLIENTE (confirmando a alteração dele)
             if cliente_telefone:
-                primeiro_nome = cliente_nome.split()[0]
+                partes_nome = cliente_nome.strip().split()
+                primeiro_nome = partes_nome[0] if partes_nome else "Cliente"
                 servicos_str = ", ".join(servicos_nomes_novos)
                 msg_cliente = (
                     f"🔄 *SEU AGENDAMENTO FOI ALTERADO!* 🔄\n\n"
@@ -770,7 +970,12 @@ async def enviar_notificacoes_alteracao(
                     f"Chegue com 5 minutos de antecedência. Qualquer imprevisto, nos avise!\n"
                     f"Te esperamos! 💈✨"
                 )
-                await whatsapp_service.enviar_mensagem_automatica(cliente_telefone, msg_cliente)
+                mensagens.append((cliente_telefone, msg_cliente))
+
+        if mensagens:
+            await whatsapp_service.agendar_envios_em_lote(
+                mensagens, nome=f"whatsapp-alteracao-{agendamento_id}"
+            )
 
     except Exception as e:
         print(f"⚠️ Erro ao enviar notificação de alteração: {e}")
@@ -785,8 +990,9 @@ async def enviar_notificacoes_cancelamento(
     servicos_nomes: list,
     cliente_id: int,
 ):
-    """Envia notificação de cancelamento para barbearia e cliente usando sessão própria."""
+    """Envia notificação de cancelamento para barbearia e cliente sem travar a requisição HTTP."""
     try:
+        mensagens = []
         async with AsyncSessionLocal() as db_temp:
             # Buscar telefone do cliente se não foi passado
             if not cliente_telefone:
@@ -808,11 +1014,12 @@ async def enviar_notificacoes_cancelamento(
                     barbeiro_nome=barbeiro_nome,
                     servicos_nomes=servicos_nomes,
                 )
-                await whatsapp_service.enviar_mensagem_automatica(tel_barbearia, msg_barb)
+                mensagens.append((tel_barbearia, msg_barb))
 
             # 2. Enviar para o CLIENTE (confirmando que ele cancelou)
             if cliente_telefone:
-                primeiro_nome = cliente_nome.split()[0]
+                partes_nome = (cliente_nome or "").strip().split()
+                primeiro_nome = partes_nome[0] if partes_nome else "Cliente"
                 servicos_str = ", ".join(servicos_nomes)
                 msg_cliente = (
                     f"❌ *AGENDAMENTO CANCELADO* ❌\n\n"
@@ -824,7 +1031,12 @@ async def enviar_notificacoes_cancelamento(
                     f"Esperamos te ver em breve! 💈✨\n"
                     f"Se precisar remarcar, é só acessar nosso sistema novamente."
                 )
-                await whatsapp_service.enviar_mensagem_automatica(cliente_telefone, msg_cliente)
+                mensagens.append((cliente_telefone, msg_cliente))
+
+        if mensagens:
+            await whatsapp_service.agendar_envios_em_lote(
+                mensagens, nome=f"whatsapp-cancelamento-{cliente_id}"
+            )
 
     except Exception as e:
         print(f"⚠️ Erro ao enviar notificação de cancelamento: {e}")

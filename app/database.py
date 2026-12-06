@@ -51,29 +51,23 @@ AsyncSessionLocal = async_sessionmaker(
 Base = declarative_base()
 
 
-# Dependência para injetar a sessão nas rotas com retry automático
+# Dependência para injetar a sessão nas rotas (sem re-entrada ilegal em yield)
 async def get_db():
-    max_retries = 3
-    for attempt in range(max_retries):
+    async with AsyncSessionLocal() as session:
         try:
-            async with AsyncSessionLocal() as session:
-                try:
-                    yield session
-                    await session.commit()
-                except Exception:
-                    await session.rollback()
-                    raise
-                finally:
-                    await session.close()
-            break  # Se chegou aqui, funcionou
-        except Exception as e:
-            error_str = str(e).lower()
-            if "connection_lost" in error_str or "connectionerror" in error_str or "closed" in error_str:
-                if attempt < max_retries - 1:
-                    logger_msg = f"⚠️ Conexão perdida, tentando novamente ({attempt + 1}/{max_retries})..."
-                    print(logger_msg)
-                    await asyncio.sleep(0.5 * (2 ** attempt))  # Exponential backoff
-                    continue
+            yield session
+            await session.commit()
+        except asyncio.CancelledError:
+            try:
+                await session.rollback()
+            except Exception:
+                pass
+            raise
+        except Exception:
+            try:
+                await session.rollback()
+            except Exception:
+                pass
             raise
 
 

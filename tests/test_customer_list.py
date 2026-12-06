@@ -51,7 +51,10 @@ class CustomerListTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context['erro'], 'erro fictício')
         self.assertEqual((context['q'], context['pagina'], context['por_pagina']), ('', 1, 25))
         self.assertEqual((context['total_clientes'], context['total_paginas'], context['inicio'], context['fim']), (1, 1, 1, 1))
-        self.assertEqual(set(context['clientes'][0]), {'cliente', 'visitas_ultima_semana', 'visitas_total'})
+        self.assertEqual(
+            set(context['clientes'][0]),
+            {'cliente', 'visitas_ultima_semana', 'visitas_total', 'ultima_visita', 'proximo_agendamento'},
+        )
         self.assertEqual(context['clientes'][0]['visitas_total'], 1)
         self.assertIn('Cliente fictício', response.text)
 

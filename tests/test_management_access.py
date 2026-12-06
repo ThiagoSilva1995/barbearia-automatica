@@ -1,4 +1,5 @@
 """Permissões aprovadas nos quatro módulos, com ASGI e banco descartável."""
+from exclusoes_test_support import excluir_com_csrf
 from decimal import Decimal
 from urllib.parse import urlsplit
 import unittest
@@ -52,7 +53,7 @@ class ManagementAccessTests(unittest.IsolatedAsyncioTestCase):
             async with self.sessions() as db:
                 record = await db.get(Servico, identifier)
                 self.assertEqual((record.preco, record.duracao_minutos), (Decimal('30'), 45))
-            response = await self.client.get(f'/excluir-servico/{identifier}')
+            response = await excluir_com_csrf(self.client,f'/excluir-servico/{identifier}')
             self.assertEqual(response.status_code, 303)
             self.assertEqual(response.headers['location'], '/servicos?msg=excluido')
             async with self.sessions() as db:
@@ -73,7 +74,7 @@ class ManagementAccessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(record)
                 identifier = record.id
                 self.assertEqual((record.preco, record.estoque), (Decimal('18.75'), 7))
-            response = await self.client.get(f'/excluir-produto/{identifier}')
+            response = await excluir_com_csrf(self.client,f'/excluir-produto/{identifier}')
             self.assertEqual(response.status_code, 303)
             self.assertEqual(response.headers['location'], '/produtos?msg=excluido')
             async with self.sessions() as db:
@@ -98,7 +99,7 @@ class ManagementAccessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 303)
             async with self.sessions() as db:
                 self.assertEqual((await db.get(Barbeiro, identifier)).nome, f'Nome Editado {i}')
-            response = await self.client.get(f'/remover-barbeiro/{identifier}')
+            response = await excluir_com_csrf(self.client,f'/remover-barbeiro/{identifier}')
             self.assertEqual(response.status_code, 303)
             self.assertEqual(response.headers['location'], '/cadastrar-barbeiro?msg=Barbeiro+removido')
             async with self.sessions() as db:

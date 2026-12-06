@@ -2,7 +2,7 @@
  * Sistema de Notificações In-App - Barbearia do Thales
  * 
  * Funcionalidades:
- * - Polling a cada 3 segundos para verificar novas notificações
+ * - Polling a cada 10 segundos (com backoff em erro e pausa em aba oculta) para verificar novas notificações
  * - Badge vermelho com contador no sino 🔔
  * - Animação pulsante quando chega notificação nova
  * - Som de notificação (com opção de mutar)
@@ -12,7 +12,8 @@
 
 // Configurações
 const CONFIG = {
-    INTERVALO_POLLING: 3000, // 3 segundos
+    INTERVALO_POLLING: 10000, // 10 segundos (reduz carga no banco mantendo responsividade)
+    INTERVALO_MAX_BACKOFF: 60000, // até 60s em caso de erro de rede
     MAX_NOTIFICACOES_DROPDOWN: 10,
     DURACAO_ANIMACAO: 2000, // 2 segundos
 };
@@ -22,17 +23,42 @@ let ultimoIdNotificacao = 0;
 let audioContext = null;
 let somMutado = false;
 let intervalId = null;
+let verificandoNotificacoes = false;
+let falhasConsecutivas = 0;
+let pollingAtivo = false;
+
+function lerUltimoIdSessao() {
+    try {
+        if (typeof sessionStorage === 'undefined') return 0;
+        const salvo = Number(sessionStorage.getItem('notificacao_ultimo_id_visto') || '0');
+        return Number.isSafeInteger(salvo) && salvo > 0 ? salvo : 0;
+    } catch {
+        return 0;
+    }
+}
+
+function salvarUltimoIdSessao(id) {
+    try {
+        if (typeof sessionStorage === 'undefined') return;
+        if (Number.isSafeInteger(id) && id > 0) {
+            sessionStorage.setItem('notificacao_ultimo_id_visto', String(id));
+        }
+    } catch {
+        // Ignora indisponibilidade do sessionStorage.
+    }
+}
 
 // Inicialização
 document.addEventListener('DOMContentLoaded', function() {
     console.log('🔔 Sistema de Notificações Inicializado');
     
-    // Carregar preferência de som do localStorage
+    // Carregar preferência de som e último ID visto na sessão
     try {
         somMutado = localStorage.getItem('notificacao_som_mutado') === 'true';
     } catch {
         // A preferência padrão continua disponível se o navegador bloquear o armazenamento.
     }
+    ultimoIdNotificacao = lerUltimoIdSessao();
     atualizarBotaoSom();
     
     // Inicializar Web Audio API
@@ -50,22 +76,47 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 /**
+ * Agenda próxima execução com backoff suave em caso de falhas
+ */
+function agendarProximoPolling() {
+    if (!pollingAtivo) return;
+    if (intervalId && typeof clearTimeout === 'function') {
+        clearTimeout(intervalId);
+        intervalId = null;
+    }
+    const atraso = Math.min(
+        CONFIG.INTERVALO_POLLING * Math.pow(2, falhasConsecutivas),
+        CONFIG.INTERVALO_MAX_BACKOFF
+    );
+    intervalId = setTimeout(async () => {
+        if (!pollingAtivo) return;
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            agendarProximoPolling();
+            return;
+        }
+        await verificarNovasNotificacoes();
+        agendarProximoPolling();
+    }, atraso);
+}
+
+/**
  * Inicia o polling para verificar novas notificações
  */
 function iniciarPolling() {
-    // Verificar imediatamente
-    verificarNovasNotificacoes();
-    
-    // Depois verificar periodicamente
-    intervalId = setInterval(verificarNovasNotificacoes, CONFIG.INTERVALO_POLLING);
+    pollingAtivo = true;
+    verificarNovasNotificacoes().finally(() => {
+        agendarProximoPolling();
+    });
 }
 
 /**
  * Para o polling
  */
 function pararPolling() {
+    pollingAtivo = false;
     if (intervalId) {
-        clearInterval(intervalId);
+        if (typeof clearTimeout === 'function') clearTimeout(intervalId);
+        if (typeof clearInterval === 'function') clearInterval(intervalId);
         intervalId = null;
     }
 }
@@ -75,6 +126,12 @@ function pararPolling() {
  */
 async function solicitarAcaoNotificacao(url, options) {
     const response = await fetch(url, options);
+    if (response.status === 401 || response.status === 403) {
+        pararPolling();
+        const err = new Error('Sessão expirada.');
+        err.status = response.status;
+        throw err;
+    }
     let data;
     try {
         data = await response.json();
@@ -111,14 +168,24 @@ function limparErroNotificacao() {
 }
 
 async function verificarNovasNotificacoes() {
+    if (verificandoNotificacoes) return;
+    verificandoNotificacoes = true;
     try {
         const data = await solicitarAcaoNotificacao('/notificacoes/api/notificacoes/nao-lidas');
         if (!Number.isInteger(data.count) || data.count < 0) throw new Error('Contador inválido.');
+        falhasConsecutivas = 0;
         atualizarBadge(data.count);
         if (data.count > 0) await buscarNotificacoesDetalhes();
         else atualizarDropdown([]);
     } catch (error) {
+        if (error && (error.status === 401 || error.status === 403)) {
+            pararPolling();
+        } else {
+            falhasConsecutivas = Math.min(falhasConsecutivas + 1, 4);
+        }
         console.error('❌ Erro ao verificar notificações:', error);
+    } finally {
+        verificandoNotificacoes = false;
     }
 }
 
@@ -132,6 +199,7 @@ async function buscarNotificacoesDetalhes() {
         const novas = data.notificacoes.filter(n => Number(n.id) > ultimoIdNotificacao);
         if (novas.length > 0) {
             ultimoIdNotificacao = Math.max(...novas.map(n => Number(n.id)));
+            salvarUltimoIdSessao(ultimoIdNotificacao);
             tocarSom();
             animarSino();
         }
@@ -266,10 +334,12 @@ function atualizarDropdown(notificacoes) {
  * Calcula tempo relativo (ex: "há 5 minutos")
  */
 function calcularTempoRelativo(dataISO) {
+    if (!dataISO) return '';
     const data = new Date(dataISO);
+    if (Number.isNaN(data.getTime())) return '';
     const agora = new Date();
-    const diffSegundos = Math.floor((agora - data) / 1000);
-    
+    const diffSegundos = Math.max(0, Math.floor((agora - data) / 1000));
+
     if (diffSegundos < 60) return 'agora mesmo';
     if (diffSegundos < 3600) return `há ${Math.floor(diffSegundos / 60)} min`;
     if (diffSegundos < 86400) return `há ${Math.floor(diffSegundos / 3600)}h`;
@@ -403,6 +473,12 @@ function configurarEventListeners() {
 
     document.addEventListener('click', evento => {
         if (!estaDentro(evento.target)) mostrarDropdown(false);
+    });
+
+    document.addEventListener('visibilitychange', () => {
+        if (pollingAtivo && document.visibilityState === 'visible') {
+            verificarNovasNotificacoes();
+        }
     });
 
     document.addEventListener('keydown', evento => {

@@ -15,6 +15,9 @@ from sqlalchemy.orm import selectinload
 from typing import List, Optional
 from datetime import date, datetime, time
 import json
+import pytz
+
+tz_br = pytz.timezone("America/Sao_Paulo")
 
 from app.database import get_db
 from app.models import Agendamento, Cliente, Barbeiro, Servico
@@ -28,6 +31,8 @@ from app.services.agendamento_service import (
     reiniciar_lembretes_remarcacao,
     bloquear_remarcacao_agendamento,
 )
+
+from app.services.promocao_integracao import iniciar, preparar_destino, resposta_cotacao, caixa_do_request, erro_caixa
 
 router = APIRouter(
     prefix="/api/agendamentos",
@@ -149,7 +154,7 @@ async def listar_agendamentos_hoje(
 
     Retorna lista de agendamentos de hoje ordenados por hora.
     """
-    hoje = datetime.now().date()
+    hoje = datetime.now(tz_br).date()
 
     stmt = (
         select(Agendamento)
@@ -179,7 +184,7 @@ async def listar_agendamentos_semana(
 
     Retorna lista de agendamentos ordenados por data e hora.
     """
-    hoje = datetime.now().date()
+    hoje = datetime.now(tz_br).date()
     from datetime import timedelta
     semana_que_vem = hoje + timedelta(days=7)
 
@@ -334,7 +339,7 @@ async def listar_agendamentos_cliente(
     )
     
     if futuros:
-        hoje = datetime.now().date()
+        hoje = datetime.now(tz_br).date()
         stmt = stmt.where(Agendamento.data >= hoje)
     
     stmt = stmt.order_by(Agendamento.data.desc(), Agendamento.hora.desc())
@@ -391,6 +396,7 @@ async def listar_agendamentos_barbeiro(
 )
 async def criar_novo_agendamento(
     agendamento: AgendamentoCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -411,10 +417,15 @@ async def criar_novo_agendamento(
     Retorna erro 409 se houver conflito de horário.
     """
     try:
-        novo_agendamento = await criar_agendamento(db, agendamento)
+        cotacao = await iniciar(request,db)
+        novo_agendamento = await criar_agendamento(db, agendamento, **({"cotacao":cotacao} if cotacao is not None else {}))
         await db.refresh(novo_agendamento, attribute_names=["cliente", "barbeiro", "servicos", "produtos"])
         return _serializar_agendamento(novo_agendamento)
     except ValueError as e:
+        await db.rollback()
+        resposta = resposta_cotacao(e)
+        if resposta is not None:
+            return resposta
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(e)
@@ -436,6 +447,7 @@ async def criar_novo_agendamento(
 async def atualizar_agendamento(
     agendamento_id: int,
     agendamento_update: AgendamentoUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -452,6 +464,7 @@ async def atualizar_agendamento(
     O sistema valida disponibilidade se data/hora/barbeiro forem alterados.
     """
     try:
+        cotacao = await iniciar(request,db)
         await bloquear_remarcacao_agendamento(db, agendamento_id, agendamento_update.barbeiro_id)
         stmt = (
             select(Agendamento)
@@ -550,6 +563,9 @@ async def atualizar_agendamento(
                 detail="Horário indisponível para a duração selecionada.",
             )
 
+        await preparar_destino(cotacao,db,cliente_id=cliente_id,barbeiro_id=barbeiro_id,
+            data=nova_data,hora=nova_hora,servico_ids=[s.id for s in novos_servicos],original=agendamento)
+
         # Altera o objeto somente após validar o estado final completo.
         agendamento.cliente_id = cliente_id
         agendamento.barbeiro_id = barbeiro_id
@@ -560,6 +576,8 @@ async def atualizar_agendamento(
         if agendamento_update.servico_ids is not None:
             agendamento.servicos = novos_servicos
 
+        if cotacao is not None:
+            await cotacao.gravar(db,agendamento)
         await db.commit()
         await db.refresh(agendamento)
         await db.refresh(agendamento, attribute_names=["cliente", "barbeiro", "servicos", "produtos"])
@@ -573,8 +591,11 @@ async def atualizar_agendamento(
             status_code=status.HTTP_409_CONFLICT,
             detail="Não foi possível atualizar: conflito de integridade dos dados.",
         )
-    except Exception:
+    except Exception as e:
         await db.rollback()
+        resposta = resposta_cotacao(e)
+        if resposta is not None:
+            return resposta
         raise
 
 
@@ -642,7 +663,10 @@ async def confirmar_pagamento(
     try:
         # Parse JSON string para dict
         produtos_dict = {}
-        if produtos_qtd:
+        if getattr(request.app.state,'promocoes_caixa',None) is not None:
+            from app.services.promocao_caixa_service import ler_produtos_json
+            produtos_dict=ler_produtos_json(produtos_qtd)
+        elif produtos_qtd:
             try:
                 produtos_dict = json.loads(produtos_qtd)
                 # Converter chaves para int
@@ -655,6 +679,9 @@ async def confirmar_pagamento(
         
         opcoes_financeiras = {}
         registro = getattr(request.app.state, 'registro_financeiro', None)
+        caixa=caixa_do_request(request)
+        if caixa is not None:
+            registro=caixa
         if registro is not None:
             opcoes_financeiras['registro_financeiro'] = registro
         resultado = await confirmar_pagamento_e_baixar_estoque(
@@ -674,6 +701,10 @@ async def confirmar_pagamento(
         return _serializar_agendamento(agendamento)
         
     except ValueError as e:
+        resposta=erro_caixa(e)
+        if resposta is not None:
+            await db.rollback()
+            return resposta
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e)

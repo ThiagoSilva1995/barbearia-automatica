@@ -7,6 +7,18 @@
 {% with campo_foco_erro = 'data_input' %}
 {% include "cliente/aviso_erro_agendamento.html" %}
 {% endwith %}
+{% if exibir_familia|default(false) %}
+<div class="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2" role="group" aria-label="Tipo de agendamento">
+    <button type="button" id="btn-modo-individual" aria-pressed="true"
+        class="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-blue-700 bg-blue-700 px-3 py-2 text-sm font-semibold text-white shadow-sm transition">
+        <i class="fas fa-user" aria-hidden="true"></i> Só para mim
+    </button>
+    <button type="button" id="btn-modo-familia" aria-pressed="false"
+        class="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition">
+        <i class="fas fa-users" aria-hidden="true"></i> Família / mais de uma pessoa
+    </button>
+</div>
+{% endif %}
 <form action="/cliente/agendar/confirmar" method="POST" class="grid gap-4 sm:grid-cols-2" id="form-agendamento">
 
     <!-- 1. Data -->
@@ -106,12 +118,135 @@
         </div>
     </div>
 
+    {% if exibir_promocoes_cliente|default(false) %}
+    {% include "cliente/resumo_promocoes.html" %}
+    {% endif %}
+
     <!-- Botão Final -->
     <p id="status-horarios" role="status" class="sr-only"></p>
     <button type="submit" class="btn-primary flex min-h-[52px] items-center justify-center gap-2 text-base focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-not-allowed disabled:!bg-none disabled:!bg-slate-200 disabled:!text-slate-600 disabled:!shadow-none sm:col-span-2">
         <i class="fab fa-whatsapp"></i> Agendar e Enviar Aviso
     </button>
 </form>
+
+{% if exibir_familia|default(false) %}
+{% set ns_fam = namespace(deps=[], barbos=[], servs=[]) %}
+{% for d in dependentes_cliente|default([]) %}
+    {% set _ = ns_fam.deps.append({'id': d.id, 'nome': d.nome, 'parentesco': d.parentesco}) %}
+{% endfor %}
+{% for b in barbeiros %}
+    {% set _ = ns_fam.barbos.append({'id': b.id, 'nome': b.nome}) %}
+{% endfor %}
+{% for s in servicos %}
+    {% set _ = ns_fam.servs.append({'id': s.id, 'nome': s.nome, 'preco': s.preco|float, 'duracao_minutos': s.duracao_minutos|int}) %}
+{% endfor %}
+{% set cliente_nome_fam = cliente.nome if cliente is defined and cliente else request.session.get('cliente_nome', 'Cliente') %}
+<section id="familia-cliente-painel" class="hidden space-y-4" aria-label="Agendamento em família">
+    <div id="familia-erro" role="alert" tabindex="-1" class="hidden rounded-xl border border-red-300 bg-red-50 p-3 text-sm font-medium text-red-900"></div>
+    <p id="familia-status" role="status" class="sr-only"></p>
+
+    <!-- 1. Quem vai cortar -->
+    <div class="card-modern space-y-3 p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-base font-semibold text-slate-900">1. Quem vai cortar?</h3>
+            <button type="button" id="btn-abrir-novo-dependente"
+                class="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 text-xs font-semibold text-blue-800 hover:bg-blue-100">
+                <i class="fas fa-plus" aria-hidden="true"></i> Adicionar filho / acompanhante
+            </button>
+        </div>
+
+        <div id="form-novo-dependente" class="hidden space-y-3 rounded-xl border border-blue-200 bg-blue-50/60 p-3">
+            <div class="grid gap-3 sm:grid-cols-2">
+                <label for="novo-dep-nome" class="block text-xs font-semibold text-slate-800">
+                    Nome
+                    <input type="text" id="novo-dep-nome" maxlength="100" placeholder="Ex.: Lucas"
+                        class="mt-1 block min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900">
+                </label>
+                <label for="novo-dep-parentesco" class="block text-xs font-semibold text-slate-800">
+                    Parentesco (opcional)
+                    <input type="text" id="novo-dep-parentesco" maxlength="40" placeholder="Ex.: Filho, Irmão"
+                        class="mt-1 block min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900">
+                </label>
+            </div>
+            <div class="flex flex-wrap gap-2">
+                <button type="button" id="btn-salvar-dependente"
+                    class="inline-flex min-h-[44px] items-center rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800">
+                    Salvar pessoa
+                </button>
+                <button type="button" id="btn-cancelar-dependente"
+                    class="inline-flex min-h-[44px] items-center rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 hover:bg-slate-50">
+                    Cancelar
+                </button>
+            </div>
+        </div>
+
+        <div id="familia-lista-pessoas" class="space-y-2"></div>
+    </div>
+
+    <!-- 2. Modo de atendimento -->
+    <div class="card-modern space-y-3 p-4">
+        <h3 class="text-base font-semibold text-slate-900">2. Como prefere agendar?</h3>
+        <div class="grid gap-2">
+            <label class="flex min-h-[48px] cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 hover:border-blue-400">
+                <input type="radio" id="modo-familia-sequencia" name="modo_familia" value="mesmo_barbeiro" checked class="mt-1 h-4 w-4 shrink-0 accent-blue-700">
+                <span class="min-w-0 text-sm text-slate-800">
+                    <strong class="block font-semibold text-slate-900">Mesmo barbeiro em sequência</strong>
+                    <span class="text-xs text-slate-600">Um horário seguido do outro com o mesmo profissional.</span>
+                </span>
+            </label>
+            <label class="flex min-h-[48px] cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 hover:border-blue-400">
+                <input type="radio" id="modo-familia-diferentes" name="modo_familia" value="individual" class="mt-1 h-4 w-4 shrink-0 accent-blue-700">
+                <span class="min-w-0 text-sm text-slate-800">
+                    <strong class="block font-semibold text-slate-900">Barbeiros diferentes (inclusive no mesmo horário)</strong>
+                    <span class="text-xs text-slate-600">Escolha o profissional e o horário individualmente para cada pessoa.</span>
+                </span>
+            </label>
+        </div>
+    </div>
+
+    <!-- 3. Data e profissional único -->
+    <div class="card-modern grid gap-4 p-4 sm:grid-cols-2">
+        <div class="min-w-0">
+            <label for="familia-data" class="mb-2 block text-sm font-semibold text-slate-900">Data</label>
+            <input type="date" id="familia-data" value="{{ data_selecionada.strftime('%Y-%m-%d') }}"
+                min="{{ hoje.strftime('%Y-%m-%d') }}"
+                class="input-modern min-h-[48px] w-full min-w-0 cursor-pointer font-semibold text-slate-800">
+        </div>
+        <div id="familia-barbeiro-unico-wrap" class="min-w-0">
+            <label for="familia-barbeiro-unico" class="mb-2 block text-sm font-semibold text-slate-900">Profissional</label>
+            <select id="familia-barbeiro-unico"
+                class="input-modern min-h-[48px] w-full cursor-pointer font-medium text-slate-800">
+                {% for barb in barbeiros %}
+                <option value="{{ barb.id }}" {% if barbeiro_selecionado == barb.id or (not barbeiro_selecionado and loop.first) %}selected{% endif %}>{{ barb.nome }}</option>
+                {% endfor %}
+            </select>
+        </div>
+    </div>
+
+    <!-- 4. Serviços (e barbeiro/horário individual quando aplicável) por pessoa -->
+    <div class="card-modern space-y-3 p-4">
+        <h3 class="text-base font-semibold text-slate-900">3. Serviços por pessoa</h3>
+        <div id="familia-participantes-config" class="space-y-3"></div>
+    </div>
+
+    <!-- 5. Horários em sequência (somente modo mesmo barbeiro) -->
+    <div id="familia-horarios-seq-card" class="card-modern space-y-3 p-4">
+        <h3 class="text-base font-semibold text-slate-900">4. Horário inicial em sequência</h3>
+        <div id="familia-horarios-sequencia"></div>
+    </div>
+
+    {% if exibir_promocoes_cliente|default(false) %}
+        {% include 'cliente/resumo_cotacao_familia.html' %}
+    {% endif %}
+    <button type="button" id="btn-confirmar-familia" disabled
+        class="btn-primary flex min-h-[52px] items-center justify-center gap-2 text-base focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-not-allowed disabled:!bg-none disabled:!bg-slate-200 disabled:!text-slate-600 disabled:!shadow-none">
+        <i class="fab fa-whatsapp" aria-hidden="true"></i>
+        <span data-familia-confirmar-rotulo>{% if exibir_promocoes_cliente|default(false) %}Conferir preço da família{% else %}Confirmar agendamento da família{% endif %}</span>
+    </button>
+</section>
+<script type="application/json" id="familia-cliente-dados">{{ {'cliente': {'nome': cliente_nome_fam}, 'dependentes': ns_fam.deps, 'barbeiros': ns_fam.barbos, 'servicos': ns_fam.servs}|tojson }}</script>
+<script src="/static/js/familia_agendamentos.js" defer></script>
+{% endif %}
 
 <script>
     let consultaHorarios = 0;

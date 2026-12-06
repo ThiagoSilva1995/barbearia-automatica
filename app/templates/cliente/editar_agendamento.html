@@ -87,6 +87,10 @@
         </div>
     </div>
 
+    {% if exibir_promocoes_cliente|default(false) %}
+    {% include "cliente/resumo_promocoes.html" %}
+    {% endif %}
+
     <button type="submit"{% if not horarios_sugeridos %} disabled{% endif %}
         class="btn-primary flex min-h-[52px] items-center justify-center gap-2 text-base focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:cursor-not-allowed disabled:!bg-none disabled:!bg-slate-200 disabled:!text-slate-600 disabled:!shadow-none sm:col-span-2">
         <i class="fas fa-sync-alt" aria-hidden="true"></i> Confirmar alteração

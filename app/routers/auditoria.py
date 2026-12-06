@@ -76,7 +76,9 @@ async def baixar_log(
     _=Depends(check_admin_session)
 ):
     """Baixa o arquivo de log atual"""
-    log_file = Path(f"logs/{tipo}.log")
+    if tipo not in {"app", "errors"}:
+        raise HTTPException(status_code=400, detail="Tipo de log inválido.")
+    log_file = Path("logs") / f"{tipo}.log"
     if not log_file.exists():
         return {"erro": "Arquivo não encontrado"}
     return FileResponse(

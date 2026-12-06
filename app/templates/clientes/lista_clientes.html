@@ -51,7 +51,7 @@
         <p class="text-sm text-slate-600">O total de visitas conta os agendamentos registrados até hoje, independentemente de confirmação ou pagamento.</p>
     </div>
     {% endif %}
-    <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+    <div class="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
         <table role="table" aria-label="Clientes cadastrados" class="block w-full md:table">
             <thead role="rowgroup" class="hidden bg-slate-50 md:table-header-group">
                 <tr role="row">
@@ -59,11 +59,15 @@
                     <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Telefone</th>
                     <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Nascimento</th>
                     <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Total de visitas</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Última visita</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Próximo agendamento</th>
                     <th role="columnheader" scope="col" class="px-4 py-3 text-right text-sm font-semibold text-slate-700">Ações</th>
                 </tr>
             </thead>
             <tbody role="rowgroup" class="grid gap-2 p-3 md:table-row-group md:divide-y md:divide-slate-200 md:p-0">
                 {% for item in clientes %}
+                {% set ultima_visita = item.get('ultima_visita') if item is mapping else item.ultima_visita|default(none) %}
+                {% set proximo_agendamento = item.get('proximo_agendamento') if item is mapping else item.proximo_agendamento|default(none) %}
                 <tr role="row" class="grid min-w-0 gap-1 rounded-xl border border-slate-200 p-3 md:table-row md:border-0 md:p-0 md:hover:bg-slate-50">
                     <td role="cell" class="min-w-0 font-semibold text-slate-900 [overflow-wrap:anywhere] md:px-4 md:py-3 md:text-sm">{{ item.cliente.nome }}</td>
                     <td role="cell" class="text-sm tabular-nums text-slate-700 md:whitespace-nowrap md:px-4 md:py-3">
@@ -75,13 +79,18 @@
                     <td role="cell" class="text-sm font-medium tabular-nums text-slate-800 md:px-4 md:py-3">
                         <span class="font-normal md:hidden">Total de visitas: </span>{{ item.visitas_total }}
                     </td>
+                    <td role="cell" data-cliente-ultima-visita class="text-sm tabular-nums text-slate-700 md:whitespace-nowrap md:px-4 md:py-3">
+                        <span class="font-normal text-slate-600 md:hidden">Última visita: </span>{% if ultima_visita %}{{ ultima_visita.strftime('%d/%m/%Y') }}{% else %}<span class="text-slate-400" aria-hidden="true">—</span><span class="sr-only">Nenhuma visita registrada</span>{% endif %}
+                    </td>
+                    <td role="cell" data-cliente-proximo-agendamento class="text-sm tabular-nums text-slate-700 md:whitespace-nowrap md:px-4 md:py-3">
+                        <span class="font-normal text-slate-600 md:hidden">Próximo agendamento: </span>{% if proximo_agendamento %}<span class="inline-flex items-center rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-semibold tabular-nums text-blue-800">{{ proximo_agendamento.data.strftime('%d/%m/%Y') }} às {{ proximo_agendamento.hora.strftime('%H:%M') }}</span>{% else %}<span class="text-slate-400" aria-hidden="true">—</span><span class="sr-only">Nenhum próximo agendamento</span>{% endif %}
+                    </td>
                     <td role="cell" class="mt-1 text-sm md:whitespace-nowrap md:px-4 md:py-2 md:text-right">
                         <a href="/editar-cliente/{{ item.cliente.id }}?{{ {'origem': 'lista', 'q': q, 'pagina': pagina}|urlencode }}"
                             class="inline-flex min-h-[44px] items-center rounded-lg bg-blue-50 px-3 font-semibold text-blue-800 hover:bg-blue-100 focus-visible:outline-blue-700">
                             Editar
                         </a>
-                        <a href="/excluir-cliente/{{ item.cliente.id }}"
-                            onclick="return confirm('Tem certeza que deseja excluir este cliente?')"
+                        <a href="/excluir-cliente/{{ item.cliente.id }}?{{ {'origem': 'lista', 'q': q, 'pagina': pagina}|urlencode }}"
                             class="inline-flex min-h-[44px] items-center rounded-lg px-3 font-medium text-red-700 hover:bg-red-50 focus-visible:outline-red-700">
                             Excluir
                         </a>
@@ -89,7 +98,7 @@
                 </tr>
                 {% else %}
                 <tr role="row" class="block md:table-row">
-                    <td role="cell" colspan="5" class="block px-4 py-8 text-center text-sm font-medium text-slate-600 md:table-cell">
+                    <td role="cell" colspan="7" class="block px-4 py-8 text-center text-sm font-medium text-slate-600 md:table-cell">
                         {% if q %}Nenhum cliente encontrado para esta busca.{% else %}Nenhum cliente cadastrado ainda.{% endif %}
                     </td>
                 </tr>

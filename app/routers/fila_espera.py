@@ -20,12 +20,14 @@ import asyncio  # ← Adicionado para background tasks
 
 logger = logging.getLogger(__name__)
 
+from app.services.promocao_integracao import iniciar, preparar_destino, resposta_cotacao, resposta_formulario
+
 router = APIRouter()
 templates = Jinja2Templates(directory="app/templates")
 BASE_URL = os.getenv("BASE_URL", "http://localhost:8000")
 
 
-async def _preparar_remarcacao_fila(db, agendamento, fila, cliente_id):
+async def _preparar_remarcacao_fila(db, agendamento, fila, cliente_id, cotacao=None):
     atual = await bloquear_remarcacao_agendamento(db, agendamento.id, cliente_id=cliente_id)
     if atual is None or atual.data != fila.horario_vago.date():
         raise ValueError("Oferta inválida para o agendamento atual.")
@@ -37,6 +39,11 @@ async def _preparar_remarcacao_fila(db, agendamento, fila, cliente_id):
         duracao_minutos=atual.duracao_minutos or 30, exclude_id=atual.id,
     ):
         raise ValueError("Horário indisponível para a duração selecionada.")
+    if cotacao is not None:
+        from app.services.promocao_cotacao_service import selecao_original
+        selecao=await selecao_original(db,atual)
+        await preparar_destino(cotacao,db,cliente_id=cliente_id,barbeiro_id=atual.barbeiro_id,
+            data=atual.data,hora=fila.horario_vago.time(),servico_ids=selecao.servico_ids,original=atual,fila=fila)
     return atual
 
 
@@ -110,6 +117,7 @@ async def pagina_confirmacao_fila(
         "fila_espera/confirmar.html",
         {
             "request": request,
+            "exibir_promocoes_fila": getattr(request.app.state,"promocoes",None) is not None,
             "fila_id": fila_id,
             "horario": horario_str,
             "data": data_str,
@@ -136,10 +144,12 @@ async def processar_resposta_fila(
     # ← VERIFICAR SE CLIENTE ESTÁ LOGADO
     cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
-        return RedirectResponse(
+        return resposta_formulario(request,
             url="/cliente",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+
+    cotacao = await iniciar(request,db,await request.form()) if getattr(request.app.state,'promocoes',None) is not None and acao=='aceitar' else None
 
     # ← BUSCAR FILA E VERIFICAR SE É O CLIENTE CORRETO
     stmt = (
@@ -152,14 +162,20 @@ async def processar_resposta_fila(
         .options(selectinload(FilaEspera.proximo_cliente))
     )
 
+    if cotacao is not None and db.get_bind().dialect.name=='postgresql':
+        stmt=stmt.with_for_update()
     result = await db.execute(stmt)
     fila = result.scalars().first()
 
     if not fila:
-        return RedirectResponse(
+        return resposta_formulario(request,
             url="/cliente/meus-agendamentos?erro=Oferta+inválida+ou+expirada",
             status_code=status.HTTP_303_SEE_OTHER,
         )
+
+    if cotacao is not None and fila.expira_em and fila.expira_em < datetime.now():
+        await db.rollback()
+        raise HTTPException(409,'Oferta expirada.')
 
     # ← DEFINIR MENSAGEM PADRÃO (evita UnboundLocalError)
     msg = "Tudo bem! Agradecemos o retorno. 💈"
@@ -180,10 +196,12 @@ async def processar_resposta_fila(
         agendamento = result_agd.scalars().first()
         if agendamento:
             try:
-                agendamento = await _preparar_remarcacao_fila(db, agendamento, fila, cliente_id)
+                agendamento = await _preparar_remarcacao_fila(db, agendamento, fila, cliente_id, **({"cotacao":cotacao} if cotacao is not None else {}))
             except ValueError as exc:
                 await db.rollback()
-                return RedirectResponse(url=f"/cliente/meus-agendamentos?erro={str(exc)}", status_code=303)
+                resposta=resposta_cotacao(exc)
+                if resposta is not None:return resposta
+                return resposta_formulario(request, url=f"/cliente/meus-agendamentos?erro={str(exc)}", status_code=303)
 
         logger.info(
             f"🔍 Buscando agendamento: cliente={cliente_id}, data={fila.horario_vago.date()}"
@@ -202,6 +220,8 @@ async def processar_resposta_fila(
                 agendamento, fila.horario_vago.date(), fila.horario_vago.time()
             )
             agendamento.hora = fila.horario_vago.time()
+            if cotacao is not None:
+                await cotacao.gravar(db,agendamento)
             await db.commit()
             horario_salvo = True
             logger.info(f"✅ Agendamento {agendamento.id} atualizado!")
@@ -256,10 +276,12 @@ async def processar_resposta_fila(
             agd_fallback = result_fallback.scalars().first()
             if agd_fallback:
                 try:
-                    agd_fallback = await _preparar_remarcacao_fila(db, agd_fallback, fila, cliente_id)
+                    agd_fallback = await _preparar_remarcacao_fila(db, agd_fallback, fila, cliente_id, **({"cotacao":cotacao} if cotacao is not None else {}))
                 except ValueError as exc:
                     await db.rollback()
-                    return RedirectResponse(url=f"/cliente/meus-agendamentos?erro={str(exc)}", status_code=303)
+                    resposta=resposta_cotacao(exc)
+                    if resposta is not None:return resposta
+                    return resposta_formulario(request, url=f"/cliente/meus-agendamentos?erro={str(exc)}", status_code=303)
 
             if agd_fallback:
                 # Salvar horário antigo para notificação
@@ -269,6 +291,8 @@ async def processar_resposta_fila(
                     agd_fallback, fila.horario_vago.date(), fila.horario_vago.time()
                 )
                 agd_fallback.hora = fila.horario_vago.time()
+                if cotacao is not None:
+                    await cotacao.gravar(db,agd_fallback)
                 await db.commit()
                 horario_salvo = True
                 logger.info(f"✅ Fallback: agendamento {agd_fallback.id} atualizado!")
@@ -325,13 +349,13 @@ async def processar_resposta_fila(
                 "Seu horário está salvo, mas houve uma falha no processamento da fila. "
                 "Confira seus agendamentos."
             )
-        return RedirectResponse(
+        return resposta_formulario(request,
             url=f"/cliente/meus-agendamentos?erro={mensagem_erro}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
     # ← Redirecionar com mensagem (agora sempre definida)
-    return RedirectResponse(
+    return resposta_formulario(request,
         url=f"/cliente/meus-agendamentos?msg={msg}",
         status_code=status.HTTP_303_SEE_OTHER,
     )

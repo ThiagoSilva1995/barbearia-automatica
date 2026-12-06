@@ -1,0 +1,7 @@
+# Somente com aprovação para recriar o app em contingência; mantém preços já garantidos.
+services:
+  app:
+    environment:
+      PROMOCOES_8003_ATIVAR: "1"
+      PROMOCOES_8003_AUTOMACOES: "0"
+      PROMOCOES_8003_CONTINGENCIA: "1"

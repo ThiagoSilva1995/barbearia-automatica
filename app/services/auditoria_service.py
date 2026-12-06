@@ -21,18 +21,22 @@ async def registrar_auditoria(
     usuario_id: int = None,
     usuario_nome: str = None,
     detalhes: dict = None,
-    ip_origem: str = None
+    ip_origem: str = None,
+    *,
+    snapshot: dict = None,
 ):
     """Registra uma operação na tabela de auditoria"""
     try:
-        # Buscar dados do agendamento se fornecido
-        cliente_nome = None
-        barbeiro_nome = None
-        data_agd = None
-        hora_agd = None
-        servicos = None
-        
-        if agendamento:
+        # Buscar dados do agendamento se fornecido (ou usar snapshot pré-extraído antes de delete)
+        cliente_nome = snapshot.get("cliente_nome") if snapshot else None
+        barbeiro_nome = snapshot.get("barbeiro_nome") if snapshot else None
+        data_agd = snapshot.get("data_agendamento") if snapshot else None
+        hora_agd = snapshot.get("hora_agendamento") if snapshot else None
+        servicos = snapshot.get("servicos") if snapshot else None
+        if snapshot and agendamento_id is None:
+            agendamento_id = snapshot.get("agendamento_id")
+
+        if agendamento is not None and snapshot is None:
             agendamento_id = agendamento.id
             data_agd = agendamento.data.isoformat() if agendamento.data else None
             hora_agd = agendamento.hora.strftime("%H:%M") if agendamento.hora else None

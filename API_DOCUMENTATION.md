@@ -614,3 +614,112 @@ POST /confirmar-pagamento/{agendamento_id} e POST /api/agendamentos/{agendamento
 IDs repetidos continuam cobrados uma vez; a seleção vazia em chamadas que já a admitiam e o fallback de duração 30 minutos continuam. Não ativou escritor financeiro nem introduziu regra nova de preço negativo/serviço inativo. O caminho financeiro mantém sua preparação/validação própria. No PostgreSQL, o catálogo legado é lido FOR SHARE por ID até o término da transação; excluir_servico obtém FOR UPDATE antes de remover associações nos dois modos. Isso coordena a ordem dos locks; não congela o histórico legado depois do pagamento ou substitui a captura financeira opcional. O Docker estava indisponível nesta validação; testes reais novos de disputa PostgreSQL estão preparados, não executados.
 
 GET /agendamentos mantém data e barbeiro e valida o filtro de profissional uma vez. Ausente/vazio/inválido ou fora do intervalo positivo Integer (1..2147483647) significa Todos, seguindo o fallback pretendido pela consulta anterior. Valores válidos são normalizados para int e usados tanto no WHERE quanto no contexto/retorno. Formas inteiras antes aceitas por int, como zeros iniciais, sinal positivo e espaços, continuam funcionando. ID positivo válido mas inexistente continua produzindo lista vazia. Não foi criado filtro ou redirecionamento novo; modelos e nomes dos campos/templates permanecem. O novo tratamento evita ValueError no contexto e overflow SQL em valores inválidos/grandes.
+
+
+## Promoções flexíveis — contrato opcional da Fase 1
+
+Módulo não registrado em main/local_dev, sem mudança nos endpoints atuais. Disponível apenas no app ASGI de testes descartáveis. Modelos/migração/motor e limites descritos em docs/PROMOCOES.md. Não há consulta pública de preços nem integração real com agendamento/caixa/relatórios nesta fase.
+
+Todas as rotas abaixo exigem is_logged=True e papel admin/super_admin; recepção 403, sessão administrativa ausente/inválida 303 /login. POST exige csrf_token ligado à sessão (403 antes de procurar/mutar a promoção). Chave interna promocoes_csrf_token. IDs de path/query positivos até 2147483647; inválidos 422.
+
+| Método/URL | Entrada/resultado |
+| --- | --- |
+| GET /admin/promocoes | pagina opcional (1..2147483647), editar opcional (ID). HTML com formulário, lista 25/página, total, paginação e token. Página acima do fim ajustada à última. |
+| POST /admin/promocoes/salvar | Cria sem id; edita com id e versao atuais. Retorna 303 /admin/promocoes?msg=sucesso. |
+| POST /admin/promocoes/{id}/alternar | versao, ativa=0/1 (estado desejado explícito) e csrf_token; 303 ?msg=estado. |
+| GET /admin/promocoes/remover/{id} | Confirmação com versão/token, somente SELECT no banco. |
+| POST /admin/promocoes/remover/{id} | versao e csrf_token; 303 ?msg=removido. Preserva snapshot com FK da promoção SET NULL. |
+
+Campos do salvar: id/versao (edição), titulo (1..100), descricao opcional até2000, tipo_alvo SERVICO/COMBO/PRODUTO, tipo_desconto PRECO_FIXO/PERCENTUAL/VALOR_DESCONTO, valor_beneficio decimal exato (até2 casas; aceita vírgula quando não há ponto), ativa=0/1 (ausente0), escopo_produtos TODOS/SELECIONADOS para PRODUTO, escopo_barbeiros TODOS/SELECIONADOS, servico_ids/produto_ids/barbeiro_ids/dias_semana repetidos. Dias0..6; data_inicio/data_fim ISO YYYY-MM-DD; hora_inicio/hora_fim HH:MM. Vazios opcionais sem restrição. Campos de vínculos não pertinentes ao alvo/escopo não são aplicados. Validar sempre no servidor; seleção extensa, duplicada, ausente ou incompatível é recusada. Não alterar preços do catálogo.
+
+Falhas de domínio400 com formulário/erro; versão obsoleta409; promoção ausente404; falha de infraestrutura503 genérico sem SQL/credenciais. Rollback antes da resposta de erro. Ativar promoção marcada requer_revisao exige edição válida dos vínculos primeiro. UI tem IDs novos promocoes-/promocao-, sem renomear contratos existentes; não adicionar dependência deles em telas atuais antes da Fase2.
+
+Garantia1-B representa o líquido final (80→40 continua40), não percentual reaplicado sobre catálogo futuro. Snapshot prepara itens/contexto/revisão/aplicações com valores exatos e independente da regra viva. Sua gravação automática e a cobrança/registro financeiro ainda dependem das Fases2/3; esta API não oferece promessa pública de preço.
+
+
+## Correção de identidade de promoção — 28/11/2026
+
+Mutações de promoção existente exigem o campo `chave` com o UUID persistido, além do ID e da versão. `salvar_promocao`, `definir_estado` e `remover_promocao` conferem chave/versão após obter o registro sob o lock existente, antes de alterar valores, vínculos ou estado. Chave ausente, vazia ou diferente em um alvo existente retorna ConflitoPromocao/HTTP409, sem alteração; registro ausente mantém404. CSRF/permissões continuam obrigatórios e independentes da chave. URLs/métodos/campos anteriores preservados.
+
+Formulário de edição recebe `valores['chave']`; ao reapresentar erro mantém a chave originalmente enviada, sem substituir pela de eventual registro novo com mesmo ID. Formulários de estado/remoção enviam a chave do registro exibido. Criação não envia esse campo e gera UUID no servidor, ignorando eventual chave forjada. Esse UUID já existia no model: não há alteração de esquema/migração ou banco persistente. Formulários antigos sem chave precisam ser recarregados. Módulo continua inativo fora dos testes descartáveis.
+
+
+## Promoções Fase 2 — consulta, cotação e aceite opcionais
+
+Contrato completo e exemplos em `docs/PROMOCOES_FASE2.md`. Apenas apps descartáveis que montam o router `promocoes_consulta` e definem `app.state.promocoes`. Main/local_dev não ativam esse fluxo e não consultam as tabelas opcionais.
+
+GET autenticado `/cliente/promocoes-aplicaveis`: sessão cliente verificada, data/barbeiro/servico repetido, hora opcional, agendamento_id para remarcação, fila_id para derivar oferta/reserva do próprio cliente. GET `/api/agendamentos/promocoes/cotacao`: sessão administrativa válida, mesmos campos e cliente obrigatório. Dinheiro em strings de duas casas, Cache-Control no-store, estimativa sem hora e sem token; resposta completa com selecao, itens, aplicacoes, bruto/desconto/liquido, garantia_preservada, cotacao_id, cotacao_token e expira_em.
+
+POSTs HTML existentes recebem promocoes_cotacao e promocoes_aceite=1 após aceite explícito. API POST/PUT usa X-Promocoes-Cotacao e X-Promocoes-Aceite:1, sem mudança de schemas ou sucesso201/200. Token assinado por600 segundos e ligado à sessão/ator/seleção/origem/fila/termos. Servidor recalcula sob locks; snapshot do líquido aceito entra antes do mesmo commit da reserva. Mudança material exige nova confirmação; atualização equivalente preserva a garantia, inclusive após pausar/excluir promoção ou mudar preço do catálogo. Nome/telefone não reprecificam.
+
+Falta de aceite/token vencido/alterado/mudança dos termos retorna409 JSON com codigo=cotacao_desatualizada, mensagem e objeto cotacao atualizado, sem reserva/snapshot/notificação. Reapresentar e exigir novo aceite; não repetir automaticamente. Conservar tratamento dos erros legados de agenda: nem todo409 é cotação e POSTs podem redirecionar303 para avisos existentes. Fila principal/fallback revalidam preço antes de gravar a hora; cascata continua separada após commit, como antes. Não há integração de caixa, produtos ou relatórios nesta fase.
+
+
+## Candidatas da cotação — correção do parecer de 28/11/2026
+
+O cálculo e o fingerprint recebem somente regras ativas de serviço/combo com alvo completo na seleção e elegibilidade satisfeita para data, dia, hora e profissional. A elegibilidade é a mesma função do motor, sem duplicar regras de negócio. Ordem por ID preservada. Ofertas concorrentes elegíveis são mantidas mesmo quando não ganham o cálculo; nenhuma lista é truncada.
+
+Mais de128 regras alheias não bloqueiam uma seleção com poucas/nenhuma candidata, e editar uma dessas regras sem torná-la aplicável não invalida seu aceite. Ao tornar uma oferta aplicável, removê-la do contexto ou editar uma candidata, o conjunto/fingerprint é reavaliado; exigir novo aceite quando houver divergência, mesmo se o líquido coincidir. Mais de128 candidatas efetivas continua sendo erro explícito de complexidade, não cálculo aproximado.
+
+O recorte é aplicado após carregar/validar as regras persistidas: não é paginação/truncamento SQL e não elimina validações do domínio. Não muda campos, rotas, token, valores decimais, locks, garantias existentes ou modo desativado.
+
+
+## Ponte administrativa e da fila — alinhamento de 28/11/2026
+
+Frontend confirmou na coordenação a reserva de `marcar_horario.html`, `agendamentos/editar_agendamento.html`, `fila_espera/confirmar.html`, do resumo compartilhado e do JS. Backend fornece `exibir_promocoes_admin` nos dois GETs administrativos e `exibir_promocoes_fila` na confirmação válida da fila. Ambos são falsos sem o objeto explícito app.state.promocoes; não ativar main/local_dev.
+
+| Tela | Consulta de mesma origem | Envio após aceite explícito |
+| --- | --- | --- |
+| Marcar horário administrativo | GET /api/agendamentos/promocoes/cotacao com cliente, barbeiro, data, servico repetido e hora efetiva; hora_manual preenchida prevalece sobre hora | POST /marcar-horario, preservando FormData, retorno e campos existentes, mais promocoes_cotacao=cotacao_token e promocoes_aceite=1 |
+| Editar agendamento administrativo | Mesmo GET, com agendamento_id e seleção completa de destino, incluindo o cliente selecionado | POST /editar-agendamento/{id} com campos legados e aceite de mudança material. Seleção equivalente preserva a garantia sem campos de aceite |
+| Confirmar horário da fila | GET /cliente/promocoes-aplicaveis?fila_id={id}; sessão do cliente, reserva/seleção derivadas pelo servidor | POST /fila-espera/confirmar/{id}/aceitar com os dois campos. Recusar conserva seu POST independente, sem depender de cotação |
+
+Nos três, 409 com codigo=cotacao_desatualizada traz o objeto cotacao completo, inclusive novo token, seleção, valores, ID e validade. Preservar os campos da tela, atualizar a exibição, remover aceite antigo e exigir novo clique; receber nova cotação não significa aceitá-la. Não reenviar automaticamente. Outros409 podem ser de disponibilidade/oferta expirada, e303 também pode redirecionar para erro legado: seguir Location e não inferir sucesso pelo status isolado. Em mudança de seleção, cliente ou hora efetiva, invalidar aceite e descartar respostas antigas. Fila usa a seleção/ID de reserva retornados pelo servidor para a oferta atual, sem deduzi-los de campos inexistentes.
+
+Validação Backend de apoio usa rotas/formulários HTTP reais via ASGI, sem executar JS. Em cada um dos três POSTs, uma promoção pausada após cotar provoca409 e conserva integralmente a reserva e revisão anterior; reenviar sem aceite explícito continua409. Falha injetada no INSERT de snapshot desfaz a reserva e a inativação da revisão antiga. Só o novo aceite seguido de gravação bem-sucedida confirma reserva e snapshot juntos. O teste da criação também verifica precedência de hora_manual sobre o select. GETs das três telas foram renderizados nos modos ligado/desligado, com confirmação das flags no contexto. Resultados e comandos estão na coordenação.
+
+Esses testes não substituem a conferência do adaptador JS, do navegador e da acessibilidade: a integração visual dos três caminhos pertence à entrega Frontend, seguida de revisão independente. Preservar a ponte pública já aprovada. Não há mudança de regra/rota/método, schema, banco em uso, caixa ou relatórios.
+
+
+## Retorno opt-in dos POSTs via fetch — destino-v1 — 28/11/2026
+
+Contrato alinhado com Frontend e liberado após validação Backend. Para POSTs de criação/edição pública e administrativa e resposta da fila, quando o módulo está explicitamente montado, enviar header `X-Promocoes-Resposta: destino-v1`. O header é de transporte; não substitui sessão, posse, cotação ou promocoes_aceite. Sem o header exato ou sem objeto de Promoções, os303 legados permanecem intactos.
+
+Os redirecionamentos303 produzidos por esses POSTs tornam-se HTTP200 application/json, sem Location:
+
+```json
+{"codigo":"navegar","destino":"/agendamentos?msg=sucesso&data=2030-01-02&barbeiro=1"}
+```
+
+Cache-Control:no-store e Vary:Cookie,X-Promocoes-Resposta. O destino é copiado do Location que o fluxo existente produziria (mesma codificação/query), validado contra caminhos internos de Agenda, formulários, área do cliente/login e confirmação da fila. Não pode ser URL externa, protocol-relative, esquema especial, caminho desconhecido ou conter controles/backslash. Falha dessa validação retorna503 genérico sem Location. O servidor não aceita um destino enviado pelo formulário. Filtros data/barbeiro em sucesso e retorno_data/retorno_barbeiro em erro continuam sendo definidos pelo helper legado.
+
+`codigo=navegar` não significa sucesso do negócio. Erros legados também devolvem o destino de erro, com a mensagem/query existente. Campo `destino` nunca é inferido de resposta.url. O409 de cotacao_desatualizada permanece igual (codigo/mensagem/cotacao completa), sem destino e sem navegação, aguardando novo aceite. Outros errosHTTP conservam tratamento próprio.
+
+Frontend: fetch POST de mesma origem com esse header e `redirect:'error'`. No200, verificar Content-Type/estrutura/codigo e destino de caminho interno/origem atual, então executar location.assign uma única vez. Não seguir303 via fetch, usar resposta.redirected como fallback, reenviar automaticamente ou converter um200 inesperado em sucesso. Se aparecer redirecionamento por incompatibilidade/modo desligado, falhar sem visitar o destino nem repetir POST; orientar conferência do resultado/recarregamento. Preservar FormData, todos os campos/ações/retornos e a recusa independente da fila.
+
+Sessão expirada em POST de Agenda é barrada pela dependência antes da gravação: no opt-in somente,401 genérico/no-store sem Location. Sem opt-in, mantém303 /login. Frontend trata reautenticação sem repetir POST. Cliente/fila com sessão expirada recebem200 navegar com destino /cliente no opt-in, conforme o redirecionamento antigo; no legado continuam303. APIs REST e GETs não adotam esse novo envelope.
+
+Cobertura de apoio ASGI, SQLite e PostgreSQL descartáveis: sucesso/erro de criação/edição administrativa e cliente, fila, filtros, opt-in estrito/desativado,401,409 e destinos não permitidos. follow_redirects=True no cliente de teste não executa GET em resposta opt-in; GET explícito posterior é contado uma vez. Na Agenda com aniversariante fictício, uma rotina simulada chama um envio AsyncMock: antes de navegar são0 GET/0 envios, após navegar1 GET/1 envio. Em erro de formulário,1 GET de formulário/0 envios. Não se alterou a rotina de aniversários nem sua flag; este contrato elimina a carga automática extra dos POSTs via fetch. Navegador e transporte simulado real da rotina são conferência Frontend separada, não executados pelos testes Python de apoio.
+
+Módulo permanece local/inativo na aplicação em uso. Sem migração persistente, banco existente, WhatsApp real, stage/commit/push/deploy. Resultados e comandos na coordenação.
+
+
+## Promoções — caixa e relatórios opcionais (Fase 3, local) — 29/11/2026
+
+Contrato detalhado em [docs/PROMOCOES_FASE3.md](docs/PROMOCOES_FASE3.md). GET autenticado `/api/agendamentos/{agendamento_id}/promocoes-caixa`, query `servico_ids` repetido, `produtos_qtd` JSON, `retirada_garantia` e `motivo_retirada`. Valores monetários string decimal; token `caixa_cotacao` válido por600s. HTML mantém POST/campos atuais, acrescenta `caixa_cotacao`, `caixa_aceite=1`, retirada/motivo; API de pagamento preserva query/schema e acrescenta headers `X-Promocoes-Caixa-Cotacao`, `X-Promocoes-Caixa-Aceite`, `X-Promocoes-Retirada-Garantia`, `X-Promocoes-Motivo-Retirada` (percent-encoding UTF-8). Retirada só admin/super_admin, com operador da sessão. 409 `cotacao_caixa_desatualizada` contém `cotacao` completa, mantém reserva/snapshot/estoque e exige novo aceite. POST HTML suporta `X-Promocoes-Resposta: destino-v1`/redirect:error; legado303 preservado. Relatório Jinja mantém registrado líquido separado de estimado e acrescenta `financeiro.promocoes` com bruto/desconto/líquido registrados. Módulo não montado no main/local_dev; somente testes descartáveis, sem migração de banco existente.
+
+
+### Cotação do caixa — seleção explícita sem serviços — 29/11/2026
+
+No GET `/api/agendamentos/{agendamento_id}/promocoes-caixa`, `servicos_explicitos=1` informa que a lista atual da tela é explícita. Sem qualquer `servico_ids`, representa lista vazia (cobrança apenas de produtos); com IDs presentes, esses IDs são usados. Sem IDs e com indicador omitido ou `0`, conserva os serviços da reserva. Indicador aceita apenas `0`/`1`; `servico_ids=` vazio não representa lista vazia e continua422. Exemplo: `?servicos_explicitos=1&produtos_qtd=%7B%221%22%3A2%7D`. O indicador é somente de consulta; não retira garantias. Com snapshot, desmarcar o grupo original continua recusado, salvo retirada explícita de admin/super_admin com motivo. POST HTML usa os mesmos campos e omite `servico` na seleção vazia; cotação/aceite e revalidação permanecem obrigatórios. O POST REST de pagamento conserva seu contrato existente. Detalhes em docs/PROMOCOES_FASE3.md.
+
+
+
+## Avisos promocionais — recorrência V2 (opt-in local) — 30/11/2026
+
+Contrato completo em [docs/AVISOS_RECORRENCIA_CONTRATO.md](docs/AVISOS_RECORRENCIA_CONTRATO.md). Ativação exclusivamente opt-in via `CentralAvisos(..., politica_versao=2)` e fixture descartável (`tests/frontend_avisos_fixture.py --politica 2`); a V1 (`politica_versao=1`, padrão) permanece inalterada e o módulo não é registrado em `app/main.py` nem na porta 8003. Expedição real continua desligada.
+
+- `GET /admin/promocoes`: em V2, expõe `politica_versao=2`, `promocoes_avisos_v2` (resumo por promoção com `avisos_agenda`, `proximo_aviso_em`, `estado_agenda`, `ocorrencia`, `validade_desconto`, `plano_id`, `status_url`) e preenche `valores['avisos_agenda.modalidade']`/`valores['avisos_agenda.pontual_em']` em `?editar=<id>`. Promoções legadas sem plano V2 permanecem em `primeira_ativacao`.
+- `POST /admin/promocoes/salvar`: aceita `avisos_agenda.modalidade` (`semanal`, `pontual`, `primeira_ativacao`, `desativado`) e `avisos_agenda.pontual_em` (`YYYY-MM-DDTHH:MM` em `America/Sao_Paulo` ou ISO 8601 com fuso). Rejeita modalidade desconhecida, horário passado, fora da janela V2 (08h–19h) ou inviável (`expira_ocorrencia <= max(agora, alvo)`) com **HTTP 422** e `detail` estruturado (`codigo`, `campo`, `mensagem`, `proximo_aviso_em: null`; no inviável, `codigo="horario_aviso_inviavel"`, `campo="avisos_agenda.pontual_em"`), sem gravar configuração nem criar fila, em JSON (`Accept: application/json`) ou HTML com formulário preservado e `erro_detalhe`. Token de prévia V2 (600s, salt exclusivo) exige novo aceite em `409`.
+- `POST /admin/promocoes/{id}/alternar`: pausa cancela pendentes/reservados e suspende futuras ocorrências na mesma transação (`estado_agenda="pausada"`, `proximo_aviso_em=null`); reativação (`inativa -> ativa`) exige prévia/aceite com recibo idempotente, coincidência de 15 minutos e consumo único `UNIQUE(slot_id, destino_id)`.
+- `GET /admin/promocoes/avisos/{campanha_id}/status`: aceita UUID de plano, ocorrência V2 ou campanha V1, retornando `politica_versao=2`, `estado`, `estado_programacao`, `estado_agenda`, `avisos_agenda`, `proximo_aviso_em`, `ocorrencia`, `validade_desconto` e contagens sem PII.

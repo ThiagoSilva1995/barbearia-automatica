@@ -66,7 +66,9 @@ async def estatisticas(
         financeiro = await consultar_relatorio_financeiro(
             db, periodos={"periodo": (data_ini, data_fim), "semana": (inicio_semana, hoje),
                           "mes": (inicio_mes, hoje)},
-            historico_habilitado=getattr(request.app.state, "registro_financeiro", None) is not None,
+            historico_habilitado=(getattr(request.app.state,"registro_financeiro",None) is not None
+                or getattr(request.app.state,"promocoes_caixa",None) is not None),
+            **({"promocoes_habilitadas":True} if getattr(request.app.state,"promocoes_caixa",None) is not None else {}),
         )
     except Exception:
         raise HTTPException(status_code=503, detail="Não foi possível consultar o relatório financeiro. Tente novamente.") from None
@@ -90,6 +92,7 @@ async def estatisticas(
         {
             "request": request,
             "financeiro": financeiro,
+            "exibir_promocoes_relatorio":getattr(request.app.state,"promocoes_caixa",None) is not None,
             "hoje": hoje,
             "inicio_semana": inicio_semana,
             "inicio_mes": inicio_mes,

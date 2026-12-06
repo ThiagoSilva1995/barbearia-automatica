@@ -94,7 +94,8 @@
         <div class="flex items-center gap-2">
             <!-- Nome do Cliente (Opcional, aparece apenas em telas maiores se quiser) -->
             <span class="hidden sm:block text-xs font-bold text-slate-600 mr-1">
-                Olá, {{ request.session.get('cliente_nome', 'Cliente').split()[0] }}
+                {% set _partes_nome = (request.session.get('cliente_nome') or 'Cliente').strip().split() %}
+                Olá, {{ _partes_nome[0] if _partes_nome else 'Cliente' }}
             </span>
 
             <!-- Botão Início (Leva para Meus Agendamentos) -->
@@ -119,6 +120,53 @@
     <footer class="text-center py-6 text-xs text-slate-600">
         <p>&copy; 2026 Barbearia do Thales</p>
     </footer>
+
+    <script>
+        (function () {
+            document.addEventListener('submit', function (e) {
+                if (e.defaultPrevented) return;
+                const form = e.target;
+                if (!form || !(form instanceof HTMLFormElement)) return;
+                if ((form.method || '').toLowerCase() !== 'post') return;
+                if (form.dataset.emEnvio === '1') {
+                    e.preventDefault();
+                    return;
+                }
+                form.dataset.emEnvio = '1';
+                const submitBtn = e.submitter || form.querySelector('button[type="submit"], input[type="submit"]');
+                if (submitBtn && !submitBtn.disabled) {
+                    if (submitBtn.tagName === 'INPUT') {
+                        submitBtn.dataset.originalValue = submitBtn.value;
+                        submitBtn.value = 'Processando...';
+                    } else {
+                        submitBtn.dataset.originalText = submitBtn.textContent;
+                        submitBtn.textContent = 'Processando...';
+                    }
+                    submitBtn.disabled = true;
+                    submitBtn.setAttribute('aria-busy', 'true');
+                    submitBtn.classList.add('opacity-75', 'cursor-not-allowed');
+                }
+            });
+
+            window.addEventListener('pageshow', function () {
+                document.querySelectorAll('form[data-em-envio="1"]').forEach(function (form) {
+                    delete form.dataset.emEnvio;
+                    form.querySelectorAll('button[aria-busy="true"], input[aria-busy="true"]').forEach(function (btn) {
+                        btn.disabled = false;
+                        btn.removeAttribute('aria-busy');
+                        btn.classList.remove('opacity-75', 'cursor-not-allowed');
+                        if (btn.tagName === 'INPUT' && btn.dataset.originalValue !== undefined) {
+                            btn.value = btn.dataset.originalValue;
+                            delete btn.dataset.originalValue;
+                        } else if (btn.dataset.originalText !== undefined) {
+                            btn.textContent = btn.dataset.originalText;
+                            delete btn.dataset.originalText;
+                        }
+                    });
+                });
+            });
+        })();
+    </script>
 
 </body>
 </html>

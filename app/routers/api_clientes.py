@@ -104,8 +104,14 @@ async def buscar_cliente_telefone(
     O sistema normaliza o telefone e faz busca flexível.
     Pode retornar múltiplos clientes se houver duplicatas.
     """
+    digitos = "".join(filter(str.isdigit, telefone or ""))
     telefone_normalizado = format_phone_for_storage(telefone)
-    
+    if len(digitos) < 8 or not telefone_normalizado:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Nenhum cliente encontrado com telefone {telefone}"
+        )
+
     stmt = select(Cliente).where(Cliente.telefone.like(f"%{telefone_normalizado}"))
     result = await db.execute(stmt)
     clientes = result.scalars().all()

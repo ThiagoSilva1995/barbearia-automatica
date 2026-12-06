@@ -1,9 +1,10 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, case, or_
+from sqlalchemy import select, func, case, or_, and_
 from sqlalchemy.orm import selectinload
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import List, Optional, Dict
+import pytz
 from app.utils.phone_utils import format_phone_for_storage
 import re
 from app.utils.formatters import format_name
@@ -63,8 +64,17 @@ async def get_clientes_com_visitas(db: AsyncSession):
     return clientes_com_visitas
 
 
-async def get_pagina_clientes_com_visitas(db: AsyncSession, *, q: str = "", pagina: int = 1):
-    """Filtra/pagina clientes e agrega as visitas só dos IDs exibidos, sem escrita."""
+TZ_SAO_PAULO = pytz.timezone("America/Sao_Paulo")
+
+
+async def get_pagina_clientes_com_visitas(
+    db: AsyncSession,
+    *,
+    q: str = "",
+    pagina: int = 1,
+    agora: Optional[datetime] = None,
+):
+    """Filtra/pagina clientes e agrega visitas, última visita e próximo agendamento sem N+1."""
     if not isinstance(q, str) or len(q) > 200:
         raise ValueError("Busca deve ter até 200 caracteres.")
     if type(pagina) is not int or pagina < 1:
@@ -88,20 +98,130 @@ async def get_pagina_clientes_com_visitas(db: AsyncSession, *, q: str = "", pagi
     offset = (pagina - 1) * por_pagina
     clientes = (await db.execute(select(Cliente).where(*criterios)
         .order_by(Cliente.nome, Cliente.id).offset(offset).limit(por_pagina))).scalars().all()
-    contagens = {}
+    dados_agendamentos = {}
     if clientes:
-        # Preserva o mesmo hoje/corte semanal do helper legado.
-        hoje = date.today()
-        rows = (await db.execute(select(
-            Agendamento.cliente_id, func.count(Agendamento.id).label("total"),
-            func.sum(case((Agendamento.data >= hoje - timedelta(days=7), 1), else_=0)).label("semana"),
-        ).where(Agendamento.cliente_id.in_([c.id for c in clientes]), Agendamento.data <= hoje)
-          .group_by(Agendamento.cliente_id))).all()
-        contagens = {row.cliente_id: (int(row.total), int(row.semana)) for row in rows}
+        if agora is None:
+            agora_local = datetime.now(TZ_SAO_PAULO)
+            # Preserva o mesmo hoje/corte semanal do helper legado quando agora não é fornecido.
+            hoje_visitas = date.today()
+        else:
+            agora_local = agora.astimezone(TZ_SAO_PAULO) if agora.tzinfo is not None else agora
+            hoje_visitas = agora_local.date()
+        hoje = agora_local.date()
+        hora_atual = agora_local.time()
+
+        cliente_ids = [c.id for c in clientes]
+        ja_ocorreu_ou_concluido = or_(
+            Agendamento.pago.is_(True),
+            Agendamento.data < hoje,
+            and_(Agendamento.data == hoje, Agendamento.hora <= hora_atual),
+        )
+        futuro_nao_pago = and_(
+            or_(Agendamento.pago.is_(False), Agendamento.pago.is_(None)),
+            or_(
+                Agendamento.data > hoje,
+                and_(Agendamento.data == hoje, Agendamento.hora > hora_atual),
+            ),
+        )
+
+        resumo_subq = (
+            select(
+                Agendamento.cliente_id.label("cliente_id"),
+                func.sum(
+                    case((Agendamento.data <= hoje_visitas, 1), else_=0)
+                ).label("total"),
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                Agendamento.data <= hoje_visitas,
+                                Agendamento.data >= hoje_visitas - timedelta(days=7),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ).label("semana"),
+                func.max(
+                    case((ja_ocorreu_ou_concluido, Agendamento.data), else_=None),
+                    type_=Agendamento.data.type,
+                ).label("ultima_visita"),
+            )
+            .where(Agendamento.cliente_id.in_(cliente_ids))
+            .group_by(Agendamento.cliente_id)
+            .subquery("resumo_agendamentos")
+        )
+
+        proximos_subq = (
+            select(
+                Agendamento.cliente_id.label("cliente_id"),
+                Agendamento.data.label("prox_data"),
+                Agendamento.hora.label("prox_hora"),
+                func.row_number()
+                .over(
+                    partition_by=Agendamento.cliente_id,
+                    order_by=(
+                        Agendamento.data.asc(),
+                        Agendamento.hora.asc(),
+                        Agendamento.id.asc(),
+                    ),
+                )
+                .label("rn"),
+            )
+            .where(
+                Agendamento.cliente_id.in_(cliente_ids),
+                futuro_nao_pago,
+            )
+            .subquery("proximos_agendamentos")
+        )
+
+        stmt_agendamentos = (
+            select(
+                resumo_subq.c.cliente_id,
+                resumo_subq.c.total,
+                resumo_subq.c.semana,
+                resumo_subq.c.ultima_visita,
+                proximos_subq.c.prox_data,
+                proximos_subq.c.prox_hora,
+            )
+            .select_from(
+                resumo_subq.outerjoin(
+                    proximos_subq,
+                    and_(
+                        proximos_subq.c.cliente_id == resumo_subq.c.cliente_id,
+                        proximos_subq.c.rn == 1,
+                    ),
+                )
+            )
+        )
+
+        rows = (await db.execute(stmt_agendamentos)).all()
+        for row in rows:
+            proximo = (
+                {"data": row.prox_data, "hora": row.prox_hora}
+                if row.prox_data is not None and row.prox_hora is not None
+                else None
+            )
+            dados_agendamentos[row.cliente_id] = (
+                int(row.total or 0),
+                int(row.semana or 0),
+                row.ultima_visita,
+                proximo,
+            )
     itens = []
     for cliente in clientes:
-        historico, semana = contagens.get(cliente.id, (0, 0))
-        itens.append({"cliente": cliente, "visitas_ultima_semana": semana, "visitas_total": historico})
+        historico, semana, ultima_visita, proximo_agendamento = dados_agendamentos.get(
+            cliente.id, (0, 0, None, None)
+        )
+        itens.append(
+            {
+                "cliente": cliente,
+                "visitas_ultima_semana": semana,
+                "visitas_total": historico,
+                "ultima_visita": ultima_visita,
+                "proximo_agendamento": proximo_agendamento,
+            }
+        )
     return {
         "clientes": itens, "q": q, "pagina": pagina, "por_pagina": por_pagina,
         "total_clientes": total, "total_paginas": total_paginas,

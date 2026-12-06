@@ -1,4 +1,7 @@
+from contextlib import suppress
 from fastapi import Depends, FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from fastapi.staticfiles import StaticFiles
 from app.core.auth import (
     require_staff_page, require_staff_api,
@@ -23,6 +26,7 @@ from app.routers import (
 )
 from app.services.reminder_service import loop_de_verificacao
 from app.services.fila_inteligente_service import FilaInteligenteService
+from app.services.whatsapp_service import aguardar_envios_background
 from app.core.logging_config import setup_logging
 import os
 import asyncio
@@ -42,6 +46,8 @@ async def verificar_filas_expiradas_background():
         try:
             fila_service = FilaInteligenteService()
             await fila_service.verificar_expiracoes()
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"Erro ao verificar filas expiradas: {e}")
 
@@ -54,15 +60,28 @@ async def lifespan(app: FastAPI):
         await conn.run_sync(Base.metadata.create_all)
     print("✅ Banco de dados pronto! (Tabelas verificadas)")
 
-    # Inicia o robô de lembretes em segundo plano
-    asyncio.create_task(loop_de_verificacao(AsyncSessionLocal))
-
-    # Inicia verificador de filas expiradas
-    asyncio.create_task(verificar_filas_expiradas_background())
+    # Inicia o robô de lembretes e verificador de filas com referências salvas para shutdown limpo
+    reminder_task = asyncio.create_task(
+        loop_de_verificacao(AsyncSessionLocal), name="robo-lembretes-aniversarios"
+    )
+    fila_task = asyncio.create_task(
+        verificar_filas_expiradas_background(), name="robo-filas-expiradas"
+    )
+    app.state.background_tasks = [reminder_task, fila_task]
 
     print("🤖 Robô de Lembretes e Fila Inteligente Iniciado...")
 
-    yield
+    try:
+        yield
+    finally:
+        for task in (reminder_task, fila_task):
+            if not task.done():
+                task.cancel()
+        for task in (reminder_task, fila_task):
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        app.state.background_tasks = []
+        await aguardar_envios_background(timeout=5.0)
 
 
 # Configuração da aplicação FastAPI com documentação completa
@@ -216,6 +235,44 @@ async def health_check():
         "timestamp": datetime.now().isoformat(),
         "version": "1.0.0"
     }
+
+
+@app.get(
+    "/health/ready",
+    tags=["🔧 Sistema"],
+    summary="Readiness Check",
+    description="Verifica se a aplicação consegue consultar o banco de dados."
+)
+async def health_ready():
+    """Endpoint de prontidão (readiness) validando conectividade real com o banco."""
+    try:
+        async def _ping_db():
+            async with AsyncSessionLocal() as db:
+                await db.execute(text("SELECT 1"))
+
+        await asyncio.wait_for(_ping_db(), timeout=5.0)
+        return JSONResponse(
+            {
+                "status": "ready",
+                "database": "ok",
+                "timestamp": datetime.now().isoformat(),
+                "version": "1.0.0",
+            },
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception as exc:
+        logger.error("Readiness check falhou: %s", type(exc).__name__)
+        return JSONResponse(
+            {
+                "status": "unhealthy",
+                "database": "error",
+                "timestamp": datetime.now().isoformat(),
+                "version": "1.0.0",
+            },
+            status_code=503,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 @app.get(

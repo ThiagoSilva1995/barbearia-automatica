@@ -165,6 +165,7 @@ async def criar_agendamento(
     db: AsyncSession,
     dados: AgendamentoCreate,
     ignorar_regras_horario: bool = False,
+    *, cotacao=None,
 ) -> Agendamento:
     """
     Cria um novo agendamento após verificar disponibilidade e regras de negócio.
@@ -177,6 +178,8 @@ async def criar_agendamento(
     """
 
     try:
+        if cotacao is not None:
+            await cotacao.bloquear(db)
         await _bloquear_criacao_agendamento(db, dados.barbeiro_id)
         # O cadastro pode ter sido excluído enquanto a criação aguardava.
         cliente_existe = (await db.execute(select(Cliente.id).where(
@@ -200,6 +203,11 @@ async def criar_agendamento(
             await validar_horario_cliente(
                 db, config, dados.data, dados.hora, duracao_total, dados.barbeiro_id)
 
+        if cotacao is not None:
+            from app.services.promocao_integracao import preparar_destino
+            await preparar_destino(cotacao,db,cliente_id=dados.cliente_id,barbeiro_id=dados.barbeiro_id,
+                data=dados.data,hora=dados.hora,servico_ids=dados.servico_ids)
+
         # 4. Criar objeto base
         novo_agd = Agendamento(
             cliente_id=dados.cliente_id,
@@ -218,6 +226,8 @@ async def criar_agendamento(
             novo_agd.servicos = list(result.scalars().all())
 
         db.add(novo_agd)
+        if cotacao is not None:
+            await cotacao.gravar(db,novo_agd)
         await db.commit()
         await db.refresh(novo_agd)
         return novo_agd
@@ -293,6 +303,8 @@ async def confirmar_pagamento_e_baixar_estoque(
     """Confirma pagamento, atualiza serviços/produtos e baixa estoque."""
 
     try:
+        if registro_financeiro is not None and hasattr(registro_financeiro,'bloquear'):
+            await registro_financeiro.bloquear(db)
         # Compartilha o bloqueio da reserva e da agenda com as remarcações.
         await bloquear_remarcacao_agendamento(db, agendamento_id)
         # Buscar agendamento
@@ -392,6 +404,9 @@ async def confirmar_pagamento_e_baixar_estoque(
         total_servicos_val = sum(s.preco for s in agd.servicos)
         total_geral = total_servicos_val + total_produtos_val
 
+        if preparacao is not None and hasattr(registro_financeiro,'totais'):
+            total_servicos_val,total_produtos_val,total_geral=registro_financeiro.totais(preparacao)
+
         agd.pago = True
         agd.is_confirmed = True
 
@@ -407,6 +422,7 @@ async def confirmar_pagamento_e_baixar_estoque(
 
         return {
             "agendamento": agd,
+            **({"caixa":preparacao.publico} if preparacao is not None and hasattr(preparacao,"publico") else {}),
             "total_geral": float(total_geral),
             "total_servicos": float(total_servicos_val),
             "total_produtos": float(total_produtos_val),
@@ -430,10 +446,13 @@ async def atualizar_agendamento(
     nova_hora: time,
     novo_barbeiro_id: int,
     novos_servico_ids: List[int],
+    *, cotacao=None,
 ) -> Agendamento:
     """Atualiza um agendamento existente com nova data/hora/barbeiro/serviços."""
 
     try:
+        if cotacao is not None:
+            await cotacao.bloquear(db)
         agd = await bloquear_remarcacao_agendamento(db, agendamento_id, novo_barbeiro_id)
 
         if not agd:
@@ -452,6 +471,11 @@ async def atualizar_agendamento(
             db, novo_barbeiro_id, nova_data, inicio_min, fim_min, exclude_id=agendamento_id
         ):
             raise ValueError("Novo horário indisponível para a duração selecionada.")
+
+        if cotacao is not None:
+            from app.services.promocao_integracao import preparar_destino
+            await preparar_destino(cotacao,db,cliente_id=agd.cliente_id,barbeiro_id=novo_barbeiro_id,
+                data=nova_data,hora=nova_hora,servico_ids=novos_servico_ids,original=agd)
 
         # Atualizar dados básicos
         reiniciar_lembretes_remarcacao(agd, nova_data, nova_hora)
@@ -473,6 +497,8 @@ async def atualizar_agendamento(
                     )
                 )
 
+        if cotacao is not None:
+            await cotacao.gravar(db,agd)
         await db.commit()
         await db.refresh(agd)
         return agd

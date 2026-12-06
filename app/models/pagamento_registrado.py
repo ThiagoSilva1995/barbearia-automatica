@@ -3,7 +3,7 @@ from datetime import date, datetime, time, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from uuid import uuid4
 from sqlalchemy import (CheckConstraint, Date, DateTime, ForeignKey, Index, Integer,
-                        Numeric, String, Time, UniqueConstraint, event, inspect)
+                        Numeric, String, Time, UniqueConstraint, JSON, event, inspect)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
 from app.models.agendamento import Agendamento
@@ -90,6 +90,9 @@ class PagamentoRegistrado(BaseFinanceira):
     total_servicos: Mapped[Decimal] = mapped_column(ValorMonetario(), nullable=False)
     total_produtos: Mapped[Decimal] = mapped_column(ValorMonetario(), nullable=False)
     total_geral: Mapped[Decimal] = mapped_column(ValorMonetario(), nullable=False)
+    valor_bruto: Mapped[Decimal] = mapped_column(ValorMonetario(), nullable=False)
+    desconto_total: Mapped[Decimal] = mapped_column(ValorMonetario(), default=Decimal('0.00'), nullable=False)
+    promocoes_detalhes: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     itens: Mapped[list['PagamentoItem']] = relationship(back_populates='pagamento',
         cascade='save-update, merge', passive_deletes='all', lazy='raise')
 
@@ -113,6 +116,8 @@ class PagamentoItem(BaseFinanceira):
     quantidade: Mapped[int] = mapped_column(Integer, nullable=False)
     preco_unitario: Mapped[Decimal] = mapped_column(ValorMonetario(), nullable=False)
     subtotal: Mapped[Decimal] = mapped_column(ValorMonetario(), nullable=False)
+    desconto: Mapped[Decimal] = mapped_column(ValorMonetario(), default=Decimal('0.00'), nullable=False)
+    valor_liquido: Mapped[Decimal] = mapped_column(ValorMonetario(), nullable=False)
     pagamento: Mapped[PagamentoRegistrado] = relationship(back_populates='itens', lazy='raise')
 
 
@@ -132,6 +137,14 @@ def _validar_item(target):
         expected = valor_monetario(target.preco_unitario * target.quantidade)
     if target.subtotal != expected:
         raise ValueError('Subtotal financeiro não corresponde ao preço e quantidade.')
+    target.desconto = valor_monetario(target.desconto if target.desconto is not None else Decimal('0.00'))
+    if target.desconto < 0 or target.desconto > max(target.subtotal, Decimal('0.00')):
+        raise ValueError('Desconto financeiro inválido.')
+    esperado_liquido = valor_monetario(target.subtotal - target.desconto)
+    if target.valor_liquido is None:
+        target.valor_liquido = esperado_liquido
+    if valor_monetario(target.valor_liquido) != esperado_liquido:
+        raise ValueError('Líquido financeiro não corresponde ao bruto e desconto.')
 
 
 @event.listens_for(PagamentoItem, 'before_insert')
@@ -142,17 +155,23 @@ def _antes_item(mapper, connection, target):
 @event.listens_for(PagamentoRegistrado, 'before_insert')
 def _antes_pagamento(mapper, connection, target):
     totals = {'servico': Decimal('0.00'), 'produto': Decimal('0.00')}
+    bruto = desconto = Decimal('0.00')
     with localcontext() as context:
         context.prec = 50
         for item in target.itens:
             _validar_item(item)
-            totals[item.tipo] += item.subtotal
+            totals[item.tipo] += item.valor_liquido
+            bruto += item.subtotal
+            desconto += item.desconto
         expected = valor_monetario(totals['servico'] + totals['produto'])
+    target.valor_bruto = valor_monetario(bruto if target.valor_bruto is None else target.valor_bruto)
+    target.desconto_total = valor_monetario(desconto if target.desconto_total is None else target.desconto_total)
     target.total_servicos = valor_monetario(target.total_servicos)
     target.total_produtos = valor_monetario(target.total_produtos)
     target.total_geral = valor_monetario(target.total_geral)
     if (target.total_servicos != totals['servico'] or target.total_produtos != totals['produto']
-            or target.total_geral != expected):
+            or target.total_geral != expected or target.valor_bruto != bruto
+            or target.desconto_total != desconto or bruto - desconto != expected):
         raise ValueError('Totais financeiros não correspondem aos itens.')
 
 

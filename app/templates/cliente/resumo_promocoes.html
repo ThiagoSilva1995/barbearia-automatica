@@ -1,0 +1,51 @@
+{% set contexto_resumo = contexto_promocoes|default('cliente') %}
+<section data-promocoes-cliente data-contexto="{{ contexto_resumo }}"
+    {% if agendamento is defined %}data-agendamento-id="{{ agendamento.id }}"{% endif %}
+    {% if contexto_resumo == 'fila' %}data-fila-id="{{ fila_id }}"{% endif %}
+    aria-labelledby="resumo-precos-titulo"
+    class="{% if contexto_resumo == 'cliente' %}card-modern sm:col-span-2{% else %}rounded-2xl border border-slate-200 bg-white{% endif %} min-w-0 space-y-3 p-4">
+    <h3 id="resumo-precos-titulo" class="text-base font-semibold text-slate-900">Resumo de preços</h3>
+    <div data-promocoes-status role="status" aria-atomic="true" tabindex="-1"
+        class="rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-800 focus-visible:outline-blue-700">
+        {% if contexto_resumo == 'fila' %}Consultando o preço desta oferta…
+        {% elif contexto_resumo == 'admin' %}Escolha o cliente, a data, o profissional e os serviços para consultar os preços.
+        {% else %}Escolha a data, o profissional e os serviços para consultar os preços.{% endif %}
+    </div>
+
+    <div data-promocoes-valores aria-busy="false" hidden>
+        <div data-promocoes-vitrine class="mb-3 rounded-lg border border-blue-200 bg-blue-50 p-3" hidden>
+            <h4 class="text-sm font-semibold text-blue-900">Promoções disponíveis</h4>
+            <ul data-promocoes-ofertas class="mt-1 list-disc space-y-1 break-words pl-5 text-sm text-blue-900"></ul>
+        </div>
+        <dl class="space-y-2 text-sm text-slate-700">
+            <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                <dt>Preço normal</dt>
+                <dd data-promocoes-normal class="font-medium tabular-nums"></dd>
+            </div>
+            <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 border-t border-slate-200 pt-2">
+                <dt data-promocoes-rotulo-total class="font-semibold text-slate-900">Preço promocional</dt>
+                <dd data-promocoes-total class="text-base font-bold tabular-nums text-slate-900"></dd>
+            </div>
+            <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 font-medium text-emerald-800">
+                <dt>Economia</dt>
+                <dd data-promocoes-economia class="tabular-nums"></dd>
+            </div>
+        </dl>
+    </div>
+
+    {% if contexto_resumo != 'cliente' %}
+    <button type="button" data-promocoes-aceitar hidden
+        class="min-h-[44px] rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">
+        Aceitar este valor
+    </button>
+    {% endif %}
+    <button type="button" data-promocoes-repetir hidden
+        class="min-h-[44px] rounded-lg border border-slate-300 px-4 text-sm font-semibold text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-700">
+        Tentar consultar preços novamente
+    </button>
+    <a href="{% if contexto_resumo == 'admin' %}/login{% elif contexto_resumo == 'fila' %}/cliente?redirect=/fila-espera/confirmar/{{ fila_id }}{% else %}/cliente{% endif %}" data-promocoes-entrar hidden
+        class="min-h-[44px] min-w-[44px] rounded-lg py-3 text-sm font-semibold text-blue-800 underline focus-visible:outline-blue-700">
+        Entrar novamente
+    </a>
+</section>
+<script type="module" src="/static/js/promocoes_cliente.js"></script>

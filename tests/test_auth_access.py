@@ -1,4 +1,5 @@
 """Testes isolados: sem lifespan, banco real, logs reais ou rede externa."""
+from exclusoes_test_support import excluir_com_csrf
 
 import ast
 import base64
@@ -832,7 +833,7 @@ class PaidBookingLockTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_and_api_deletion_are_blocked(self):
         before = await self.state()
-        response = await self.client.get("/remover-agendamento/1")
+        response = await excluir_com_csrf(self.client,"/remover-agendamento/1")
         self.assertEqual(response.status_code, 303)
         self.assertIn("erro=", response.headers["location"])
         response = await self.client.delete("/api/agendamentos/1")
@@ -871,7 +872,7 @@ class PaidBookingLockTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_customer_deletion_cannot_cascade_into_paid_booking(self):
         before = await self.state()
-        response = await self.client.get("/excluir-cliente/1")
+        response = await excluir_com_csrf(self.client,"/excluir-cliente/1")
         self.assertEqual(response.status_code, 303)
         self.assertIn("erro=", response.headers["location"])
         response = await self.client.delete("/api/clientes/1")
@@ -966,7 +967,7 @@ class CancellationNoticeTests(unittest.IsolatedAsyncioTestCase):
         return notices[0].id
 
     async def test_admin_cancellation_keeps_notice_and_read_action(self):
-        response = await self.client.get("/remover-agendamento/1")
+        response = await excluir_com_csrf(self.client,"/remover-agendamento/1")
         self.assertEqual(response.status_code, 303)
         notice_id = await self.assert_cancellation_snapshot()
         response = await self.client.get("/notificacoes/api/notificacoes/nao-lidas")
@@ -978,7 +979,7 @@ class CancellationNoticeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_customer_cancellation_keeps_notice_and_whatsapp_attempt(self):
         self.customer_session()
-        response = await self.client.get("/cliente/cancelar/1")
+        response = await excluir_com_csrf(self.client,"/cliente/cancelar/1")
         self.assertEqual(response.status_code, 303)
         await self.assert_cancellation_snapshot()
         self.whatsapp.assert_awaited_once()
@@ -988,7 +989,7 @@ class CancellationNoticeTests(unittest.IsolatedAsyncioTestCase):
         from app.models import Agendamento
         from app.models.notificacao import Notificacao
         with patch("app.routers.agenda.remover_agendamento", new=AsyncMock(return_value=False)):
-            response = await self.client.get("/remover-agendamento/1")
+            response = await excluir_com_csrf(self.client,"/remover-agendamento/1")
         self.assertEqual(response.status_code, 303)
         async with self.sessions() as db:
             self.assertIsNotNone(await db.get(Agendamento, 1))
@@ -1008,7 +1009,7 @@ class CancellationNoticeTests(unittest.IsolatedAsyncioTestCase):
         event.listen(self.engine.sync_engine, "before_cursor_execute", fail_delete)
         try:
             with self.assertRaises(RuntimeError):
-                await self.client.get("/cliente/cancelar/1")
+                await excluir_com_csrf(self.client,"/cliente/cancelar/1")
         finally:
             event.remove(self.engine.sync_engine, "before_cursor_execute", fail_delete)
         async with self.sessions() as db:
@@ -2222,7 +2223,7 @@ class CancellationPaymentConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         if kind == "api":
             return await self.client.delete("/api/agendamentos/1")
         path = "/remover-agendamento/1" if kind == "admin" else "/cliente/cancelar/1"
-        return await self.client.get(path)
+        return await excluir_com_csrf(self.client,path)
 
     async def snapshot(self):
         return await PaymentConcurrencyTests.snapshot(self)
@@ -2422,7 +2423,7 @@ class ClientDeletionConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def delete_customer(self, kind="api", customer=1):
         if kind == "api":
             return await self.client.delete(f"/api/clientes/{customer}")
-        return await self.client.get(f"/excluir-cliente/{customer}")
+        return await excluir_com_csrf(self.client,f"/excluir-cliente/{customer}")
 
     async def create_booking(self):
         return await self.client.post("/api/agendamentos/", json={

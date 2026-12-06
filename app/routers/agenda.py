@@ -1,11 +1,13 @@
+from app.core.csrf_exclusoes import confirmar_exclusao, validar_exclusao
 from fastapi import APIRouter, Request, Depends, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, time, timedelta, date
-from urllib.parse import quote
+import logging
+from urllib.parse import quote, quote_plus
 import pytz
-from sqlalchemy import select
+from sqlalchemy import select, extract
 from sqlalchemy.orm import selectinload
 from sqlalchemy import delete, insert
 from app.models.servico import agendamento_servico
@@ -45,9 +47,12 @@ from app.utils.retorno_agenda import (
     ler_retorno_agenda, contexto_retorno_agenda, url_com_retorno_agenda,
 )
 
+from app.services.promocao_integracao import iniciar, preparar_destino, resposta_cotacao, resposta_formulario, caixa_do_request, erro_caixa
+
 router = APIRouter()
 templates = Jinja2Templates(directory="app/templates")
 tz_br = pytz.timezone("America/Sao_Paulo")
+logger = logging.getLogger(__name__)
 
 
 def calcular_horario_fim(hora_inicio: time, duracao_min: int) -> str:
@@ -120,15 +125,15 @@ async def listar_agendamentos(request: Request, db: AsyncSession = Depends(get_d
         if config and config.msg_aniversario:
             msg_personalizada = config.msg_aniversario
 
-        clientes_res = await db.execute(select(Cliente))
-        todos_clientes = clientes_res.scalars().all()
-        aniversariantes_raw = [
-            c
-            for c in todos_clientes
-            if c.data_nascimento.month == hoje.month
-            and c.data_nascimento.day == hoje.day
-            and (envios_duraveis is not None or not c.parabens_enviado)
-        ]
+        stmt_aniv = select(Cliente).where(
+            Cliente.data_nascimento.is_not(None),
+            extract("month", Cliente.data_nascimento) == hoje.month,
+            extract("day", Cliente.data_nascimento) == hoje.day,
+        )
+        if envios_duraveis is None:
+            stmt_aniv = stmt_aniv.where(Cliente.parabens_enviado == False)
+        clientes_res = await db.execute(stmt_aniv)
+        aniversariantes_raw = list(clientes_res.scalars().all())
 
         if aniversariantes_raw:
             if envios_duraveis is not None:
@@ -141,12 +146,23 @@ async def listar_agendamentos(request: Request, db: AsyncSession = Depends(get_d
 
     retorno = ler_retorno_agenda({"retorno_data": data_obj.isoformat(),
                                    "retorno_barbeiro": barbeiro_filter})
+    exibir_familia = bool(getattr(request.app.state, "familia_agendamentos", False))
+    grupos_mapa = {}
+    if exibir_familia and agendamentos:
+        from app.services.familia_agendamento_service import obter_mapa_grupo_por_agendamentos
+
+        grupos_mapa = await obter_mapa_grupo_por_agendamentos(
+            db, [agd.id for agd in agendamentos]
+        )
+
     return templates.TemplateResponse(
         "agendamentos/agendamentos.html",
         {
             **contexto_retorno_agenda(retorno),
             "request": request,
             "agendamentos": agendamentos,
+            "exibir_familia": exibir_familia,
+            "grupos_mapa": grupos_mapa,
             "barbeiros": barbeiros_res.scalars().all(),
             "aniversariantes_do_dia": lista_aniversariantes_com_link,
             "envios_duraveis_ativo": envios_duraveis is not None,
@@ -173,6 +189,8 @@ async def marcar_horario_form(request: Request, db: AsyncSession = Depends(get_d
         {
             **contexto_retorno_agenda(retorno),
             "request": request,
+            "exibir_promocoes_admin": getattr(request.app.state,"promocoes",None) is not None,
+            "exibir_familia": bool(getattr(request.app.state, "familia_agendamentos", False)),
             "horarios_disponiveis": horarios_livres,
             "clientes": clientes_res.scalars().all(),
             "barbeiros": barbeiros_res.scalars().all(),
@@ -189,6 +207,7 @@ async def marcar_horario_action(request: Request, db: AsyncSession = Depends(get
     form_data = await request.form()
     retorno = ler_retorno_agenda(request.query_params, form_data)
     try:
+        cotacao = await iniciar(request,db,form_data)
         servico_ids = [int(x) for x in form_data.getlist("servico")]
         if not servico_ids:
             raise ValueError("Selecione pelo menos um serviço.")
@@ -209,7 +228,7 @@ async def marcar_horario_action(request: Request, db: AsyncSession = Depends(get
         )
         # ✅ Admin: ignora regras de horário de funcionamento e domingo
         # (Mas mantém validação de conflito com outros agendamentos do mesmo barbeiro)
-        novo_agd = await criar_agendamento(db, dados, ignorar_regras_horario=True)
+        novo_agd = await criar_agendamento(db, dados, ignorar_regras_horario=True, **({"cotacao":cotacao} if cotacao is not None else {}))
         
         # 🔔 Criar notificação in-app para o admin
         try:
@@ -262,6 +281,7 @@ async def marcar_horario_action(request: Request, db: AsyncSession = Depends(get
                     cliente_nome = agd_completo.cliente.nome
                     cliente_telefone = agd_completo.cliente.telefone
                     
+                    mensagens_whatsapp = []
                     # 1. Enviar para a barbearia
                     if tel_barbearia:
                         msg_barb = whatsapp_service.gerar_mensagem_novo_agendamento(
@@ -271,18 +291,25 @@ async def marcar_horario_action(request: Request, db: AsyncSession = Depends(get
                             hora_str,
                             barbeiro_nome,
                         )
-                        # Cria a task de forma segura, sem depender da sessão do banco
-                        asyncio.create_task(whatsapp_service.enviar_mensagem_automatica(tel_barbearia, msg_barb))
-                    
+                        mensagens_whatsapp.append((tel_barbearia, msg_barb))
+
                     # 2. Enviar para o cliente
-                    msg_cliente = whatsapp_service.gerar_mensagem_confirmacao_cliente(
-                        cliente_nome.split()[0],
-                        data_str,
-                        hora_str,
-                        barbeiro_nome,
-                        servicos_nomes,
-                    )
-                    asyncio.create_task(whatsapp_service.enviar_mensagem_automatica(cliente_telefone, msg_cliente))
+                    if cliente_telefone:
+                        partes_nome = (cliente_nome or "").strip().split()
+                        primeiro_nome = partes_nome[0] if partes_nome else "Cliente"
+                        msg_cliente = whatsapp_service.gerar_mensagem_confirmacao_cliente(
+                            primeiro_nome,
+                            data_str,
+                            hora_str,
+                            barbeiro_nome,
+                            servicos_nomes,
+                        )
+                        mensagens_whatsapp.append((cliente_telefone, msg_cliente))
+
+                    if mensagens_whatsapp:
+                        await whatsapp_service.agendar_envios_em_lote(
+                            mensagens_whatsapp, nome="whatsapp-admin-novo"
+                        )
                     
                 except Exception as e:
                     print(f"⚠️ Erro ao preparar/enviar WhatsApp de novo agendamento (admin): {e}")
@@ -290,25 +317,44 @@ async def marcar_horario_action(request: Request, db: AsyncSession = Depends(get
         except Exception as e:
             print(f"⚠️ Erro ao criar notificação/auditoria in-app: {e}")
         
-        return RedirectResponse(
+        return resposta_formulario(request,
             url=url_com_retorno_agenda("/agendamentos?msg=sucesso", retorno, para_agenda=True), status_code=status.HTTP_303_SEE_OTHER
         )
     except ValueError as e:
-        return RedirectResponse(
-            url=url_com_retorno_agenda(f"/marcar-horario?erro={str(e)}", retorno, para_agenda=False), status_code=status.HTTP_303_SEE_OTHER
+        await db.rollback()
+        resposta = resposta_cotacao(e)
+        if resposta is not None:
+            return resposta
+        return resposta_formulario(request,
+            url=url_com_retorno_agenda(f"/marcar-horario?erro={quote_plus(str(e))}", retorno, para_agenda=False), status_code=status.HTTP_303_SEE_OTHER
         )
     except Exception:
-        return RedirectResponse(
+        await db.rollback()
+        return resposta_formulario(request,
             url=url_com_retorno_agenda("/marcar-horario?erro=Erro+interno", retorno, para_agenda=False),
             status_code=status.HTTP_303_SEE_OTHER,
         )
 
 
 @router.get("/remover-agendamento/{agendamento_id}")
+async def confirmar_remocao_agendamento(agendamento_id: int, request: Request, db: AsyncSession = Depends(get_db)):
+    retorno = ler_retorno_agenda(request.query_params)
+    agendamento = await db.scalar(select(Agendamento).where(Agendamento.id == agendamento_id))
+    if agendamento is None:
+        return RedirectResponse(url=url_com_retorno_agenda("/agendamentos?erro=Não+encontrado", retorno, para_agenda=True), status_code=303)
+    if agendamento.pago:
+        return RedirectResponse(url=url_com_retorno_agenda("/agendamentos?erro=Agendamento+pago:+alteração+ou+exclusão+bloqueada", retorno, para_agenda=True), status_code=303)
+    return confirmar_exclusao(request, titulo="Remover agendamento",
+        descricao=f"Remover o atendimento de {agendamento.data:%d/%m/%Y} às {agendamento.hora:%H:%M}?",
+        cancelar_url=url_com_retorno_agenda("/agendamentos", retorno, para_agenda=True), campos_retorno=retorno)
+
+
+@router.post("/remover-agendamento/{agendamento_id}")
 async def remover_agendamento_route(
     agendamento_id: int, request: Request, db: AsyncSession = Depends(get_db)
 ):
-    retorno = ler_retorno_agenda(request.query_params)
+    form = await validar_exclusao(request)
+    retorno = ler_retorno_agenda(request.query_params, form)
     await bloquear_remarcacao_agendamento(db, agendamento_id)
     # Buscar agendamento antes de remover (para notificação)
     stmt = (
@@ -332,8 +378,20 @@ async def remover_agendamento_route(
         hora_str = agendamento.hora.strftime("%H:%M")
         barbeiro_nome = agendamento.barbeiro.nome if agendamento.barbeiro else "Equipe"
         servicos_nomes = [s.nome for s in agendamento.servicos]
+        servicos_snapshot = [
+            {"id": s.id, "nome": s.nome, "preco": float(s.preco) if s.preco else 0.0}
+            for s in agendamento.servicos
+        ]
         data_iso = agendamento.data.strftime("%Y-%m-%d")
         agendamento_id_para_notificacao = agendamento.id
+        snapshot_auditoria = {
+            "agendamento_id": agendamento.id,
+            "cliente_nome": cliente_nome,
+            "barbeiro_nome": barbeiro_nome,
+            "data_agendamento": data_iso,
+            "hora_agendamento": hora_str,
+            "servicos": servicos_snapshot,
+        }
         
         # Agora sim, deletar o agendamento
         if await remover_agendamento(db, agendamento_id):
@@ -368,15 +426,16 @@ async def remover_agendamento_route(
             except Exception as e:
                 print(f"⚠️ Erro ao criar notificação de cancelamento: {e}")
 
-            # 🔍 Registrar auditoria de remoção
+            # 🔍 Registrar auditoria de remoção (usa snapshot extraído antes do delete/commit)
             try:
                 await registrar_auditoria(
                     db=db,
                     acao="removido",
-                    agendamento=agendamento,
+                    agendamento_id=agendamento_id_para_notificacao,
                     usuario_tipo="admin",
                     usuario_nome="Admin",
-                    ip_origem=request.client.host if request.client else None
+                    ip_origem=request.client.host if request.client else None,
+                    snapshot=snapshot_auditoria,
                 )
             except Exception as e:
                 print(f"⚠️ Erro ao registrar auditoria de remoção: {e}")
@@ -425,6 +484,7 @@ async def confirmar_pagamento_form(
         {
             **contexto_retorno_agenda(retorno),
             "request": request,
+            "exibir_promocoes_pagamento":getattr(request.app.state,"promocoes_caixa",None) is not None,
             "agendamento": agd,
             "servicos": servicos_res.scalars().all(),
             "produtos": produtos_res.scalars().all(),
@@ -444,31 +504,43 @@ async def confirmar_pagamento_action(
         produtos_qtd = {}
         p_ids = form_data.getlist("produto_id")
         p_qtds = form_data.getlist("quantidade")
+        if getattr(request.app.state,'promocoes_caixa',None) is not None:
+            if len(p_ids)!=len(p_qtds) or len(set(map(int,p_ids)))!=len(p_ids):raise ValueError('Seleção de produtos inválida.')
+            if any(not 1<=int(pid)<=2147483647 for pid in p_ids):raise ValueError('Referência de produto inválida.')
+            if any(not 0<=int(q)<=2147483647 for q in p_qtds):raise ValueError('Quantidade de produto inválida.')
         for pid, qtd in zip(p_ids, p_qtds):
             if int(qtd) > 0:
                 produtos_qtd[int(pid)] = int(qtd)
 
         opcoes_financeiras = {}
         registro = getattr(request.app.state, 'registro_financeiro', None)
+        caixa=caixa_do_request(request,form_data)
+        if caixa is not None:
+            registro=caixa
         if registro is not None:
             opcoes_financeiras['registro_financeiro'] = registro
         resultado = await confirmar_pagamento_e_baixar_estoque(
             db, agendamento_id, servico_ids, produtos_qtd, **opcoes_financeiras
         )
-        msg = f"Pagamento confirmado! Total: R$ {resultado['total_geral']:.2f}"
-        return RedirectResponse(
+        valor_exato=resultado.get("caixa",{}).get("liquido")
+        msg = "Pagamento confirmado! Total: R$ " + (valor_exato if valor_exato is not None else f"{resultado['total_geral']:.2f}")
+        return resposta_formulario(request,
             url=url_com_retorno_agenda(f"/agendamentos?msg={msg}", retorno, para_agenda=True), status_code=status.HTTP_303_SEE_OTHER
         )
     except ValueError as e:
+        resposta=erro_caixa(e)
+        if resposta is not None:
+            await db.rollback()
+            return resposta
         await db.rollback()
-        return RedirectResponse(
-            url=url_com_retorno_agenda(f"/confirmar-pagamento/{agendamento_id}?erro={str(e)}", retorno, para_agenda=False),
+        return resposta_formulario(request,
+            url=url_com_retorno_agenda(f"/confirmar-pagamento/{agendamento_id}?erro={quote_plus(str(e))}", retorno, para_agenda=False),
             status_code=status.HTTP_303_SEE_OTHER,
         )
     except Exception as e:
         await db.rollback()
         print(f"Erro crítico pagamento: {e}")
-        return RedirectResponse(
+        return resposta_formulario(request,
             url=url_com_retorno_agenda(f"/confirmar-pagamento/{agendamento_id}?erro=Erro+interno", retorno, para_agenda=False),
             status_code=status.HTTP_303_SEE_OTHER,
         )
@@ -484,10 +556,10 @@ async def _acao_aniversario_duravel(request, db, cliente_id, acao):
         destino = (gerar_link_whatsapp(cliente.telefone, mensagem) if acao == 'enviar'
                    else '/agendamentos?msg=Parabéns+enviados!')
         await db.commit()
-        return RedirectResponse(url=destino, status_code=status.HTTP_303_SEE_OTHER)
+        return resposta_formulario(request,url=destino, status_code=status.HTTP_303_SEE_OTHER)
     except (AcaoManualBloqueada, LookupError) as erro:
         await db.rollback()
-        return RedirectResponse(url='/agendamentos?erro=' + quote(str(erro)),
+        return resposta_formulario(request,url='/agendamentos?erro=' + quote(str(erro)),
                                 status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -591,6 +663,7 @@ async def editar_agendamento_form(
         {
             **contexto_retorno_agenda(retorno),
             "request": request,
+            "exibir_promocoes_admin": getattr(request.app.state,"promocoes",None) is not None,
             "agendamento": agd,
             "clientes": clientes_res.scalars().all(),
             "barbeiros": barbeiros_res.scalars().all(),
@@ -609,6 +682,7 @@ async def editar_agendamento_action(
     form_data = await request.form()
     retorno = ler_retorno_agenda(request.query_params, form_data)
     try:
+        cotacao = await iniciar(request,db,form_data)
         await bloquear_remarcacao_agendamento(
             db, agendamento_id,
             form_data.get("barbeiro") or None,
@@ -629,12 +703,16 @@ async def editar_agendamento_action(
         if cliente_existe is None:
             raise ValueError("Cliente não encontrado.")
         novo_barbeiro_id = int(form_data["barbeiro"])
-        novos_servico_ids = set(int(x) for x in form_data.getlist("servico"))
-
-        duracoes_res = await db.execute(
-            select(Servico.duracao_minutos).where(Servico.id.in_(novos_servico_ids))
+        novos_servico_ids = list(
+            dict.fromkeys(int(x) for x in form_data.getlist("servico") if str(x).strip())
         )
-        nova_duracao = sum(d for d in duracoes_res.scalars().all() if d)
+
+        nova_duracao = 0
+        if novos_servico_ids:
+            duracoes_res = await db.execute(
+                select(Servico.duracao_minutos).where(Servico.id.in_(novos_servico_ids))
+            )
+            nova_duracao = sum(d for d in duracoes_res.scalars().all() if d)
         if nova_duracao <= 0:
             nova_duracao = 30
 
@@ -644,6 +722,9 @@ async def editar_agendamento_action(
             duracao_minutos=nova_duracao, exclude_id=agendamento_id,
         ):
             raise ValueError("Horário indisponível para a duração selecionada.")
+
+        await preparar_destino(cotacao,db,cliente_id=novo_cliente_id,barbeiro_id=novo_barbeiro_id,
+            data=nova_data,hora=nova_hora,servico_ids=novos_servico_ids,original=agd)
 
         # Admin mantém a possibilidade de editar fora do expediente e aos domingos.
         agd.cliente_id = novo_cliente_id
@@ -659,8 +740,11 @@ async def editar_agendamento_action(
         res_atual = await db.execute(stmt_atual)
         ids_atuais_no_banco = set(row[0] for row in res_atual.fetchall())
 
-        servicos_para_remover = ids_atuais_no_banco - novos_servico_ids
-        servicos_para_adicionar = novos_servico_ids - ids_atuais_no_banco
+        novos_servico_set = set(novos_servico_ids)
+        servicos_para_remover = ids_atuais_no_banco - novos_servico_set
+        servicos_para_adicionar = [
+            s_id for s_id in novos_servico_ids if s_id not in ids_atuais_no_banco
+        ]
 
         if servicos_para_remover:
             stmt_delete = delete(agendamento_servico).where(
@@ -677,6 +761,8 @@ async def editar_agendamento_action(
                     )
                 )
 
+        if cotacao is not None:
+            await cotacao.gravar(db,agd)
         await db.commit()
         
         # 🔔 Criar notificação in-app de alteração
@@ -717,13 +803,29 @@ async def editar_agendamento_action(
         except Exception as e:
             print(f"⚠️ Erro ao criar notificação/auditoria de alteração: {e}")
         
-        return RedirectResponse(
+        return resposta_formulario(request,
             url=url_com_retorno_agenda("/agendamentos?msg=Agendamento+atualizado+com+sucesso", retorno, para_agenda=True),
             status_code=status.HTTP_303_SEE_OTHER,
         )
-    except Exception as e:
+    except ValueError as e:
         await db.rollback()
-        return RedirectResponse(
-            url=url_com_retorno_agenda(f"/editar-agendamento/{agendamento_id}?erro={str(e)}", retorno, para_agenda=False),
+        resposta = resposta_cotacao(e)
+        if resposta is not None:
+            return resposta
+        return resposta_formulario(request,
+            url=url_com_retorno_agenda(f"/editar-agendamento/{agendamento_id}?erro={quote_plus(str(e))}", retorno, para_agenda=False),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    except (KeyError, TypeError):
+        await db.rollback()
+        return resposta_formulario(request,
+            url=url_com_retorno_agenda(f"/editar-agendamento/{agendamento_id}?erro={quote_plus('Dados inválidos para atualizar o agendamento.')}", retorno, para_agenda=False),
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+    except Exception:
+        await db.rollback()
+        logger.exception("Erro inesperado ao editar agendamento %s (admin)", agendamento_id)
+        return resposta_formulario(request,
+            url=url_com_retorno_agenda(f"/editar-agendamento/{agendamento_id}?erro={quote_plus('Erro interno ao atualizar agendamento.')}", retorno, para_agenda=False),
             status_code=status.HTTP_303_SEE_OTHER,
         )

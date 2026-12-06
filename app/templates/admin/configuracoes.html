@@ -17,18 +17,18 @@
             <div class="grid gap-4 sm:grid-cols-2">
                 <div class="min-w-0">
                     <label for="config-nome" class="mb-2 block text-sm font-semibold text-slate-900">Nome fantasia</label>
-                    <input type="text" id="config-nome" name="nome_fantasia" value="{{ config.nome_fantasia }}"
+                    <input type="text" id="config-nome" name="nome_fantasia" value="{{ config.nome_fantasia or '' }}"
                         class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                 </div>
                 <div class="min-w-0">
                     <label for="config-telefone" class="mb-2 block text-sm font-semibold text-slate-900">WhatsApp de contato</label>
-                    <input type="text" id="config-telefone" name="telefone_barbearia" value="{{ config.telefone_barbearia }}" inputmode="tel"
+                    <input type="text" id="config-telefone" name="telefone_barbearia" value="{{ config.telefone_barbearia or '' }}" inputmode="tel"
                         class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700"
                         placeholder="Ex: 11999999999">
                 </div>
                 <div class="min-w-0 sm:col-span-2">
                     <label for="config-endereco" class="mb-2 block text-sm font-semibold text-slate-900">Endereço completo</label>
-                    <input type="text" id="config-endereco" name="endereco" value="{{ config.endereco }}"
+                    <input type="text" id="config-endereco" name="endereco" value="{{ config.endereco or '' }}"
                         class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                 </div>
             </div>
@@ -42,12 +42,12 @@
                     <div class="grid gap-3 min-[400px]:grid-cols-2">
                         <div class="min-w-0">
                             <label for="config-inicio-manha" class="mb-2 block text-sm font-medium text-slate-800">Início</label>
-                            <input type="time" id="config-inicio-manha" name="horario_inicio_manha" value="{{ config.horario_inicio_manha }}"
+                            <input type="time" id="config-inicio-manha" name="horario_inicio_manha" value="{{ config.horario_inicio_manha or '' }}"
                                 class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                         </div>
                         <div class="min-w-0">
                             <label for="config-fim-manha" class="mb-2 block text-sm font-medium text-slate-800">Fim</label>
-                            <input type="time" id="config-fim-manha" name="horario_fim_manha" value="{{ config.horario_fim_manha }}"
+                            <input type="time" id="config-fim-manha" name="horario_fim_manha" value="{{ config.horario_fim_manha or '' }}"
                                 class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                         </div>
                     </div>
@@ -57,12 +57,12 @@
                     <div class="grid gap-3 min-[400px]:grid-cols-2">
                         <div class="min-w-0">
                             <label for="config-inicio-tarde" class="mb-2 block text-sm font-medium text-slate-800">Início</label>
-                            <input type="time" id="config-inicio-tarde" name="horario_inicio_tarde" value="{{ config.horario_inicio_tarde }}"
+                            <input type="time" id="config-inicio-tarde" name="horario_inicio_tarde" value="{{ config.horario_inicio_tarde or '' }}"
                                 class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                         </div>
                         <div class="min-w-0">
                             <label for="config-fim-tarde" class="mb-2 block text-sm font-medium text-slate-800">Fim</label>
-                            <input type="time" id="config-fim-tarde" name="horario_fim_tarde" value="{{ config.horario_fim_tarde }}"
+                            <input type="time" id="config-fim-tarde" name="horario_fim_tarde" value="{{ config.horario_fim_tarde or '' }}"
                                 class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                         </div>
                     </div>
@@ -76,12 +76,12 @@
                 <div>
                     <label for="config-msg-confirmacao" class="mb-2 block text-sm font-semibold text-slate-900">Mensagem de confirmação</label>
                     <textarea id="config-msg-confirmacao" name="msg_confirmacao" rows="3"
-                        class="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">{{ config.msg_confirmacao }}</textarea>
+                        class="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">{{ config.msg_confirmacao or '' }}</textarea>
                 </div>
                 <div>
                     <label for="config-msg-aniversario" class="mb-2 block text-sm font-semibold text-slate-900">Mensagem de aniversário</label>
                     <textarea id="config-msg-aniversario" name="msg_aniversario" rows="3"
-                        class="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">{{ config.msg_aniversario }}</textarea>
+                        class="block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">{{ config.msg_aniversario or '' }}</textarea>
                 </div>
             </div>
         </section>

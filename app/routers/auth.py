@@ -2,7 +2,9 @@ from fastapi import APIRouter, Request, Depends, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
+import hmac
 import os
+import time
 from app.database import get_db
 from sqlalchemy import select
 from app.models.configuracao import Configuracao
@@ -14,6 +16,37 @@ templates = Jinja2Templates(directory="app/templates")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 RECEPCAO_PASSWORD = os.getenv("RECEPCAO_PASSWORD", "recepcao123")
 SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD", "")  # Super admin (desenvolvedor)
+
+# Controle leve em memória apenas para falhas consecutivas por IP
+_FALHAS_LOGIN: dict[str, list[float]] = {}
+_JANELA_FALHAS_SEGUNDOS = 60.0
+_MAX_FALHAS_CONSECUTIVAS = 10
+
+
+def _senha_confere(informada: object, esperada: object) -> bool:
+    if not isinstance(informada, str) or not isinstance(esperada, str):
+        return False
+    if not informada or not esperada:
+        return False
+    return hmac.compare_digest(
+        informada.encode("utf-8"),
+        esperada.encode("utf-8"),
+    )
+
+
+def _ip_bloqueado_login(ip: str, agora: float) -> bool:
+    tentativas = [ts for ts in _FALHAS_LOGIN.get(ip, []) if agora - ts < _JANELA_FALHAS_SEGUNDOS]
+    if tentativas:
+        _FALHAS_LOGIN[ip] = tentativas
+    else:
+        _FALHAS_LOGIN.pop(ip, None)
+    return len(tentativas) >= _MAX_FALHAS_CONSECUTIVAS
+
+
+def _registrar_falha_login(ip: str, agora: float) -> None:
+    tentativas = [ts for ts in _FALHAS_LOGIN.get(ip, []) if agora - ts < _JANELA_FALHAS_SEGUNDOS]
+    tentativas.append(agora)
+    _FALHAS_LOGIN[ip] = tentativas
 
 
 @router.get("/")
@@ -71,8 +104,18 @@ async def login_action(request: Request, db: AsyncSession = Depends(get_db)):
     senha_recepcao = os.getenv("RECEPCAO_PASSWORD", "recepcao123")
     senha_super_admin = os.getenv("SUPER_ADMIN_PASSWORD", "")
 
+    ip_cliente = request.client.host if request.client else "local"
+    agora_mono = time.monotonic()
+    if _ip_bloqueado_login(ip_cliente, agora_mono):
+        return RedirectResponse(
+            url="/login?erro=Muitas+tentativas.+Aguarde+um+minuto+e+tente+novamente",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+
     # Verificar Super Admin primeiro (acesso de desenvolvedor)
-    if senha_super_admin and senha == senha_super_admin:
+    if _senha_confere(senha, senha_super_admin):
+        _FALHAS_LOGIN.pop(ip_cliente, None)
+        request.session.clear()
         request.session["is_logged"] = True
         request.session["user_role"] = "super_admin"
         request.session["user_name"] = "Super Admin"
@@ -80,7 +123,9 @@ async def login_action(request: Request, db: AsyncSession = Depends(get_db)):
             url="/agendamentos", status_code=status.HTTP_303_SEE_OTHER
         )
 
-    elif senha == senha_admin_correta:
+    elif _senha_confere(senha, senha_admin_correta):
+        _FALHAS_LOGIN.pop(ip_cliente, None)
+        request.session.clear()
         request.session["is_logged"] = True
         request.session["user_role"] = "admin"
         request.session["user_name"] = "Administrador"
@@ -88,7 +133,9 @@ async def login_action(request: Request, db: AsyncSession = Depends(get_db)):
             url="/agendamentos", status_code=status.HTTP_303_SEE_OTHER
         )
 
-    elif senha == senha_recepcao:
+    elif _senha_confere(senha, senha_recepcao):
+        _FALHAS_LOGIN.pop(ip_cliente, None)
+        request.session.clear()
         request.session["is_logged"] = True
         request.session["user_role"] = "recepcao"
         request.session["user_name"] = "Recepção"
@@ -97,6 +144,7 @@ async def login_action(request: Request, db: AsyncSession = Depends(get_db)):
         )
 
     else:
+        _registrar_falha_login(ip_cliente, agora_mono)
         return RedirectResponse(
             url="/login?erro=Senha+incorreta+ou+perfil+não+reconhecido",
             status_code=status.HTTP_303_SEE_OTHER,

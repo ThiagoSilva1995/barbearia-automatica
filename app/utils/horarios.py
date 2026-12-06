@@ -132,11 +132,14 @@ async def gerar_horarios_livres_cliente(
     db, config, data_alvo: date, duracao_necessaria: int,
     barbeiro_id: Optional[int] = None, exclude_id: Optional[int] = None,
     hora_candidata: Optional[time] = None,
+    *, sem_buffer_ids: Optional[set[int]] = None,
 ) -> List[str]:
     """Aplica as mesmas regras à lista pública e ao horário recebido ao salvar.
 
     A confirmação aceita horários válidos fora da grade visual de dez minutos,
-    preservando os horários recebidos pela API. O intervalo entre clientes é 10min.
+    preservando os horários recebidos pela API. O intervalo entre clientes é 10min,
+    exceto contra agendamentos irmãos explícitos em `sem_buffer_ids` (mesmo grupo
+    familiar), que exigem apenas ausência de sobreposição real (gap 0).
     """
     periodos = await _obter_periodos_funcionamento(db, config, data_alvo)
     if not periodos or duracao_necessaria <= 0:
@@ -149,10 +152,13 @@ async def gerar_horarios_livres_cliente(
         return []
     inicio_consulta = min(datetime.combine(data_alvo, hora) for hora in horarios)
     fim_consulta = max(datetime.combine(data_alvo, hora) for hora in horarios) + timedelta(minutes=duracao_necessaria)
+    usar_sem_buffer = bool(sem_buffer_ids)
     ocupados = await buscar_ocupacoes_intervalo(
-        db, inicio_consulta, fim_consulta, barbeiro_id, exclude_id, buffer=10)
+        db, inicio_consulta, fim_consulta, barbeiro_id, exclude_id,
+        buffer=10, incluir_id=usar_sem_buffer)
     agora = datetime.now(tz_br).replace(tzinfo=None)
     intervalo = timedelta(minutes=10)
+    zero = timedelta(0)
     livres = []
     for hora in horarios:
         inicio = datetime.combine(data_alvo, hora)
@@ -163,10 +169,23 @@ async def gerar_horarios_livres_cliente(
                    and fim <= datetime.combine(data_alvo, fechamento)
                    for abertura, fechamento in periodos):
             continue
-        if any(inicio < datetime.combine(data_ocupada, hora_ocupada)
-               + timedelta(minutes=duracao_ocupada or 30) + intervalo
-               and fim + intervalo > datetime.combine(data_ocupada, hora_ocupada)
-               for data_ocupada, hora_ocupada, duracao_ocupada in ocupados):
+        conflito = False
+        if usar_sem_buffer:
+            for occ_id, data_ocupada, hora_ocupada, duracao_ocupada in ocupados:
+                margem = zero if occ_id in sem_buffer_ids else intervalo
+                inicio_occ = datetime.combine(data_ocupada, hora_ocupada)
+                fim_occ = inicio_occ + timedelta(minutes=duracao_ocupada or 30)
+                if inicio < fim_occ + margem and fim + margem > inicio_occ:
+                    conflito = True
+                    break
+        else:
+            for data_ocupada, hora_ocupada, duracao_ocupada in ocupados:
+                inicio_occ = datetime.combine(data_ocupada, hora_ocupada)
+                fim_occ = inicio_occ + timedelta(minutes=duracao_ocupada or 30)
+                if inicio < fim_occ + intervalo and fim + intervalo > inicio_occ:
+                    conflito = True
+                    break
+        if conflito:
             continue
         livres.append(hora.strftime("%H:%M"))
     return livres
@@ -175,10 +194,11 @@ async def gerar_horarios_livres_cliente(
 async def validar_horario_cliente(
     db, config, data: date, hora_inicio: time, duracao_minutos: int,
     barbeiro_id: int, exclude_id: Optional[int] = None,
+    *, sem_buffer_ids: Optional[set[int]] = None,
 ) -> None:
     livres = await gerar_horarios_livres_cliente(
         db, config, data, duracao_minutos, barbeiro_id, exclude_id,
-        hora_candidata=hora_inicio)
+        hora_candidata=hora_inicio, sem_buffer_ids=sem_buffer_ids)
     if not livres:
         raise ValueError(
             "Horário indisponível: verifique expediente, bloqueios, duração e intervalo entre atendimentos."

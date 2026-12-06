@@ -2,6 +2,7 @@
 
 Não lê .env/URL, não cria engine e não executa migração pelo terminal/import.
 Criação/reversão não fazem commit; a transação é do chamador.
+Fase3: criação nova inclui bruto/desconto/líquido; não faz upgrade de tabelas existentes.
 """
 import re
 from sqlalchemy import CheckConstraint, func, inspect, select, text

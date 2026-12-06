@@ -1,0 +1,238 @@
+{% from 'admin/agenda_do_aviso.html' import agenda_do_aviso, instante_aviso %}
+{% macro previa_alerta(alerta, codigo=none) %}
+{% set base = alerta.base_clientes if alerta.base_clientes is mapping else {} %}
+{% set exclusoes = alerta.exclusoes if alerta.exclusoes is mapping else {} %}
+{% set total_cadastrados = alerta.total_clientes_cadastrados if alerta.total_clientes_cadastrados is integer and alerta.total_clientes_cadastrados is not boolean else (base.total_clientes if base.total_clientes is integer and base.total_clientes is not boolean else none) %}
+{% set total_elegiveis = alerta.total_elegiveis if alerta.total_elegiveis is integer and alerta.total_elegiveis is not boolean else (base.destinos_elegiveis if base.destinos_elegiveis is integer and base.destinos_elegiveis is not boolean else 0) %}
+{% set total_programados = alerta.total_programados if alerta.total_programados is integer and alerta.total_programados is not boolean else (total_elegiveis if alerta.vai_enviar else 0) %}
+{% set exc_telefone_invalido = exclusoes.telefone_invalido if exclusoes.telefone_invalido is integer and exclusoes.telefone_invalido is not boolean else (base.cadastros_telefone_invalido if base.cadastros_telefone_invalido is integer and base.cadastros_telefone_invalido is not boolean else none) %}
+{% set exc_duplicidade = exclusoes.duplicidade if exclusoes.duplicidade is integer and exclusoes.duplicidade is not boolean else (base.cadastros_duplicados if base.cadastros_duplicados is integer and base.cadastros_duplicados is not boolean else none) %}
+{% set exc_descadastro = exclusoes.descadastro if exclusoes.descadastro is integer and exclusoes.descadastro is not boolean else (base.destinos_descadastrados if base.destinos_descadastrados is integer and base.destinos_descadastrados is not boolean else none) %}
+{% set exc_sem_autorizacao = exclusoes.sem_autorizacao if exclusoes.sem_autorizacao is integer and exclusoes.sem_autorizacao is not boolean else (base.destinos_sem_autorizacao if base.destinos_sem_autorizacao is integer and base.destinos_sem_autorizacao is not boolean else none) %}
+{% set tem_contagem_exclusoes = exc_telefone_invalido is not none and exc_duplicidade is not none and exc_descadastro is not none and exc_sem_autorizacao is not none %}
+{% set total_excluidos = (exc_telefone_invalido + exc_duplicidade + exc_descadastro + exc_sem_autorizacao) if tem_contagem_exclusoes else none %}
+{% set motivo_exibicao = alerta.motivo_sem_envio if alerta.motivo_sem_envio is defined and alerta.motivo_sem_envio else (alerta.motivo if not alerta.vai_enviar and alerta.motivo is defined and alerta.motivo else none) %}
+{% set aviso_expiracao = alerta.aviso_expiracao if alerta.aviso_expiracao is defined and alerta.aviso_expiracao else 'Avisos pendentes podem expirar antes do envio. A programação não garante recebimento e o prazo não será prorrogado.' %}
+{% set aviso_posterior = alerta.politica_versao == 2 and (alerta.vai_agendar|default(false) or alerta.estado_programacao|default(none) == 'agendado_para_depois' or (alerta.estado_agenda|default(none) == 'ativa' and alerta.proximo_aviso_em|default(none))) and not alerta.vai_enviar %}
+{% set fuso_agenda = alerta.avisos_agenda.fuso if alerta.avisos_agenda is mapping and alerta.avisos_agenda.fuso else 'America/Sao_Paulo' %}
+<section class="min-w-0 space-y-4 rounded-xl border border-blue-200 bg-white p-4 sm:p-5"
+    aria-labelledby="promocoes-alerta-titulo">
+    <header class="space-y-1">
+        <h2 id="promocoes-alerta-titulo" tabindex="-1" class="text-lg font-bold text-slate-900">Prévia do aviso</h2>
+        <p class="break-words text-sm text-slate-700">{{ alerta.titulo }}</p>
+    </header>
+
+    {% if codigo in ('previa_desatualizada', 'previa_expirada') %}
+    <p id="promocoes-alerta-revisao" role="alert" tabindex="-1"
+        class="scroll-mt-20 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+        {% if codigo == 'previa_expirada' %}A prévia anterior expirou.{% else %}A prévia anterior mudou.{% endif %}
+        Confira os números atualizados abaixo e confirme novamente.
+    </p>
+    {% endif %}
+
+    {% if alerta.politica_versao == 2 and alerta.simulacao|default(false) %}
+    <p data-alerta-simulacao class="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+        Ambiente de simulação: nenhum aviso real será expedido por WhatsApp.
+    </p>
+    {% endif %}
+
+    <div class="space-y-3 rounded-lg border border-blue-100 bg-blue-50/70 p-3 text-sm text-slate-900 sm:p-4">
+        <dl class="grid gap-3 {{ 'sm:grid-cols-3' if total_cadastrados is not none else 'sm:grid-cols-2' }}">
+            {% if total_cadastrados is not none %}
+            <div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3">
+                <dt class="text-xs font-semibold uppercase tracking-wide text-slate-700">Total de clientes cadastrados</dt>
+                <dd data-alerta-total-cadastrados class="mt-1 text-2xl font-bold tabular-nums text-slate-900">{{ total_cadastrados }}</dd>
+                <dd class="mt-1 text-xs text-slate-700">Base completa cadastrada, sem filtro por serviço, profissional ou histórico.</dd>
+            </div>
+            {% endif %}
+            <div class="min-w-0 rounded-lg border border-slate-200 bg-white p-3">
+                <dt class="text-xs font-semibold uppercase tracking-wide text-slate-700">Público elegível</dt>
+                <dd data-alerta-total-elegiveis class="mt-1 text-2xl font-bold tabular-nums text-slate-900">{{ total_elegiveis }}</dd>
+                <dd class="mt-1 text-xs text-slate-700">Números únicos válidos, autorizados e não descadastrados.</dd>
+            </div>
+            <div class="min-w-0 rounded-lg border p-3 {{ 'border-blue-300 bg-white ring-1 ring-blue-200' if alerta.vai_enviar else ('border-sky-300 bg-sky-50' if aviso_posterior else 'border-amber-300 bg-amber-50') }}">
+                <dt class="text-xs font-semibold uppercase tracking-wide {{ 'text-blue-900' if alerta.vai_enviar else ('text-sky-950' if aviso_posterior else 'text-amber-950') }}">Receberão o aviso (programados)</dt>
+                <dd data-alerta-total-programados class="mt-1 text-2xl font-bold tabular-nums {{ 'text-blue-950' if alerta.vai_enviar else ('text-sky-950' if aviso_posterior else 'text-amber-950') }}">{{ total_programados }}</dd>
+                <dd class="mt-1 text-xs {{ 'text-slate-700' if alerta.vai_enviar else ('text-sky-950' if aviso_posterior else 'text-amber-950') }}">
+                    {% if alerta.vai_enviar %}Avisos que entram na fila ao confirmar (sujeitos a prazo e falha de entrega).
+                    {% elif aviso_posterior %}0 avisos entram na fila agora; a fila será preparada na próxima ocorrência agendada.
+                    {% else %}Nenhum aviso será programado nesta ativação.{% endif %}
+                </dd>
+            </div>
+        </dl>
+
+        {% if alerta.vai_enviar %}
+        <p data-alerta-estado-programacao="programar_agora" class="text-sm text-slate-900">
+            Ao confirmar, <strong class="tabular-nums">{{ total_programados }}</strong> {{ 'aviso será programado' if total_programados == 1 else 'avisos serão programados' }} na fila.
+            {{ aviso_expiracao }}
+        </p>
+        {% elif aviso_posterior %}
+        <div data-alerta-estado-programacao="agendado_para_depois" class="space-y-1 rounded-md border border-sky-300 bg-sky-50 p-3 text-sm text-sky-950">
+            <p class="font-semibold">Aviso agendado para depois</p>
+            <p>Ao confirmar, os avisos serão programados apenas na próxima ocorrência{% if alerta.proximo_aviso_em %} ({{ instante_aviso(alerta.proximo_aviso_em, fuso_agenda) }}){% endif %}. Esta promoção terá aviso futuro e não ficará sem aviso.</p>
+            {% if motivo_exibicao %}
+            <p data-alerta-motivo class="break-words text-xs text-sky-900">{{ motivo_exibicao }}</p>
+            {% endif %}
+        </div>
+        {% else %}
+        <div data-alerta-estado-programacao="sem_aviso" class="space-y-1 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+            <p class="font-semibold">Ativado sem aviso — esta ativação não enviará avisos (0 avisos programados).</p>
+            {% if motivo_exibicao %}
+            <p data-alerta-motivo class="break-words">{{ motivo_exibicao }}</p>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        {% if alerta.politica_versao == 2 and alerta.reativacao|default(false) %}
+        <div data-alerta-reativacao class="space-y-1 rounded-md border border-blue-200 bg-white p-3 text-sm text-slate-900">
+            <p class="font-semibold text-blue-950">Reativação de promoção</p>
+            {% if alerta.compartilha_ocorrencia|default(false) %}
+            <p data-alerta-compartilha-ocorrencia>Esta reativação compartilha uma ocorrência existente.</p>
+            {% if alerta.destinos_ja_consumidos|default(0) > 0 %}
+            <p data-alerta-destinos-consumidos>
+                <strong class="tabular-nums">{{ alerta.destinos_ja_consumidos }}</strong>
+                {{ 'destino já consumido ou com resultado incerto não receberá novo envio nesta ocorrência.' if alerta.destinos_ja_consumidos == 1 else 'destinos já consumidos ou com resultado incerto não receberão novo envio nesta ocorrência.' }}
+            </p>
+            {% endif %}
+            {% elif alerta.vai_enviar %}
+            <p>A reativação abrirá uma nova ocorrência na abertura da janela de envio.</p>
+            {% endif %}
+        </div>
+        {% endif %}
+    </div>
+
+    <section class="space-y-2.5" aria-labelledby="promocoes-alerta-exclusoes-titulo">
+        <div class="flex flex-wrap items-baseline justify-between gap-2">
+            <h3 id="promocoes-alerta-exclusoes-titulo" class="text-sm font-semibold text-slate-900">Exclusões da base</h3>
+            {% if total_excluidos is not none %}
+            <p class="text-xs font-medium text-slate-700">
+                Total excluído: <span data-alerta-total-excluidos class="font-semibold tabular-nums text-slate-900">{{ total_excluidos }}</span>
+            </p>
+            {% endif %}
+        </div>
+        <p class="text-xs text-slate-700">
+            Cada cadastro ou número único entra em apenas um motivo, seguindo a ordem abaixo. São exibidos somente totais agregados, sem nomes, telefones ou dados individuais.
+        </p>
+        <dl class="grid gap-2 text-sm text-slate-700 sm:grid-cols-2">
+            {% for chave, rotulo, quantidade, singular, plural, explicacao in [
+                ('telefone_invalido', 'Telefone inválido', exc_telefone_invalido, 'cadastro', 'cadastros', 'Cadastros sem telefone preenchido ou fora do formato válido com DDD.'),
+                ('duplicidade', 'Duplicidade de telefone', exc_duplicidade, 'cadastro', 'cadastros', 'Cadastros excedentes com o mesmo telefone válido. Cada número único é contado uma só vez.'),
+                ('descadastro', 'Descadastro', exc_descadastro, 'número', 'números', 'Números em que o cliente pediu para não receber avisos promocionais. O descadastro prevalece sobre autorizações anteriores ou duplicidades.'),
+                ('sem_autorizacao', 'Falta de autorização ou verificação', exc_sem_autorizacao, 'número', 'números', 'Números válidos sem aceite ativo e comprovação de posse do telefone atual (inclui cadastros antigos sem opt-in verificado e números alterados).')
+            ] %}
+            <div class="min-w-0 rounded-lg border border-slate-200 bg-slate-50/50 p-3">
+                <dt class="font-semibold text-slate-900">{{ rotulo }}</dt>
+                {% if quantidade is not none %}
+                <dd class="mt-0.5 font-semibold text-slate-900">
+                    <span data-alerta-exclusao="{{ chave }}" class="tabular-nums">{{ quantidade }}</span>
+                    {{ singular if quantidade == 1 else plural }}
+                </dd>
+                {% endif %}
+                <dd class="mt-1 text-xs text-slate-700">{{ explicacao }}</dd>
+            </div>
+            {% endfor %}
+        </dl>
+    </section>
+
+    {% if alerta.politica_versao == 2 and alerta.avisos_agenda and alerta.validade_desconto %}
+    {{ agenda_do_aviso(alerta) }}
+    {% endif %}
+
+    {% if alerta.janela_envio or alerta.expira_em or alerta.limite_publico %}
+    <dl class="grid gap-2 text-sm text-slate-700 sm:grid-cols-3">
+        {% if alerta.janela_envio %}
+        <div>
+            <dt class="font-semibold">Janela de envio</dt>
+            <dd>{{ alerta.janela_envio.inicio }}–{{ alerta.janela_envio.fim_exclusivo }} ({{ alerta.janela_envio.fuso }})</dd>
+        </div>
+        {% endif %}
+        {% if alerta.expira_em %}
+        <div>
+            <dt class="font-semibold">Prazo da campanha (UTC)</dt>
+            <dd><time datetime="{{ alerta.expira_em }}">{{ alerta.expira_em|replace('T', ' ') }}</time></dd>
+        </div>
+        {% endif %}
+        {% if alerta.limite_publico %}
+        <div>
+            <dt class="font-semibold">Limite por campanha</dt>
+            <dd>{{ alerta.limite_publico }} destinatários</dd>
+        </div>
+        {% endif %}
+    </dl>
+    {% endif %}
+
+    {% if alerta.texto %}
+    <div class="space-y-2">
+        <h3 class="text-sm font-semibold text-slate-900">Texto do WhatsApp</h3>
+        <blockquote data-alerta-texto class="whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-800 [overflow-wrap:anywhere]">{{ alerta.texto }}</blockquote>
+        {% if alerta.descadastro_personalizado %}
+        <p class="text-sm text-slate-700">{{ alerta.texto_observacao }}</p>
+        {% endif %}
+    </div>
+    {% endif %}
+
+    {{ caller() }}
+</section>
+{% endmacro %}
+
+{% macro resultado_alerta(alerta) %}
+{% set acompanhar = alerta.estado == 'em_fila' and alerta.status_url %}
+{% set estados = {'sem_aviso': 'Sem aviso', 'em_fila': 'Em fila', 'concluida': 'Concluída',
+    'concluida_com_ocorrencias': 'Concluída com ocorrências'} %}
+{% set estados_v2 = {
+    'agendado_para_depois': 'Aviso agendado para depois',
+    'pausada': 'Programação pausada',
+    'desativada': 'Ativado sem aviso',
+    'encerrada': 'Programação encerrada',
+    'sem_aviso': 'Ativado sem aviso',
+    'em_fila': 'Em fila',
+    'concluida': 'Concluída',
+    'concluida_com_ocorrencias': 'Concluída com ocorrências',
+} %}
+{% if alerta.politica_versao == 2 %}
+    {% if alerta.estado_programacao is defined and alerta.estado_programacao %}
+        {% set estado_prog = alerta.estado_programacao %}
+    {% elif alerta.estado == 'sem_aviso' and alerta.estado_agenda == 'ativa' and alerta.proximo_aviso_em %}
+        {% set estado_prog = 'agendado_para_depois' %}
+    {% elif alerta.estado_agenda in ('pausada', 'desativada', 'encerrada') %}
+        {% set estado_prog = alerta.estado_agenda %}
+    {% else %}
+        {% set estado_prog = alerta.estado %}
+    {% endif %}
+    {% set rotulo_andamento = estados_v2.get(estado_prog, estados.get(alerta.estado, '')) %}
+{% else %}
+    {% set estado_prog = alerta.estado %}
+    {% set rotulo_andamento = estados.get(alerta.estado, '') %}
+{% endif %}
+<section role="status" aria-atomic="true" class="space-y-3 rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-900"
+    data-alerta-politica="{{ alerta.politica_versao|default(1) }}"
+    data-alerta-estado-programacao="{{ estado_prog }}"
+    {% if acompanhar %}data-alerta-status-url="{{ alerta.status_url }}" data-alerta-campanha="{{ alerta.campanha_id }}"{% endif %}>
+    <h2 id="promocoes-alerta-resultado-titulo" tabindex="-1" class="break-words text-base font-semibold">{{ alerta.titulo }}</h2>
+    <p data-alerta-andamento class="{{ 'inline-block rounded-full border border-sky-300 bg-sky-50 px-3 py-1 font-semibold text-sky-950' if estado_prog == 'agendado_para_depois' else ('inline-block rounded-full border border-amber-300 bg-amber-50 px-3 py-1 font-semibold text-amber-950' if alerta.politica_versao == 2 and estado_prog in ('sem_aviso', 'desativada') else ('inline-block rounded-full border border-slate-300 bg-slate-100 px-3 py-1 font-semibold text-slate-900' if alerta.politica_versao == 2 and estado_prog in ('pausada', 'encerrada') else 'font-medium')) }}">
+        {{- rotulo_andamento -}}
+    </p>
+    {% if alerta.politica_versao == 2 and alerta.simulacao|default(false) %}
+    <p data-alerta-simulacao class="text-xs text-slate-600">Ambiente de simulação: nenhum aviso real será expedido por WhatsApp.</p>
+    {% endif %}
+    {% if alerta.detalhe %}<p class="break-words">{{ alerta.detalhe }}</p>{% endif %}
+    {% if alerta.politica_versao == 2 and alerta.avisos_agenda and alerta.validade_desconto %}
+    {{ agenda_do_aviso(alerta) }}
+    {% endif %}
+    <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {% for campo, rotulo in [('planejados', 'Avisos programados'), ('pendentes', 'Pendentes'), ('reservados', 'Reservados'),
+            ('enviando', 'Enviando'), ('aceitos_api', 'Aceito pela API'), ('rejeitados', 'Falha'),
+            ('incertos', 'Resultado incerto'), ('cancelados', 'Cancelado')]
+            if alerta.estado != 'sem_aviso' or campo == 'planejados' %}
+        <div class="min-w-0 rounded-lg bg-slate-50 p-3">
+            <dt class="break-words text-slate-700">{{ rotulo }}</dt>
+            <dd data-alerta-quantidade="{{ campo }}" class="font-semibold tabular-nums">{{ alerta.quantidades[campo] }}</dd>
+        </div>
+        {% endfor %}
+    </dl>
+    {% if acompanhar %}
+    <p data-alerta-status-erro class="text-amber-900" hidden>Falha ao atualizar o status. Recarregue o painel para conferir.</p>
+    {% endif %}
+</section>
+{% if acompanhar %}<script src="/static/js/promocoes_avisos_status.js" defer></script>{% endif %}
+{% endmacro %}

@@ -5,15 +5,31 @@
 R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '.') }}
 {%- endmacro %}
 
-{% macro valores_por_origem(registrado, estimado) %}
+{% macro valores_registrados_promocoes(valores) %}
+<dl data-relatorio-promocoes class="mb-2 space-y-1 text-sm text-slate-800">
+    {% for campo, rotulo in [('bruto', 'Bruto registrado'), ('desconto', 'Desconto registrado'), ('liquido', 'Líquido registrado')] %}
+    <div class="flex flex-wrap justify-between gap-x-3 gap-y-1">
+        <dt>{{ rotulo }}</dt>
+        <dd class="font-semibold tabular-nums text-slate-900 [overflow-wrap:anywhere]">{{ reais(valores[campo]) }}</dd>
+    </div>
+    {% endfor %}
+</dl>
+{% endmacro %}
+
+{% macro valores_por_origem(registrado, estimado, rotulo_pago, rotulo_estimado, detalhe=none) %}
+{% if detalhe %}
+    {{ valores_registrados_promocoes(detalhe.registrado) }}
+{% endif %}
 <dl class="mt-1 space-y-1 text-xs text-slate-600">
+    {% if not detalhe %}
     <div>
-        <dt class="inline">Registrado</dt>
+        <dt class="inline">{{ rotulo_pago }}</dt>
         <dd class="inline font-semibold text-slate-800 [overflow-wrap:anywhere]">{{ reais(registrado) }}</dd>
     </div>
+    {% endif %}
     <div>
-        <dt class="inline">Estimado</dt>
-        <dd class="inline font-semibold text-slate-800 [overflow-wrap:anywhere]">{{ reais(estimado) }}</dd>
+        <dt class="inline">{{ rotulo_estimado }}</dt>
+        <dd class="inline font-semibold text-slate-800 [overflow-wrap:anywhere]">{{ reais(detalhe.estimado.valor_estimado if detalhe else estimado) }}</dd>
     </div>
 </dl>
 {% endmacro %}
@@ -21,8 +37,12 @@ R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '
 {% block content %}
 {% set dados_financeiros = financeiro|default(none) %}
 {% set historico_habilitado = dados_financeiros and dados_financeiros.historico_habilitado %}
+{% set exibir_origens_promocoes = historico_habilitado and exibir_promocoes_relatorio|default(false) %}
+{% set dados_promocoes = dados_financeiros.promocoes|default(none) if exibir_origens_promocoes else none %}
+{% set rotulo_pago = 'Efetivamente pago' if exibir_origens_promocoes else 'Registrado' %}
+{% set rotulo_estimado = 'Estimativa legada' if exibir_origens_promocoes else 'Estimado' %}
 {% if historico_habilitado %}
-    {% set origens_periodo = [('Registrado', dados_financeiros.periodo.registrado), ('Estimado', dados_financeiros.periodo.estimado)] %}
+    {% set origens_periodo = [(rotulo_pago, dados_financeiros.periodo.registrado), (rotulo_estimado, dados_financeiros.periodo.estimado)] %}
 {% elif dados_financeiros %}
     {% set origens_periodo = [('Estimado', dados_financeiros.periodo.estimado)] %}
 {% else %}
@@ -35,7 +55,9 @@ R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '
             Período de <strong class="font-semibold text-slate-900">{{ data_ini_display }} a {{ data_fim_display }}</strong>
         </p>
         <p class="mt-1 text-sm text-slate-600">
-            {% if historico_habilitado %}
+            {% if exibir_origens_promocoes %}
+            Pagamentos registrados mostram o valor efetivamente cobrado. As estimativas legadas usam os preços atuais do catálogo.
+            {% elif historico_habilitado %}
             Os totais incluem valores registrados no pagamento e estimativas pelos preços atuais do catálogo.
             {% else %}
             Os valores deste relatório são estimados pelos preços atuais do catálogo.
@@ -80,7 +102,11 @@ R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '
 
     <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <section class="min-w-0 rounded-2xl border border-green-200 bg-green-50 p-4 sm:col-span-2">
-            <h2 class="text-sm font-semibold text-green-900">{{ 'Faturamento total do período' if historico_habilitado else 'Faturamento estimado do período' }}</h2>
+            <h2 class="text-sm font-semibold text-green-900">
+                {% if exibir_origens_promocoes %}Total do período (inclui estimativas)
+                {% elif historico_habilitado %}Faturamento total do período
+                {% else %}Faturamento estimado do período{% endif %}
+            </h2>
             <p class="mt-1.5 text-3xl font-bold leading-tight tabular-nums text-green-950 [overflow-wrap:anywhere] sm:text-4xl">
                 {{ reais(dados_financeiros.periodo.total if dados_financeiros else total_periodo) }}
             </p>
@@ -89,7 +115,14 @@ R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '
                 <div class="min-w-0 [overflow-wrap:anywhere]">
                     {% if historico_habilitado %}
                     <h3 class="text-sm font-semibold text-green-900">{{ rotulo }}</h3>
+                    {% if dados_promocoes and loop.first %}
+                    {{ valores_registrados_promocoes(dados_promocoes.periodo.registrado) }}
+                    {% elif dados_promocoes %}
+                    <p class="mb-2 font-bold tabular-nums text-green-950">{{ reais(dados_promocoes.periodo.estimado.valor_estimado) }}</p>
+                    <p class="mb-2 text-xs text-green-900">Desconto histórico desconhecido.</p>
+                    {% else %}
                     <p class="mb-2 font-bold tabular-nums text-green-950">{{ reais(valores.total) }}</p>
+                    {% endif %}
                     {% endif %}
                     <dl class="grid gap-2 text-sm{% if not historico_habilitado %} sm:grid-cols-2{% endif %}">
                         <div>
@@ -112,11 +145,11 @@ R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '
             {% if historico_habilitado %}
             <dl class="mt-2 space-y-1 text-sm text-slate-600">
                 <div class="flex flex-wrap items-baseline gap-x-2">
-                    <dt>Valores registrados</dt>
+                    <dt>{{ 'Com valor registrado' if exibir_origens_promocoes else 'Valores registrados' }}</dt>
                     <dd class="font-semibold tabular-nums text-slate-900">{{ dados_financeiros.periodo.registrado.atendimentos }}</dd>
                 </div>
                 <div class="flex flex-wrap items-baseline gap-x-2">
-                    <dt>Valores estimados</dt>
+                    <dt>{{ 'Com valor estimado' if exibir_origens_promocoes else 'Valores estimados' }}</dt>
                     <dd class="font-semibold tabular-nums text-slate-900">{{ dados_financeiros.periodo.estimado.atendimentos }}</dd>
                 </div>
             </dl>
@@ -127,13 +160,13 @@ R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '
             <h2 class="text-sm font-semibold text-slate-700">{{ 'Faturamento no mês atual' if historico_habilitado else 'Faturamento estimado no mês atual' }}</h2>
             <p class="mt-1.5 text-2xl font-bold tabular-nums text-slate-900">{{ reais(dados_financeiros.mes.total if dados_financeiros else total_mes) }}</p>
             {% if historico_habilitado %}
-            {{ valores_por_origem(dados_financeiros.mes.registrado.total, dados_financeiros.mes.estimado.total) }}
+            {{ valores_por_origem(dados_financeiros.mes.registrado.total, dados_financeiros.mes.estimado.total, rotulo_pago, rotulo_estimado, dados_promocoes.mes if dados_promocoes else none) }}
             {% endif %}
             <div class="mt-3 border-t border-slate-200 pt-2">
                 <h3 class="text-sm font-semibold text-slate-700">Semana atual</h3>
                 <p class="font-semibold tabular-nums text-slate-900">{{ reais(dados_financeiros.semana.total if dados_financeiros else total_semana) }}</p>
                 {% if historico_habilitado %}
-                {{ valores_por_origem(dados_financeiros.semana.registrado.total, dados_financeiros.semana.estimado.total) }}
+                {{ valores_por_origem(dados_financeiros.semana.registrado.total, dados_financeiros.semana.estimado.total, rotulo_pago, rotulo_estimado, dados_promocoes.semana if dados_promocoes else none) }}
                 {% endif %}
             </div>
         </section>
@@ -170,7 +203,7 @@ R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '
                         <span class="block text-slate-600 md:hidden">{{ rotulo }}</span>
                         <span class="font-semibold">{{ reais(valores.total if dados_financeiros else valores) }}</span>
                         {% if historico_habilitado %}
-                        {{ valores_por_origem(valores.registrado, valores.estimado) }}
+                        {{ valores_por_origem(valores.registrado, valores.estimado, rotulo_pago, rotulo_estimado) }}
                         {% endif %}
                     </td>
                     {% endfor %}

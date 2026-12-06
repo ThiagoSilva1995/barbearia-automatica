@@ -12,7 +12,7 @@ def _totais():
     return dict(servicos=ZERO, produtos=ZERO, total=ZERO, atendimentos=0)
 
 
-async def consultar_relatorio_financeiro(db, *, periodos, historico_habilitado=False):
+async def consultar_relatorio_financeiro(db, *, periodos, historico_habilitado=False, promocoes_habilitadas=False):
     """Períodos inclusivos pela data do atendimento; não pelo instante de pagamento."""
     menor = min(inicio for inicio, fim in periodos.values())
     maior = max(fim for inicio, fim in periodos.values())
@@ -27,6 +27,8 @@ async def consultar_relatorio_financeiro(db, *, periodos, historico_habilitado=F
             P.barbeiro_id.label('profissional_registrado_id'),
             P.barbeiro_nome.label('profissional_registrado_nome'),
             P.total_servicos, P.total_produtos, P.total_geral)
+        if promocoes_habilitadas:
+            stmt=stmt.add_columns(P.valor_bruto,P.desconto_total)
         stmt = stmt.where(and_(or_(Agendamento.pago == True, P.id.is_not(None)), or_(
             and_(P.id.is_not(None), P.data_atendimento.between(menor, maior)),
             and_(P.id.is_(None), Agendamento.data.between(menor, maior)))))
@@ -40,6 +42,9 @@ async def consultar_relatorio_financeiro(db, *, periodos, historico_habilitado=F
     resultado = {'historico_habilitado': historico_habilitado,
                  **{nome: {'registrado': _totais(), 'estimado': _totais(),
                            'total': ZERO, 'atendimentos': 0} for nome in periodos}}
+    if promocoes_habilitadas:
+        resultado['promocoes']={nome:{'registrado':{'bruto':ZERO,'desconto':ZERO,'liquido':ZERO},
+            'estimado':{'valor_estimado':ZERO,'desconto_conhecido':False}} for nome in periodos}
     profissionais = {}
     def profissional(identifier, nome):
         chave = (identifier, nome)
@@ -92,6 +97,15 @@ async def consultar_relatorio_financeiro(db, *, periodos, historico_habilitado=F
                     valores['atendimentos'] += 1
                     grupo['total'] += total
                     grupo['atendimentos'] += 1
+                    if promocoes_habilitadas:
+                        extra=resultado['promocoes'][periodo]
+                        if registrado:
+                            if linha['valor_bruto']-linha['desconto_total']!=total:raise ValueError('Desconto financeiro inconsistente.')
+                            extra['registrado']['bruto']+=linha['valor_bruto']
+                            extra['registrado']['desconto']+=linha['desconto_total']
+                            extra['registrado']['liquido']+=total
+                        else:
+                            extra['estimado']['valor_estimado']+=total
                     if periodo in ('semana', 'mes'):
                         desempenho = profissional(identifier, nome)[periodo]
                         desempenho[origem] += servicos
