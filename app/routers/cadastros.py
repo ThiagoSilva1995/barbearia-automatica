@@ -284,6 +284,21 @@ async def criar_ou_editar_servico(request: Request, db: AsyncSession = Depends(g
         if duracao_minutos <= 0 or duracao_minutos > 720:
             return RedirectResponse(url="/servicos?erro=Duração+deve+ser+entre+1+e+720+minutos", status_code=303)
 
+        categoria_raw = (form_data.get("categoria") or "").strip()
+        categoria = categoria_raw[:50] if categoria_raw else None
+
+        imagem_url_raw = (form_data.get("imagem_url") or "").strip()
+        if imagem_url_raw:
+            if len(imagem_url_raw) > 500 or not (
+                imagem_url_raw.startswith("/static/")
+                or imagem_url_raw.startswith("https://")
+                or imagem_url_raw.startswith("http://")
+            ):
+                return RedirectResponse(url="/servicos?erro=URL+da+imagem+inv%C3%A1lida", status_code=303)
+            imagem_url = imagem_url_raw
+        else:
+            imagem_url = None
+
         if servico_id:
             # ✏️ ATUALIZAR SERVIÇO EXISTENTE
             stmt = select(Servico).where(Servico.id == int(servico_id))
@@ -293,6 +308,8 @@ async def criar_ou_editar_servico(request: Request, db: AsyncSession = Depends(g
                 servico.nome = nome_formatado
                 servico.preco = preco
                 servico.duracao_minutos = duracao_minutos
+                servico.categoria = categoria
+                servico.imagem_url = imagem_url
                 msg = "Serviço+atualizado+com+sucesso!"
             else:
                 return RedirectResponse(
@@ -304,7 +321,13 @@ async def criar_ou_editar_servico(request: Request, db: AsyncSession = Depends(g
             if (await db.execute(stmt_check)).scalars().first():
                 return RedirectResponse(url="/servicos?erro=Serviço+já+cadastrado", status_code=303)
 
-            db.add(Servico(nome=nome_formatado, preco=preco, duracao_minutos=duracao_minutos))
+            db.add(Servico(
+                nome=nome_formatado,
+                preco=preco,
+                duracao_minutos=duracao_minutos,
+                categoria=categoria,
+                imagem_url=imagem_url,
+            ))
             msg = "Serviço+cadastrado+com+sucesso!"
 
         await db.commit()

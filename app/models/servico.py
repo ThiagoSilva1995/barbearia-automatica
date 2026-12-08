@@ -22,6 +22,8 @@ class Servico(Base):
     ativo = Column(Boolean, default=True)
 
     duracao_minutos = Column(Integer, default=10, nullable=False)
+    categoria = Column(String(50), nullable=True)
+    imagem_url = Column(String(500), nullable=True)
 
     # Relacionamento com Agendamentos
     agendamentos = relationship(

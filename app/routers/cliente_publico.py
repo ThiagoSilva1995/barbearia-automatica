@@ -5,6 +5,7 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, date, time, timedelta
 import logging
+import math
 from urllib.parse import quote_plus
 import pytz
 from sqlalchemy import select, delete, insert, func
@@ -233,6 +234,32 @@ async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_
 
         dependentes_cliente = await listar_dependentes(db, cliente_id)
 
+    ultimo_corte = None
+    stmt_ultimo = (
+        select(Agendamento)
+        .options(selectinload(Agendamento.servicos))
+        .where(
+            Agendamento.cliente_id == cliente_id,
+            Agendamento.pago.is_(True),
+            Agendamento.data <= hoje,
+        )
+        .order_by(Agendamento.data.desc(), Agendamento.hora.desc(), Agendamento.id.desc())
+        .limit(1)
+    )
+    ultimo_ag = (await db.execute(stmt_ultimo)).scalars().first()
+    if ultimo_ag:
+        servicos_ativos_ids = {s.id for s in servicos}
+        barbeiros_ativos_map = {b.id: b.nome for b in barbeiros}
+        servicos_validos = [s for s in ultimo_ag.servicos if s.id in servicos_ativos_ids]
+        if servicos_validos:
+            barb_id_valido = ultimo_ag.barbeiro_id if ultimo_ag.barbeiro_id in barbeiros_ativos_map else None
+            ultimo_corte = {
+                "servico_ids": [s.id for s in servicos_validos],
+                "servicos_nomes": [s.nome for s in servicos_validos],
+                "barbeiro_id": barb_id_valido,
+                "barbeiro_nome": barbeiros_ativos_map.get(barb_id_valido) if barb_id_valido else None,
+            }
+
     return templates.TemplateResponse(
         "cliente/agendar.html",
         {
@@ -240,6 +267,7 @@ async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_
             "exibir_promocoes_cliente": getattr(request.app.state,"promocoes",None) is not None,
             "exibir_familia": exibir_familia,
             "dependentes_cliente": dependentes_cliente,
+            "ultimo_corte": ultimo_corte,
             "cliente": cliente_atual,
             "barbeiros": barbeiros,
             "servicos": servicos,
@@ -344,16 +372,32 @@ async def area_cliente_confirmar(request: Request, db: AsyncSession = Depends(ge
 
 
 @router.get("/cliente/meus-agendamentos", response_class=HTMLResponse)
-async def area_cliente_meus_agendamentos(request: Request, db: AsyncSession = Depends(get_db)):
+async def area_cliente_meus_agendamentos(
+    request: Request,
+    pagina: int = Query(1, ge=1),
+    db: AsyncSession = Depends(get_db),
+):
     cliente_id = obter_cliente_autenticado(request)
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=303)
+
+    por_pagina = 10
+    total_agendamentos = (
+        await db.scalar(
+            select(func.count(Agendamento.id)).where(Agendamento.cliente_id == cliente_id)
+        )
+        or 0
+    )
+    total_paginas = max(1, math.ceil(total_agendamentos / por_pagina))
+    pagina = min(pagina, total_paginas)
 
     stmt = (
         select(Agendamento)
         .options(selectinload(Agendamento.barbeiro), selectinload(Agendamento.servicos))
         .where(Agendamento.cliente_id == cliente_id)
-        .order_by(Agendamento.data.desc(), Agendamento.hora.desc())
+        .order_by(Agendamento.data.desc(), Agendamento.hora.desc(), Agendamento.id.desc())
+        .offset((pagina - 1) * por_pagina)
+        .limit(por_pagina)
     )
 
     res = await db.execute(stmt)
@@ -383,6 +427,11 @@ async def area_cliente_meus_agendamentos(request: Request, db: AsyncSession = De
             "erro": request.query_params.get("erro"),
             "hoje": hoje,
             "hora_atual": hora_atual,
+            "pagina": pagina,
+            "total_paginas": total_paginas,
+            "total_agendamentos": total_agendamentos,
+            "tem_anterior": pagina > 1,
+            "tem_proxima": pagina < total_paginas,
         },
     )
 

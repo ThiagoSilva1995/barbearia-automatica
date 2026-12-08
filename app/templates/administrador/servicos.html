@@ -53,6 +53,25 @@
                         class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                 </div>
 
+                <div>
+                    <label for="servico-categoria" class="mb-2 block text-sm font-semibold text-slate-900">Categoria (opcional)</label>
+                    <select id="servico-categoria" name="categoria"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                        {% set cat_atual = servico_editando.categoria if servico_editando and servico_editando.categoria else '' %}
+                        <option value="" {% if not cat_atual %}selected{% endif %}>Outros (padrão)</option>
+                        <option value="Cortes" {% if cat_atual == 'Cortes' %}selected{% endif %}>Cortes</option>
+                        <option value="Barba" {% if cat_atual == 'Barba' %}selected{% endif %}>Barba</option>
+                        <option value="Combos" {% if cat_atual == 'Combos' %}selected{% endif %}>Combos</option>
+                    </select>
+                </div>
+
+                <div>
+                    <label for="servico-imagem" class="mb-2 block text-sm font-semibold text-slate-900">Foto do corte (URL opcional)</label>
+                    <input type="text" id="servico-imagem" name="imagem_url" maxlength="500" placeholder="/static/img/corte.jpg ou https://..."
+                        value="{{ servico_editando.imagem_url if servico_editando and servico_editando.imagem_url else '' }}"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+
                 <div class="grid gap-2">
                     <button type="submit"
                         class="min-h-[48px] w-full rounded-xl bg-blue-700 px-4 py-2 text-base font-semibold text-white hover:bg-blue-800 focus-visible:outline-blue-700">

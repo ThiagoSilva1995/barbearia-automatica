@@ -1,0 +1,184 @@
+.cliente-documento {
+    color-scheme: dark;
+    scroll-padding-top: 5.75rem;
+    scroll-padding-bottom: calc(var(--cliente-barra-altura, 0px) + 1rem);
+}
+
+.cliente-area {
+    --cliente-fundo: #09090b;
+    --cliente-painel: #18181b;
+    --cliente-campo: #27272a;
+    --cliente-linha: #27272a;
+    --cliente-texto: #f4f4f5;
+    --cliente-suave: #a1a1aa;
+    --cliente-dourado: #f59e0b;
+    --cliente-dourado-hover: #fbbf24;
+    --cliente-dourado-fundo: rgba(245, 158, 11, 0.14);
+    --cliente-verde: #10b981;
+    background: var(--cliente-fundo);
+    color: var(--cliente-texto);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    accent-color: var(--cliente-dourado);
+    -webkit-tap-highlight-color: transparent;
+}
+
+.cliente-area [hidden] { display: none !important; }
+.cliente-area :focus-visible { outline: 2px solid var(--cliente-dourado); outline-offset: 2px; }
+.cliente-area main { padding-top: clamp(1.25rem, 3vw, 2.25rem); }
+.cliente-area footer { color: var(--cliente-suave); border-top: 1px solid var(--cliente-linha); }
+
+.cliente-area .glass-header {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    border-bottom: 1px solid rgba(39, 39, 42, 0.9);
+    background: rgba(24, 24, 27, 0.92);
+    backdrop-filter: blur(10px);
+}
+
+.cliente-cabecalho {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .75rem;
+    min-height: 3.75rem;
+    max-width: 64rem;
+    margin-inline: auto;
+    padding: .5rem clamp(1rem, 4vw, 2rem);
+}
+
+.cliente-marca, .cliente-menu {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+}
+
+.cliente-marca {
+    color: var(--cliente-dourado);
+    font-weight: 700;
+    font-size: .95rem;
+    letter-spacing: .04em;
+    text-transform: uppercase;
+}
+
+.cliente-marca-icone {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    border-radius: .6rem;
+    background: var(--cliente-dourado-fundo);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    color: var(--cliente-dourado);
+}
+
+.cliente-menu a {
+    padding: .4rem .75rem;
+    border-radius: .55rem;
+    font-size: .8125rem;
+    font-weight: 600;
+    color: var(--cliente-suave);
+    background: var(--cliente-campo);
+    border: 1px solid transparent;
+}
+
+.cliente-menu a[aria-current="page"] {
+    background: var(--cliente-dourado);
+    color: #09090b;
+}
+
+.cliente-titulo {
+    color: var(--cliente-texto);
+    font-size: 1.5rem;
+    font-weight: 700;
+}
+
+.cliente-area .card-modern {
+    background: var(--cliente-painel) !important;
+    border: 1px solid var(--cliente-linha) !important;
+    border-radius: 1rem !important;
+    color: var(--cliente-texto) !important;
+    box-shadow: 0 12px 30px -12px rgba(0, 0, 0, 0.65) !important;
+}
+
+.cliente-area .input-modern {
+    background: #12110f !important;
+    border: 1px solid #3f3f46 !important;
+    border-radius: .75rem !important;
+    color: var(--cliente-texto) !important;
+    padding: .65rem .85rem !important;
+}
+
+.cliente-area .input-modern:focus {
+    border-color: var(--cliente-dourado);
+    outline: none;
+}
+
+.cliente-area .btn-primary {
+    background: var(--cliente-dourado);
+    color: #09090b;
+    font-weight: 700;
+    border-radius: .75rem;
+    width: 100%;
+    transition: background-color .15s ease;
+}
+
+.cliente-area .btn-primary:hover {
+    background: var(--cliente-dourado-hover);
+}
+
+.cliente-filtros {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: .35rem;
+    padding: .3rem;
+    border-radius: .75rem;
+    background: var(--cliente-painel);
+    border: 1px solid var(--cliente-linha);
+}
+
+.cliente-filtros button {
+    padding: .55rem .75rem;
+    border-radius: .55rem;
+    font-size: .8125rem;
+    font-weight: 700;
+    color: var(--cliente-suave);
+}
+
+.cliente-filtros button[aria-pressed="true"] {
+    background: var(--cliente-dourado);
+    color: #09090b;
+}
+
+/* Sobrescritas globais para manter todo o fluxo do cliente no tema preto/dourado */
+.cliente-area .text-slate-900,
+.cliente-area .text-slate-800 { color: var(--cliente-texto) !important; }
+.cliente-area .text-slate-700,
+.cliente-area .text-slate-600,
+.cliente-area .text-slate-500 { color: var(--cliente-suave) !important; }
+.cliente-area .bg-white,
+.cliente-area .bg-slate-50,
+.cliente-area .bg-slate-100 { background-color: var(--cliente-painel) !important; }
+.cliente-area .border-slate-200,
+.cliente-area .border-slate-300 { border-color: var(--cliente-linha) !important; }
+.cliente-area .text-blue-700,
+.cliente-area .text-blue-600 { color: var(--cliente-dourado) !important; }
+.cliente-area .bg-blue-700,
+.cliente-area .bg-blue-600 { background-color: var(--cliente-dourado) !important; color: #09090b !important; border-color: var(--cliente-dourado) !important; }
+.cliente-area .has-\[\:checked\]\:border-blue-500:has(:checked) { border-color: var(--cliente-dourado) !important; }
+.cliente-area .has-\[\:checked\]\:bg-blue-50:has(:checked) { background-color: var(--cliente-dourado-fundo) !important; }
+
+/* Botões Só para mim / Família mesmo quando alternados via JS */
+.cliente-area #btn-modo-individual[aria-pressed="true"],
+.cliente-area #btn-modo-familia[aria-pressed="true"] {
+    background-color: var(--cliente-dourado) !important;
+    border-color: var(--cliente-dourado) !important;
+    color: #09090b !important;
+}
+.cliente-area #btn-modo-individual[aria-pressed="false"],
+.cliente-area #btn-modo-familia[aria-pressed="false"] {
+    background-color: var(--cliente-painel) !important;
+    border-color: var(--cliente-linha) !important;
+    color: #d4d4d8 !important;
+}

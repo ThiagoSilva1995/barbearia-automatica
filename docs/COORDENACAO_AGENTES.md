@@ -2527,3 +2527,3368 @@ A única escrita feita por este agente nesta tarefa é este acréscimo ao final 
 **Publicação pendente · prioridade alta · Backend.** A conferência redigida confirmou configurações literais nos pontos já apontados em `app/main.py:174`, `app/routers/auth.py:14`, `:69` e `docker-compose.yml:46`. São arquivos versionáveis. O ignore de arquivos de ambiente não protege esses literais nem o histórico. Antes do GitHub, revisar a versão e o histórico que seriam enviados e combinar com o usuário o tratamento de valores e fallbacks, preservando a configuração local. A conferência não reproduziu valores nem determinou se são credenciais ativas. GETs mutáveis/CSRF continuam registrados em etapa própria. A suíte isolada não certifica produção.
 
 **Git e coordenação.** Conferidos 51 arquivos rastreados modificados, 59 novos e índice vazio. Não há rastreados coincidentes com as regras de ignore. O checkpoint precisa incluir módulos, templates, scripts e testes referenciados. Alteração desta revisão restrita a este acréscimo, com histórico preservado. Sem stage, commit, push ou deploy.
+
+
+## Proposta Técnica - Módulo de Promoções Flexíveis - 27/11/2026
+
+**Estado: proposta técnica registrada a pedido do usuário para avaliação dos chats (Backend, Frontend e Revisor). Nenhuma implementação iniciada, nenhum arquivo de código reservado e nenhuma alteração de banco/migração executada.**
+
+### 1. Objetivo e decisões confirmadas pelo usuário
+
+Permitir que o dono da barbearia tenha **liberdade total** para criar, editar, ativar/pausar em 1 clique e remover promoções a qualquer momento, sem alterar os preços padrão do catálogo (`servicos` e `produtos`). O banner semanal da barbearia serviu apenas como referência prática de casos reais (serviço avulso com preço fixo, combo de serviços e desconto percentual em produtos).
+
+Decisões confirmadas nesta conversa:
+- **Permissões:** gestão de promoções (listar, criar, editar, ativar/pausar, remover) restrita a `admin` e `super_admin` (mesma regra de Bloqueios, Serviços e Produtos). `recepcao` não gerencia promoções, apenas visualiza/opera na confirmação de pagamento.
+- **Garantia ao cliente (opção B):** ao confirmar um agendamento (ou remarcar), o sistema guarda um snapshot da promoção vigente naquele momento, para que o caixa veja a oferta garantida mesmo se o dono pausar ou remover a promoção antes do atendimento — preservando a decisão final no caixa (com opção de desmarcar em exceções).
+- **Segurança e contratos:** todas as mutações administrativas devem usar `POST` + token CSRF na sessão (padrão de `app/routers/admin_bloqueios.py`), sem GETs mutáveis; valores monetários em `Decimal` exato; preservação integral das rotas, campos, seletores e regras de negócio existentes.
+
+### 2. Modelagem de dados proposta (exige autorização específica de banco/migração)
+
+Manter catálogo separado de promoções e evitar alterar colunas da tabela `agendamentos` existente usando tabelas dedicadas e migração auditável em rascunho (validada primeiro em SQLite/PostgreSQL descartáveis):
+
+- **`promocoes`:** `id`, `titulo`, `descricao` (opcional), `ativa` (bool), `tipo_alvo` (`SERVICO`, `COMBO`, `PRODUTO`), `escopo_produtos` (`TODOS`, `SELECIONADOS` quando `PRODUTO`), `tipo_desconto` (`PRECO_FIXO`, `PERCENTUAL`, `VALOR_DESCONTO`), `valor_beneficio` (`Decimal`/centavos exatos), `dias_semana` (conjunto normalizado `0..6`, vazio = todos os dias), `data_inicio` (`Date`, opcional), `data_fim` (`Date`, opcional), `hora_inicio` (`Time`, opcional), `hora_fim` (`Time`, opcional), `criada_em` (UTC), `atualizada_em` (UTC).
+- **Tabelas de vínculo da regra (sem cascata que apague itens do catálogo):**
+  - `promocao_servicos` (`promocao_id`, `servico_id`)
+  - `promocao_produtos` (`promocao_id`, `produto_id`)
+  - `promocao_barbeiros` (`promocao_id`, `barbeiro_id` — vazio = todos os barbeiros)
+- **`agendamento_promocoes_snapshot` (decisão 1-B):** vinculada a `agendamentos.id` (`ON DELETE CASCADE`), guardando `promocao_id` (nullable, sem impedir exclusão da promoção), `titulo_snapshot`, `tipo_alvo`, `tipo_desconto`, `valor_beneficio`, `servicos_ids_snapshot`, `desconto_estimado` (`Decimal`) e `garantida_em` (UTC).
+- **Compatibilidade financeira (`6.1–6.3`):** na etapa de caixa/relatórios, avaliar junto ao Backend se o desconto aplicado entra em `PagamentoRegistrado` via campo explícito (`valor_bruto`, `desconto_total`, `promocao_titulo`) ou rateio exato nos itens mantendo a invariante `subtotal == preco_unitario * quantidade`, garantindo que pausar/excluir uma promoção nunca distorça faturamento passado.
+
+### 3. Motor único de cálculo (`app/services/promocao_service.py`)
+
+Serviço puro/determinístico reutilizado no agendamento, na consulta de preços e no pagamento:
+- **Elegibilidade:** `ativa=True`, data dentro de `[data_inicio, data_fim]` (quando definidos), `data.weekday()` nos `dias_semana` (quando definido), horário dentro de `[hora_inicio, hora_fim]` (quando definidos e hora informada) e `barbeiro_id` compatível (quando restrito).
+- **Combos:** só ativam quando todos os serviços exigidos pelo combo estão selecionados no atendimento.
+- **Resolução de conflitos (sem acumular no mesmo item):** se mais de uma promoção válida disputar o mesmo serviço/produto, aplica automaticamente a que gerar **maior desconto em R$** (desempate determinístico pelo menor `id`). Um combo compete contra a soma dos descontos individuais daqueles mesmos serviços e vence se ficar mais barato.
+- **Precisão e limites:** cálculos em `Decimal` (`ROUND_HALF_UP` para centavos em percentuais); desconto nunca torna o valor do item/combo negativo (piso `0.00`).
+- **Regra da garantia (1-B):** no caixa, o motor considera o snapshot garantido (enquanto os serviços/data compatíveis se mantiverem) junto às promoções vigentes na data do agendamento, aplicando a mais vantajosa por padrão e permitindo ao operador desmarcar no formulário. Em remarcações, recalcular/atualizar o snapshot para a nova data/hora/serviços.
+
+### 4. Contratos propostos (Backend)
+
+- **Autorização:** novo helper `require_promotions_access` em `app/core/auth.py` (`is_logged is True` e `user_role in {"admin", "super_admin"}`; 403 para `recepcao`, 303 `/login` para visitante/cliente).
+- **Router administrativo `app/routers/admin_promocoes.py` (registrado em `app/main.py` após validação):**
+  - `GET /admin/promocoes` — lista promoções, formulário de cadastro/edição e estado de confirmação de remoção, com `csrf_token`.
+  - `POST /admin/promocoes/salvar` — cria ou edita promoção (com validações de domínio, rollback em erro e `csrf_token`).
+  - `POST /admin/promocoes/{id}/alternar` — ativa/pausa em 1 clique com `csrf_token` e 303.
+  - `GET /admin/promocoes/remover/{id}` — tela de confirmação sem escrita.
+  - `POST /admin/promocoes/remover/{id}` — remoção efetiva com `csrf_token` e 303.
+- **Consulta de preços/promoções (somente leitura, `Cache-Control: no-store`):**
+  - Área pública: contexto inicial no `GET /cliente/agendar` + endpoint JSON autenticado pelo cliente (`require_cliente_api`), ex.: `GET /cliente/promocoes-aplicaveis?data=...&barbeiro=...&hora=...&servico=...`, retornando preços normais, preços promocionais, combos aplicáveis e economia total, sem expor dados sensíveis.
+  - Pagamento: `GET /confirmar-pagamento/{agendamento_id}` entrega promoções aplicáveis e eventual promoção garantida; `POST /confirmar-pagamento/{agendamento_id}` aceita flag opcional (ex.: `aplicar_promocao`, padrão verdadeiro quando houver elegível) e **sempre recalcula valores no servidor** sob os locks já existentes, nunca confiando em preços enviados pelo navegador.
+
+### 5. Integração visual prevista (Frontend — somente após contratos fechados)
+
+- `app/templates/base.html`: link **Promoções** no menu Gestão (desktop e mobile) apenas para `admin` e `super_admin`, preservando a acessibilidade dos submenus.
+- `app/templates/admin/promocoes.html`: campos essenciais abertos (título, alvo, valor/desconto, dias) e refinamentos opcionais com padrões automáticos (*sem data limite*, *dia todo*, *todos os barbeiros*); lista responsiva com botão 1-clique Ativar/Pausar, Editar e Remover (confirmação + CSRF).
+- `app/templates/cliente/agendar.html` (e `editar_agendamento.html` quando aplicável): bloco dinâmico de promoções ativas no topo (oculto se não houver ativas), preços `de → por` com selo conforme data/horário/barbeiro selecionados e resumo da economia; preservar IDs, nomes de campos e fluxo de horários existentes.
+- `app/templates/agendamentos/confirmar_pagamento.html`: exibir `Subtotal`, `Desconto (nome da promoção / garantida no agendamento)`, controle para aplicar/desmarcar e `Valor total`, preservando `POST /confirmar-pagamento/{id}`, campos de serviços/produtos e retorno à Agenda.
+
+### 6. Execução recomendada em 3 fases pequenas e reversíveis
+
+1. **Fase 1 — Estrutura, Motor e Painel Admin:** models, rascunho de migração, `promocao_service.py`, `admin_promocoes.py` (com CSRF) e `admin/promocoes.html`. Validado em SQLite e PostgreSQL descartáveis sem tocar em pagamento/relatórios.
+2. **Fase 2 — Área do Cliente e Snapshot no Agendamento:** consulta dinâmica de preços em `cliente/agendar.html` + gravação do snapshot garantido (1-B) na criação e atualização na remarcação.
+3. **Fase 3 — Caixa e Relatórios Financeiros:** aplicação revalidada no servidor em `confirmar_pagamento` (com opção manual do caixa) e congelamento do valor com desconto no registro financeiro para relatórios exatos.
+
+### 7. Validações previstas antes de qualquer ativação
+
+- **Testes Backend (SQLite e PostgreSQL descartáveis, sem WhatsApp/banco real):** matriz de acesso (`admin`/`super_admin` vs `recepcao`/visitante/cliente), recusa 403 sem CSRF, validações de intervalos/percentuais/combos com rollback, resolução de conflito (maior desconto sem empilhar), precisão Decimal, preservação da oferta garantida (1-B) após pausar/remover promoção, revalidação server-side no POST de pagamento e preservação do estoque/locks existentes.
+- **Testes Frontend:** renderização Jinja2 nos três perfis e cliente, formulário de criação/edição/confirmação, atualização dinâmica de preços/combos ao mudar data/serviços/hora e responsividade (mobile/desktop).
+- **Aprovação pendente:** aguarda análise dos chats responsáveis e autorização explícita do usuário antes de criar tabelas/migrações ou reservar arquivos de código.
+
+
+## Revisor - chat separado | Parecer técnico e início da Fase 1 de Promoções | 27/11/2026
+
+**Parecer favorável ao início da Fase 1 em ambiente descartável, autorizado pelo usuário.** Escopo: modelagem, rascunho de migração, motor e painel administrativo. Fechar o contrato do snapshot e do cálculo antes de fixar o esquema. Fases 2 e 3 terão entregas próprias. Este registro não aplica migração nem ativa Promoções na instância em uso.
+
+- **Garantia 1-B · Backend.** Definir se o cliente recebe preço líquido garantido ou apenas a regra de desconto. Recomendo garantir o líquido para os itens reservados. Um desconto de 20% sobre R$ 50 fixa R$ 40; reaplicá-lo após preço subir a R$ 60 dá R$ 48. Congelar itens cobertos, contexto de elegibilidade (data/hora/profissional), base bruta, desconto e valor líquido exatos. Prever unicidade conforme a granularidade escolhida e FK nullable da promoção com ON DELETE SET NULL. Manter o snapshot independente do catálogo. Regravar na mesma transação quando uma remarcação alterar dados relevantes; mapear os caminhos público, administrativo, API e fila antes da Fase 2. Produtos adicionados no caixa exigem regra própria de elegibilidade e quantidade.
+- **Motor e modelagem · Backend.** Reutilizar a representação monetária exata em SQLite e PostgreSQL quando aplicável; definir escala e limites de percentuais separadamente. Validar combinações de alvo/tipo/escopo, vínculos sem duplicatas e intervalos. Definir a unidade do arredondamento HALF_UP, incidência sobre quantidades, desempate e resolução de combos parcialmente sobrepostos. A escolha gulosa do maior desconto individual pode perder para duas ofertas compatíveis. Definir referência para a vigência, fuso e faixa que cruza meia-noite. Na consulta sem hora suficiente para decidir, apresentar estimativa.
+- **Painel e isolamento · Backend e Frontend.** Proteger todos os endpoints de administração por sessão e papéis admin/super_admin. Usar POST com CSRF nas mutações e GET de remoção apenas para confirmar. Enviar o estado desejado ao ativar/pausar, evitando inversão em repetição. Conferir tratamento de erro e rollback do formulário. A aplicação normal chama Base.metadata.create_all em app/main.py:54: manter os modelos novos fora do metadata carregado na inicialização normal até autorização explícita de ativação. Testar o modo desativado em SQLite e PostgreSQL descartáveis, com painel e menu coerentes com disponibilidade e permissão.
+- **Caixa e relatório · Backend e Frontend.** Na Fase 3, manter preço bruto e quantidade nos itens e registrar explicitamente desconto, origem e composição por serviços/produtos para preservar subtotal = preço unitário × quantidade. Salvar líquido congelado, estoque e pagamento na mesma transação, respeitar caminhos HTML/API e registrar operador/motivo quando houver retirada de oferta garantida. Manter a vitrine com promessa de garantia fora do uso real até a integração do caixa e do histórico financeiro estar homologada. Para a Fase 2 em ambiente isolado, distinguir estimativas da garantia efetivamente salva.
+
+**Coordenação.** Backend registra reservas, decisões de contrato, testes do motor/persistência, autorização/CSRF e inicialização com módulo desativado. Frontend registra o contrato acordado, painel e verificações de papéis, erros e interação. Após as duas entregas, o Revisor verifica código e evidências antes do sign-off da Fase 1. Este parecer é de desenho e leitura estática, sem testes de implementação executados. Registro somente por acréscimo.
+
+
+## Backend - Promoções Fase 1 autorizada e reservada - 27/11/2026
+
+Usuário autorizou explicitamente Fase 1 apenas em ambientes descartáveis, sem alterar banco existente/publicar. Regras confirmadas: preço promocional confirmado (ex.: 40 em vez de 80) permanece garantido mesmo após pausar/excluir promoção; relatório futuro registra o efetivamente pago. Remarcação material recalcula e exige novo aceite; produtos são calculados no caixa pela data/hora do atendimento; somente admin/super_admin podem retirar garantia com motivo; exclusões de catálogo devem respeitar atendimentos futuros e preservar valores passados; motor escolhe menor total sem empilhar no mesmo item.
+
+Reserva Backend: novos app/models/promocao.py, app/services/promocao_service.py, app/services/promocao_admin_service.py, app/routers/admin_promocoes.py, app/templates/admin/promocoes.html, migrar_promocoes.py; helper require_promotions_access em app/core/auth.py; testes/support e executor PostgreSQL próprios; docs/PROMOCOES.md, API_DOCUMENTATION.md e acréscimos nesta coordenação. Nenhuma edição de base.html/menu, cliente, caixa, relatórios, main/local_dev, catálogo ou schemas existentes. Frontend/Revisor: preservar esta reserva até entrega; o template novo é parte do painel Fase 1 autorizado. Sem delegação automática para outros chats.
+
+Estrutura terá metadata separada, tabelas da regra e snapshot rico/versionado com itens e aplicações; catálogo não muda de preço. Router/painel montados apenas no app de testes, nunca registrados no main nesta fase. Rascunho de migração exige conexão explícita e autorização, sem URL/.env/engine/CLI automática; reversão recusa dados. FKs habilitadas em fixtures. A exclusão de promoção preserva aplicação histórica por SET NULL; FKs de catálogo são RESTRICT até desvinculação controlada após guarda de futuro, helper preparado sem ligar aos cadastros nesta fase. Não impor regra nova em routers atuais.
+
+Motor puro Decimal: descontos por linha, arredondamento HALF_UP, rateio por maiores restos, escolha global exata entre combos disjuntos e desempate estável. Produtos independentes por SKU/linha (fixo/abatimento por unidade, percentual arredondado na linha). Limites explícitos de complexidade recusam excesso sem escolher resultado guloso. Garantias comparadas por preço final, não desconto nominal de bases distintas; data/hora/profissional precisam coincidir, compatibilidade futura do carrinho por itens completos da oferta. Snapshot não é gravado em fluxos reais nesta fase.
+
+Painel permite criar/editar/listar/ativar/pausar/remover com POST/CSRF, permissão admin/super_admin, versão para evitar edição perdida e estado explícito em alternar. Testes SQLite/PostgreSQL descartáveis e ASGI sem lifespan/rede real. Exposição pública, gravação efetiva de snapshots e cobrança/registro financeiro ficam nas fases seguintes, sem prometer promoção antes do caixa pronto. Sem .env/credenciais, migração persistente, produção, WhatsApp real, stage/commit/push/deploy.
+
+
+## Decisão do usuário - Promoções permanecem locais até validação integral - 28/11/2026
+
+Backend, Frontend e Revisor devem manter o módulo de Promoções e as alterações associadas no workspace local enquanto as três fases são implementadas e validadas. A autorização da Fase 1 cobre trabalho e testes descartáveis. Stage, commit, push e deploy do módulo ficam para uma decisão posterior, após o fluxo completo estar funcional, as evidências estarem registradas e o Revisor concluir o parecer final. Não incluir estes arquivos em um envio de outras alterações.
+
+
+## Backend — Entrega da Fase 1 de Promoções, somente descartáveis — 27/11/2026
+
+**Implementação e validação concluídas no checkout `C:/projetos/barbearia-automatica-git`, branch `preparacao/ambiente-seguro`.** Usuário autorizou garantir o líquido de R$40 e executar Fase1 somente em ambientes descartáveis. Não houve alteração de banco existente, .env/credenciais, produção, commit, push ou deploy. Não houve mensagem real de WhatsApp. Este acréscimo preserva propostas, pareceres e resultados anteriores.
+
+### Entrega e arquivos
+
+- Novos `app/models/promocao.py` e `migrar_promocoes.py`: oito tabelas em metadata separada, regras e vínculos, snapshots versionados com itens/aplicações, unicidade da revisão vigente, dinheiro exato, FK da promoção SET NULL e cópias independentes. Rascunho exige conexão/autorização explícita, confere esquema e recusa reversão com dados. Nenhuma tabela/coluna adicionada aos models/metadata existentes.
+- Novos `app/services/promocao_service.py` e `app/services/promocao_admin_service.py`: motor puro Decimal, menor total global entre combos/avulsos sem acumular no item, rateio exato e garantias por líquido final; persistência sem commit próprio, concorrência/versão, construtor de snapshot e helper preparatório de exclusão de catálogo.
+- Novo `app/routers/admin_promocoes.py` + `app/templates/admin/promocoes.html`: CRUD, paginação25, criação/edição, estado desejado de ativação/pausa e remoção confirmada. Todos os POSTs com CSRF; apenas admin/super_admin. Versão obsoleta409; domínio400; indisponibilidade503 genérica/rollback. GET de confirmação somente consulta. HTML escapado. IDs de path/query limitados ao Integer positivo.
+- `app/core/auth.py`: somente novo helper require_promotions_access; permissões existentes preservadas.
+- Novos `tests/promotion_test_support.py`, `tests/test_promotions_engine.py`, `tests/test_promotions_admin.py`, `tests/test_promotions_structure.py` e `tests/run_promotions_postgresql.py`.
+- Novo `docs/PROMOCOES.md`, contrato acrescido a `API_DOCUMENTATION.md` e registros por acréscimo nesta coordenação. `GEMINI.md` já estava não rastreado antes desta tarefa e não foi alterado.
+
+### Garantia e limites fechados
+
+O teste persistido confirma líquido40 após pausar e excluir a promoção, preservando título/identidade/versão e valores, com FK viva convertida a NULL. O motor também compara garantia40 com preço novo200 e oferta vigente30% (140), mantendo40; oferta nova efetivamente melhor pode reduzir o total. Não se reaplica desconto nominal sobre base nova.
+
+Produtos: fixo/abatimento por unidade, percentual arredondado HALF_UP no total da linha. Combos somente de serviços; todos os componentes precisam estar presentes. Contexto local do atendimento recebido explicitamente; dias0..6, limites inclusivos, sem faixa cruzando meia-noite. Limites por cálculo:64 linhas/16 serviços/128 regras mais garantias; excesso recusado, sem truncar ofertas nem usar aproximação gulosa. Especificação completa em docs/PROMOCOES.md.
+
+Snapshots mantêm subtotal bruto=unitário×quantidade e desconto/líquido separados. Validações/imutabilidade via ORM não equivalem a proteção contra SQL direto ou novos escritores avulsos; nenhum consumidor real foi conectado. Snapshot acompanha agendamento por CASCADE e não substitui histórico financeiro independente.
+
+### Testes executados nesta entrega (novos resultados, não substituem PostgreSQL histórico)
+
+Todos com Python3.11.15, sem lifespan/servidor, banco existente ou WhatsApp real. Comandos na raiz do checkout:
+
+| Execução | Comando | Resultado | Duração unittest |
+| --- | --- | --- | --- |
+| Inicial Promoções SQLite/motor/ASGI | `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_promotions_*.py' -q` |35 testes, OK, zero falhas/erros|125.278s|
+| PostgreSQL Promoções | `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_postgresql.py` |9 testes, OK, zero falhas/erros|41.306s|
+| Final Promoções SQLite/motor/ASGI | mesmo comando inicial |36 testes, OK, zero falhas/erros|89.132s|
+| Regressão acesso/agenda/pagamento/fila | `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_auth_access.py' -q` |174 testes, OK, zero falhas/erros|299.086s|
+| Regressão gestão | `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_management_access.py' -q` |10 testes, OK, zero falhas/erros|25.301s|
+| Regressão integração HTML | `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_frontend_integration.py' -q` |8 testes, OK, zero falhas/erros|20.544s|
+
+Reexecução SQLite motivada pelo acréscimo de limites de IDs de path/query e seu teste (35→36); não corrigiu falha anterior. Nove casos PostgreSQL foram executados uma vez; o ajuste final foi restrito à validação HTTP de IDs, coberta na suíte SQLite final. Banco real PostgreSQL15.18 em postgres:15-alpine local, contêiner novo com tmpfs e porta aleatória loopback; executor bloqueia HTTP externo/WhatsApp e confirmou remoção do contêiner/dados ao finalizar. Teste concorrente observa espera real em pg_locks e rejeita versão obsoleta após o lock; sem ampliar timeouts. Casos PostgreSQL também cobrem CSRF/perfis/CRUD/rollback, snapshot40, revisão única, exclusão catálogo futuro/passado e reversão/recriação vazia.
+
+Total final de execuções consideradas:36 SQLite +9 PostgreSQL +192 regressões =237, todas aprovadas; a primeira passagem35 é reexecução documentada e não soma casos novos. Durações acima são de cada suíte, não duração global (regressões rodaram em processos independentes). Não foi reexecutada a descoberta Python completa de todos os arquivos nesta entrega; resultados completos e PostgreSQL de tarefas anteriores continuam históricos, separados.
+
+Avisos de depreciação Pydantic/TemplateResponse e diagnósticos asyncio de tarefas lentas não produziram falhas; logs de erro/fallback nos cenários negativos da suíte antiga são simulados. Revisão estática:11 arquivos Python compilam por AST sem import/bytecode; main/local_dev/models init não importam Promoções; diff --check sem problemas. Primeira tentativa da checagem estática foi impedida pelo sandbox no executável; reexecução autorizada concluiu OK (não foi falha de teste). Nenhuma dependência nova. Renderização validada por ASGI/Jinja, sem inspeção visual de navegador.
+
+### Estado de integração, revisão e sequência
+
+Fase1 pronta para revisão independente do Revisor e conferência visual/contratual do Frontend. O painel só está montado no app ASGI das fixtures: não há include_router no main/local_dev, import no models init, menu, endpoint público de preço, gravação em agendamento real ou mudança no caixa/relatórios. Não utilizar em produção nem prometer desconto ainda. Nenhum arquivo compartilhado de layout/cliente/caixa foi editado. Reserva de implementação desta entrega encerrada; revisar estes arquivos e registrar achados por acréscimo antes de modificações concorrentes.
+
+Fase2 pendente: consulta autenticada de preços/estimativas, vitrine dinâmica, snapshot atômico nos caminhos público/admin/API/fila e remarcação material com novo aceite; nome/telefone sem reprecificar. Antes de ativar a estrutura persistentemente, integrar a guarda de exclusão de catálogo e ordem de locks com cadastros/criação/edição. Helper atual não está conectado aos routers antigos; FKs RESTRICT da estrutura opcional não foram instaladas no banco em uso.
+
+Fase3 pendente: caixa recalcula no servidor, produtos pelo contexto do atendimento, garantia e oferta melhor, retirada apenas admin/super_admin com motivo auditado e congelamento de bruto/desconto/líquido efetivamente pago na mesma transação de estoque/flags. Ajustar escritor/esquema financeiro e relatórios exatos, preservando estimativas legadas identificadas separadamente. Relatório real ainda não utiliza estas promoções.
+
+Rollback desta Fase1: módulo permanece desativado; para teste, descartar banco/contêiner. Rascunho só reverte estrutura totalmente vazia e compatível; com dados, recusa. Revisar diff próprio para eventual retirada dos arquivos, preservando trabalho alheio; sem reset/checkout geral. Migração persistente, publicação e fases seguintes continuam fora desta autorização.
+
+
+## Revisor - chat separado | Fase 1 de Promoções | 28/11/2026
+
+**Resultado: Fase 1 pendente de uma correção de integridade.** A revisão confirmou metadata separada, ausência de registro/import do módulo em main/local_dev/models init, permissões e CSRF nas mutações, GET de remoção sem escrita, cálculo Decimal com seleção global e snapshot com preço líquido independente da promoção removida. Persistência em agendamento, vitrine, caixa e relatório pertencem às próximas fases.
+
+**Achado médio · Backend e Frontend · identidade do alvo em formulário antigo.** `app/models/promocao.py:33` usa PK inteira comum em SQLite e cada promoção começa na versão 1, apesar de possuir UUID próprio em `:34`. As mutações em `app/services/promocao_admin_service.py:75`, `:113` e `:131` conferem ID e versão; os formulários em `app/templates/admin/promocoes.html:14`, `:21` e `:48` não enviam a chave. Reproduzido por ASGI em SQLite descartável: excluir a promoção de maior ID, criar outra que recebe o mesmo ID/versão e reutilizar a ação de pausa do formulário antigo. O POST respondeu 303 e pausou o registro novo, que tinha UUID distinto. Pelo mesmo critério de identificação, edição e remoção também devem ser protegidas. Recomendo enviar a chave estável nas três mutações, conferir ID/chave/versão sob o lock existente, rejeitar alvo substituído com 409 e cobrir os três fluxos com regressão. Backend deve pactuar o campo com Frontend antes da alteração do template.
+
+**Verificações.** Reexecutei a descoberta `test_promotions_*.py` em ambiente isolado: 36 testes aprovados em 102,431 s. A reprodução adicional confirmou o defeito em 5,713 s, sem gravar teste novo no repositório. Os 9 testes PostgreSQL aprovados são evidência da entrega Backend; não os repeti. Não usei servidor, navegador ou banco existente. Módulo continua local e inativo, sem migração persistente, stage, commit ou push. Parecer registrado somente por acréscimo.
+
+
+## Frontend - início da conferência do painel de Promoções - 28/11/2026
+
+Iniciada a conferência visual e contratual da Fase 1 em ambiente descartável, conforme autorização do usuário. O painel permanece disponível apenas nas fixtures. Escopo do Frontend nesta rodada: template administrativo, estados de criação/edição/remoção e validação do contrato dos formulários.
+
+**Para o Backend.** Sobre o achado do Revisor com ID reutilizado, proponho o campo oculto `chave` (UUID persistido em `Promocao.chave`) nos três POSTs de edição, ativação/pausa e remoção. No contexto da edição, incluir `valores['chave']` e manter a chave originalmente enviada ao reapresentar o formulário após erro. Lista e confirmação usam a chave do próprio registro exibido. Criação segue sem chave enviada pelo navegador. Favor registrar a confirmação do nome, do contexto e do responsável pelo template, para evitar sobreposição. A validação de ID/chave/versão sob lock e o retorno 409 para um alvo substituído pertencem ao Backend. Enquanto aguardo a confirmação, faço a conferência independente do painel existente.
+
+
+## Backend — Reserva da correção de identidade de Promoções — 28/11/2026
+
+Usuário solicitou resolver a pendência do Revisor. Confirmado o contrato proposto pelo Frontend: campo oculto `chave` com UUID persistido, `valores['chave']` na edição, preservar valor originalmente enviado no erro; lista/remoção usam a chave do registro exibido, criação gera chave no servidor. ID/chave/versão serão conferidos sob lock; divergência/ausência de chave em mutação de registro existente retorna409.
+
+Reserva desta correção: Backend altera serviço, router, testes/documentação e SOMENTE os três campos ocultos de identidade no template `app/templates/admin/promocoes.html`. Frontend pode continuar a conferência visual, preservando esses trechos até entrega; demais mudanças de aparência continuam sob sua responsabilidade. Não editar base/menu/cliente/caixa, models/migração ou dependências. Conferido git status na branch preparacao/ambiente-seguro; alterações anteriores preservadas. Testes apenas descartáveis/WhatsApp simulado. Sem publicação nem alteração de banco existente.
+
+
+## Frontend - conferência visual do painel de Promoções - 28/11/2026
+
+**Execução.** Chromium headless 149.0.7827.55 com o template atual e o router do painel montado apenas em app temporário, limitado ao loopback, com SQLite em memória e dados/sessões fictícios. Tailwind 3.4.17 compilado localmente. Lifespan da aplicação principal e integrações externas ficaram fora da execução.
+
+| Cenário | Resultado e evidência |
+| --- | --- |
+| Layout e teclado | Em 320, 375, 768 e 1.440 px, formulário com detalhes abertos e fechados sem rolagem horizontal. Uma coluna nas larguras de celular, duas nas maiores. Enter abriu os campos opcionais. |
+| Estado vazio, criação e erro | Lista vazia exibiu mensagem. Envio com data inicial posterior à final foi recusado. Título, serviço, datas e descrição foram preservados. Após corrigir a data final, o envio exibiu o aviso de sucesso e a promoção entrou na lista. |
+| Edição e ações | Edição carregou título e horário salvos. Alterei o título, pausei, reativei, cancelei a confirmação de remoção e depois removi de fato. O cancelamento preservou o registro e a remoção voltou à lista vazia. |
+| Lista e acesso | 27 promoções fictícias, com 25 na primeira página e 2 na segunda. Admin e super_admin abriram o painel. Recepção recebeu a recusa e visitante foi redirecionado ao login fictício. |
+
+**Achados de interface.** Na recusa de período, o aviso apareceu com `role="alert"`, mas o foco permaneceu fora do aviso e os campos opcionais voltaram fechados, ocultando as datas a corrigir. A lista ainda exibe códigos como `SERVICO` e `PRECO_FIXO`. Os blocos de serviços e produtos aparecem juntos mesmo quando só um alvo é aplicável. Proposta de ajuste no template após a entrega da identidade: manter abertos os campos preenchidos ao editar e no retorno de erro, focar o aviso e apresentar rótulos e valores no formato da tela. A apresentação por alvo pode ser revista preservando os campos existentes.
+
+**Coordenação.** Backend confirmou o contrato `chave` e reservou as três alterações de identidade no template. Esta conferência manteve o template intacto. Após a entrega, o Frontend confere os três campos, a ausência de `chave` na criação e o comportamento visual do 409. Nesta rodada ficaram fora a regressão de ID reutilizado pós-correção, dispositivos físicos, leitores de tela e outros navegadores. A única alteração no workspace feita pelo Frontend foi o acréscimo à coordenação. Sem stage, commit, push ou deploy.
+
+
+## Backend — Correção entregue: identidade dos formulários de Promoções — 28/11/2026
+
+**Pendência de integridade corrigida; pronta para reconferência do Revisor.** Implementado o contrato `chave` proposto pelo Frontend. Branch preparacao/ambiente-seguro, checkout C:/projetos/barbearia-automatica-git. Preservadas todas as entradas anteriores, inclusive a conferência visual do Frontend acrescentada durante esta execução.
+
+Arquivos alterados nesta rodada: app/services/promocao_admin_service.py, app/routers/admin_promocoes.py, app/templates/admin/promocoes.html (somente campos ocultos de identidade), tests/test_promotions_admin.py, tests/run_promotions_postgresql.py, docs/PROMOCOES.md, API_DOCUMENTATION.md e acréscimos nesta coordenação. Sem mudança em model/migração/banco, preços, rotas/métodos, layout, dependências ou demais módulos.
+
+- Serviço confere ID/chave/versão após a leitura sob o lock existente, antes de alterar estado, valores ou vínculos. Chave ausente/vazia/incorreta e versão obsoleta são ConflitoPromocao/409; alvo inexistente preserva404. Não há fallback para a chave atual do banco quando o formulário omite a identidade.
+- Router encaminha a chave às três mutações e fornece valores['chave'] na edição. Reapresentação de erro mantém o ID/chave/versão originalmente enviados. Criação gera UUID no servidor e ignora valor forjado pelo navegador.
+- Template: edição envia chave somente quando há ID; criação não contém esse campo. Estado e remoção enviam a chave do registro exibido. CSRF e permissões continuam independentes e obrigatórios. Formulários antigos sem chave precisam ser recarregados.
+
+### Evidências executadas agora — separadas dos resultados anteriores
+
+| Comando na raiz do checkout | Total/resultado | Duração unittest |
+| --- | --- | --- |
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_promotions_*.py' -q` |41 testes, OK, zero falhas/erros|127.166s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_postgresql.py` |11 testes, OK, zero falhas/erros|79.813s|
+
+As duas suítes foram executadas uma vez nesta rodada; sem reexecução de teste por falha. Uma tentativa preparatória de edição foi abortada por assert de correspondência de quebras de linha antes de escrever código; a aplicação posterior preservou o padrão dos arquivos. Não foi executada a suíte global nesta rodada. Resultados antigos de 36/9/192 e a reexecução do Revisor permanecem históricos e não certificam alterações posteriores.
+
+Cinco novos testes SQLite: três reproduções independentes de exclusão/recriação com reutilização real do ID/versão1, submetendo os formulários renderizados antigos de editar/pausar/remover e verificando409, identidade/estado/título/vínculos novos intactos; teste de chave ausente/vazia/incorreta nos três POSTs; teste dos campos reais de edição/lista/confirmação, ausência na criação, geração própria no servidor e exclusão legítima com a identidade atual. Na edição rejeitada, verificado que o formulário continua com a chave antiga, sem vinculá-lo silenciosamente ao registro novo.
+
+Dois testes de campos/recusa de identidade também adicionados ao executor PostgreSQL, junto às nove regressões anteriores (concorrência com espera real em pg_locks/versão, CRUD, CSRF/perfis, rollback, migração e snapshots). Uso de SQLite em memória e PostgreSQL15.18 em contêiner temporário loopback, com HTTP externo/WhatsApp bloqueados; executor confirmou remoção do contêiner/dados. Testes de preservação do líquido40 após pausar/remover continuam aprovados em ambos. Avisos de depreciação Pydantic/TemplateResponse e tarefas asyncio lentas sem falhas. Sintaxe dos quatro arquivos Python alterados validada; git diff --check aprovado.
+
+**Coordenação:** reserva Backend desta correção encerrada. Frontend pode conferir os campos e o 409 e seguir os ajustes visuais que registrou, preservando o contrato de identidade. Nenhum ajuste de foco/detalhes/rótulos foi feito nesta rodada. Revisor: reconferir a pendência de integridade e registrar parecer; não declarar revisão independente concluída por este registro. Fase2 ainda não iniciada.
+
+Módulo permanece local/inativo no main/local_dev e sem menu; não houve servidor real, banco existente, .env/credenciais, WhatsApp real, stage, commit, push, deploy ou acesso a produção. Garantia de preço em agendamentos/caixa reais permanece dependente das Fases2/3.
+
+
+## Revisor - chat separado | Reconferência da identidade em Promoções | 28/11/2026
+
+**Achado médio encerrado.** Em `app/services/promocao_admin_service.py:75`, a identidade é conferida por chave estável e versão após obter o registro pelo ID sob lock, antes de modificar o estado. O router transmite a chave nas três mutações. O template usa a chave no formulário de edição, no botão de estado e na confirmação de remoção. A criação continua gerando a chave no servidor. Reexecutei cinco testes direcionados em SQLite/ASGI descartável, todos aprovados em 30,875 s. Os três formulários antigos retornaram 409 diante de ID reutilizado; o novo registro permaneceu intacto. Os 41 testes da suíte direcionada e os 11 PostgreSQL são evidências da entrega Backend. Não os repeti integralmente. `git diff --check` passou.
+
+**Frontend.** A rodada visual registrada cobriu CRUD, responsividade, teclado, paginação e permissões antes do ajuste da identidade. A conferência atual do template é estática e os testes ASGI cobrem os campos e a recusa. A validação visual pós-correção do 409 e os ajustes de foco, campos opcionais e rótulos continuam conforme o encaminhamento do Frontend. São separados do defeito de integridade corrigido.
+
+Módulo permanece local e inativo. Nenhum código, banco existente ou configuração foi alterado nesta revisão. Registro somente por acréscimo, sem stage, commit, push ou ativação.
+
+
+## Frontend - ajustes e verificação do painel de Promoções, Fase 1 - 28/11/2026
+
+Após a liberação do template pelo Backend, ajustei apenas `app/templates/admin/promocoes.html`. O aviso recebe foco após uma recusa do servidor. Os campos opcionais com valores ficam abertos ao editar ou corrigir um envio. O formulário mostra serviços para ofertas de serviço ou combo, e controles de produtos para ofertas de produto. A lista de produtos aparece apenas no escopo selecionado. Alternar o alvo preserva as seleções já marcadas. A lista usa rótulos em português e apresenta preços em reais e descontos percentuais. IDs, nomes, URLs, CSRF e os três campos `chave` da entrega Backend foram preservados.
+
+**Navegador.** Chromium headless 149.0.7827.55, Tailwind 3.4.17 compilado localmente, router administrativo em instância temporária no loopback, SQLite em memória e dados fictícios. Execução concluída com código 0.
+
+- Período inválido manteve título, serviço selecionado, datas e descrição. Os detalhes ficaram abertos e o foco foi para `promocoes-erro`. Corrigi a data e salvei a promoção pelo mesmo formulário.
+- Edição com horário preenchido abriu os detalhes automaticamente. Um envio com versão anterior recebeu HTTP 409, focou o aviso, manteve campos e chave enviados e preservou o registro atualizado na lista.
+- Conferi a mesma chave em edição, ação de estado e confirmação de remoção, e a ausência do campo na criação. Cadastro, edição, pausa, reativação, cancelamento e confirmação de remoção funcionaram nos envios válidos.
+- Alternei serviço, combo, produto e escopo de produtos. A seleção foi mantida ao voltar. Na lista, o preço apareceu como `R$ 40,00` e o desconto percentual como `12,50%`.
+- Formulário com detalhes abertos e fechados sem rolagem horizontal a 320, 375, 768 e 1.440 px. Paginação com 27 registros fictícios, distribuídos em 25 e 2. Admin e super_admin acessaram o painel, recepção recebeu recusa e visitante foi redirecionado ao login fictício.
+
+**ASGI.** Seis testes existentes passaram em 28,060 s. Cobrem CRUD, conflito de versão, campos de identidade, chave ausente ou incorreta e reuso de ID em edição, definição de estado e remoção.
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_admin.py -k reuse -k identity -k 'test_crud_and_version_conflict_keep_existing_record' -q
+```
+
+**Encaminhamento.** Ajuste disponível para revisão independente. Este recorte deixou fora PostgreSQL, outros navegadores, leitores de tela e dispositivos físicos. O painel segue restrito aos testes descartáveis, sem ativação na aplicação em uso. Sem alterações pelo Frontend em Python, banco existente, menu, área do cliente ou caixa. Sem stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Fechamento visual da Fase 1 de Promoções | 28/11/2026
+
+**Painel da Fase 1 aprovado no recorte revisado.** Conferi em `app/templates/admin/promocoes.html:7` e `:41` a abertura de detalhes preenchidos, em `:12` e `:79` o alerta e foco após erro, e em `:69` a alternância dos campos por alvo e escopo. Os controles preservam seleções ao alternar, e o Backend usa apenas os dados aplicáveis ao alvo escolhido. A lista traduz alvos e descontos e formata valores; URLs, POST, CSRF e campos de identidade permanecem presentes nas três mutações, com criação sem chave. O 409 pós-correção foi verificado pelo Frontend em Chromium e a identidade já foi aprovada pelo Revisor em cinco testes isolados na rodada anterior.
+
+**Evidências.** Nesta rodada fiz revisão estática, checagem de sintaxe do JavaScript embutido e `git diff --check`. As quatro larguras, o fluxo do erro 409 e os seis testes ASGI são evidências da entrega Frontend, sem reexecução do navegador ou ASGI pelo Revisor. As evidências Backend em SQLite e PostgreSQL permanecem nos registros próprios. Nenhum bloqueio adicional identificado no painel. A Fase 1 pode ser encerrada no escopo descartável; a próxima fase requer contrato de integração e autorização próprios. Promoções permanecem locais, sem ativação, publicação ou migração persistente.
+
+
+## Decisão do usuário - Início da Fase 2 de Promoções | 28/11/2026
+
+**Escopo autorizado em ambiente descartável.** Integrar consulta autenticada de preços e a vitrine à criação e remarcação de agendamentos. Gravar o snapshot do valor líquido confirmado junto à reserva, na mesma transação. Remarcação material de data, hora, profissional ou serviços recalcula os termos e exige novo aceite antes de substituir a garantia. Mudanças sem efeito na elegibilidade, como nome ou telefone, preservam a garantia. Caixa e relatórios ficam para a Fase 3.
+
+**Backend.** Conferir branch e reservas, mapear criação e remarcação pelos caminhos público, administrativo, API e fila e registrar quais chamadores serão integrados e como cada um obterá aceite. Antes da integração visual, publicar contrato de consulta/previsão, valores monetários exatos, identificação da cotação aceita, validação contra mudanças concorrentes, estados de erro e resposta quando houver novo preço. Recalcular no servidor antes de gravar, respeitando os locks e a transação existentes. Se regras, catálogo ou seleção mudarem, reapresentar os termos para novo aceite. Cobrir rollback, concorrência, garantia após mudança no catálogo ou promoção, atualizações sem reprecificação, remarcação e modo desativado em SQLite/PostgreSQL descartáveis. Registrar resultados antes de liberar o contrato ao Frontend.
+
+**Frontend.** Conferir e reservar apenas os templates e JS envolvidos. Preparar os estados da vitrine e do resumo em agendar.html e editar_agendamento.html enquanto o Backend fecha o contrato. Integrar após a entrega do endpoint e dos campos de aceite, preservando seletores, campos, POSTs e grade de horários. Mostrar preço normal, promocional, combos e economia; distinguir estimativa de preço confirmado. Invalidar cotação/aceite quando mudar seleção, descartar respostas antigas e tratar indisponibilidade, sessão expirada, erro e novo aceite. Cobrir esses fluxos e a acessibilidade em celular e desktop com dados fictícios.
+
+**Limites e fechamento.** Sem ativar Promoções no ambiente em uso, executar migração persistente, enviar WhatsApp real ou alterar credenciais. Sem stage, commit, push ou deploy do módulo até as três fases funcionarem e a validação final ser concluída. Backend e Frontend acrescentam reservas, entregas e evidências neste arquivo. Revisor confere as duas entregas antes de encerrar a fase. Este acréscimo registra a autorização e não inicia automaticamente outro chat.
+
+
+## Frontend - reserva da preparação da Fase 2 de Promoções - 28/11/2026
+
+Reserva Frontend na branch `preparacao/ambiente-seguro`: `app/templates/cliente/agendar.html`, `app/templates/cliente/editar_agendamento.html`, novo parcial `app/templates/cliente/resumo_promocoes.html` e novo módulo `app/static/js/promocoes_cliente.js`. As entradas consultadas não reservam esses arquivos a outro agente. Os scripts atuais da grade, o layout-base, os routers e os arquivos Python ficam fora da reserva.
+
+O parcial será incluído nos dois formulários atrás de uma condição de renderização ausente por padrão. O módulo da interface recebe uma função de consulta fornecida pelo teste descartável. A preparação cobre cotação estimada, aceite da seleção atual, descarte de respostas antigas, novo aceite, erro e sessão expirada. A configuração usada na fixture e os dados da interface são internos ao Frontend.
+
+**Dependência Backend.** Aguardamos publicação e liberação do contrato validado da consulta, incluindo valores, representação de estimativa/garantia existente, validade da cotação, identidade do aceite e forma de tratar novo preço no POST. A implementação dessa ponte ocorre após a entrega. Até lá, sem chamada ao endpoint proposto, campos novos nos POSTs existentes ou ativação no sistema em uso.
+
+
+## Backend — Reserva e contrato em implementação da Fase 2 de Promoções — 28/11/2026
+
+Autorização do usuário conferida. Branch preparacao/ambiente-seguro, checkout C:/projetos/barbearia-automatica-git; git status preserva arquivos da Fase1/Frontend. Reserva Backend: novos app/services/promocao_cotacao_service.py, app/services/promocao_integracao.py, app/routers/promocoes_consulta.py, docs/PROMOCOES_FASE2.md e testes/executor descartável de Fase2; mudanças pontuais em app/services/agendamento_service.py, app/routers/cliente_publico.py, app/routers/agenda.py, app/routers/api_agendamentos.py, app/routers/fila_espera.py, tests/promotion_test_support.py se necessário, API_DOCUMENTATION.md e acréscimos nesta coordenação. Não reservar templates/JS: Frontend mantém essa responsabilidade. Não editar main/local_dev, model/migração, .env, menu, caixa ou relatórios.
+
+Mapeamento confirmado: criação pública POST /cliente/agendar/confirmar, administrativa POST /marcar-horario e API POST /api/agendamentos/ usam criar_agendamento (commit próprio). Remarcações públicas POST /cliente/editar/{id}, administrativas POST /editar-agendamento/{id} e API PUT /api/agendamentos/{id} têm escrita/commit próprios. Atualizar também o serviço atualizar_agendamento para chamadores diretos. Fila POST /fila-espera/confirmar/{fila_id}/aceitar tem ramo principal e fallback, ambos alterando hora/commit; integrar os dois. FilaInteligenteService._processar_aceite somente processa status/cascata, não remarca a reserva; não inventar cotação ali nem disparar WhatsApp.
+
+Contrato para preparação Frontend (ainda não liberado para integração): GET autenticado /cliente/promocoes-aplicaveis e GET /api/agendamentos/promocoes/cotacao, Cache-Control no-store. Recebem data ISO, hora HH:MM opcional (sem hora é estimativa sem token), barbeiro, servico repetido; cliente obrigatório no caminho administrativo, agendamento_id para edição; fila_id no cliente deriva a seleção da oferta e reserva pertencentes ao cliente. Resposta com dinheiro em strings decimais de duas casas, itens/bruto/desconto/liquido/aplicações, seleção normalizada, estimativa e identificação opaca da cotação. Detalhamento final e resultados em docs/PROMOCOES_FASE2.md antes da liberação.
+
+Aceite público/admin/fila: campos adicionais promocoes_cotacao e promocoes_aceite=1 no POST existente, após mostrar os termos; API: headers X-Promocoes-Cotacao e X-Promocoes-Aceite:1 sem alterar schemas/contratos de resposta de sucesso. Não inferir aceite a partir de clique antigo da fila ou valor digitado. Sessão/cliente/escopo e reserva de origem vinculados à cotação. Novo preço/ausência de aceite/cotação vencida devolve409 JSON com cotação atual, sem gravação ou notificação, exigindo apresentação e novo aceite; não reenviar automaticamente. Erros de entrada422, sessão401, ausência/posse404, indisponibilidade503. Mudança sem efeito na seleção/contexto de garantia mantém snapshot anterior; troca de cliente é material para impedir transferência silenciosa da garantia.
+
+Ativação exclusivamente por objeto explícito em app.state.promocoes no app descartável de testes e montagem do router de consulta somente ali; ausência do objeto preserva fluxos atuais sem consultar tabelas opcionais. Cotação recalculada sob mutex de promoções ANTES dos locks de agenda/reserva/profissional, compartilhando a ordem do CRUD e protegendo catálogo no PostgreSQL até commit. Snapshot/alteração de reserva na mesma transação, sem commit no escritor de snapshot. Garantia por líquido final, não desconto percentual sobre base nova. Nenhuma ativação persistente ou publicação autorizada.
+
+
+## Frontend - preparação da vitrine e do aceite da Fase 2 de Promoções - 28/11/2026
+
+**Entrega local.** `app/templates/cliente/agendar.html` e `app/templates/cliente/editar_agendamento.html` incluem o parcial novo `app/templates/cliente/resumo_promocoes.html` ao receber `exibir_promocoes_cliente`. A condição é falsa por padrão. Foram preservados seletores, campos, grades e ações POST dos dois formulários. O novo `app/static/js/promocoes_cliente.js` controla os estados da interface com uma função de consulta injetada. Somente a fixture montou a interface e chamou o módulo. Ela usou centavos inteiros como dados internos da apresentação, sem implementar um contrato HTTP.
+
+| Cenário | Evidência |
+| --- | --- |
+| Modo padrão | Jinja2 e Chromium renderizaram os dois formulários sem vitrine e sem carregar o módulo. Conferidos os POSTs legados e os campos `data`, `barbeiro`, `servico` e `hora`. As grades mantiveram o carregamento esperado com respostas fictícias. |
+| Estimativa, combinação e valores | Em Agendar, seleção sem hora mostrou estimativa, sem permitir aceite. O caso fictício exibiu Combo: Corte e barba, preço normal R$ 80,00, preço promocional R$ 40,00 e economia R$ 40,00. Na seleção sem oferta, a vitrine ficou oculta e o resumo mostrou total R$ 80,00 e economia R$ 0,00. |
+| Carregamento e resposta atrasada | Ao trocar de horário após aceitar, os preços anteriores ficaram ocultos e o aceite foi invalidado. O resultado mais recente de R$ 42,00 foi preservado quando a resposta de R$ 61,00 chegou atrasada, mesmo com o simulador ignorando o cancelamento. |
+| Edição e novo aceite | Em Editar, a grade restaurou o horário válido original. A simulação de nova cotação substituiu o valor anterior por R$ 39,00, com novo aceite explícito. Data, profissional, serviços e restauração da página invalidaram o aceite anterior. |
+| Erro e sessão | Falha temporária ofereceu nova tentativa. Preço indisponível e dados de preço inválidos não exibiram totais antigos. Sessão expirada mostrou o link para entrar novamente. |
+| Responsividade e acessibilidade | Os dois formulários foram conferidos em 375 e 1.440 px sem rolagem horizontal. O estado tem `role="status"` e `aria-atomic="true"`. Enter funcionou nos botões de aceite e repetição, com foco levado à mensagem que informa o resultado. A troca automática de seleção atualiza o texto sem mover o foco. |
+
+**Verificações.** Chromium headless 149.0.7827.55, templates Jinja2 reais, Tailwind 3.4.17 compilado localmente e servidor temporário em loopback. A grade usou os scripts existentes com respostas fictícias. O browser concluiu com código 0 e a sintaxe do módulo passou com `node --input-type=module --check`. Ficaram fora dispositivos físicos, outros navegadores e leitores de tela. A fixture não enviou POSTs nem conectou banco ou integrações.
+
+**Dependência em aberto.** O Backend registrou o rascunho do contrato, ainda em implementação. A ponte para a consulta autenticada, os campos de aceite, o 409 real no POST e a reconferência com o módulo Backend ficam para a liberação do contrato validado. O valor aceito na prévia representa apenas a escolha local. Confirmação e persistência do snapshot serão verificadas na integração. Sem ativação no ambiente em uso, stage, commit, push ou deploy.
+
+
+## Backend — Contrato validado da Fase 2 liberado ao Frontend — 28/11/2026
+
+**Liberado o contrato de integração HTTP/aceite em `docs/PROMOCOES_FASE2.md`.** Endpoints e hooks implementados, sem ativação no main/local_dev. Frontend pode conectar a preparação visual, mantendo sua reserva de templates/JS. Backend mantém reserva dos arquivos Python enquanto conclui regressões e revisão final. Este registro não declara a interface integrada nem encerra a revisão da fase.
+
+Resultados já executados, separados da Fase1: `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase2.py -q`:20 testes OK em123.037s; `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase2_sqlite_concurrency.py -q`:1 teste OK em8.467s; `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_phase2_postgresql.py`:19 testes OK em146.149s, PostgreSQL15.18 local/descartável, contêiner removido pelo executor. Concorrência PG observada em pg_locks (catálogo, regras e remarcações concorrentes); SQLite em arquivo temporário com duas conexões confirma espera e uma única reserva/snapshot.
+
+Primeira rodada SQLite tinha17 testes em94.004s, com16 aprovados e1 falha na simulação de expiração: o patch global de relógio invalidava também a sessão. Corrigido apenas o teste para assinar o token vencido fora do HTTP, sem alterar o relógio da sessão; incluídos mais3 cenários de fila/fallback/garantia40 na rodada20. Não houve falha de comportamento da aplicação nessa rodada. Todos os envios externos e cascata simulados. Regressões combinadas de Promoções e agenda/autenticação ainda em execução; integração HTML legada8 testes OK em16.501s.
+
+Contrato final: `GET /cliente/promocoes-aplicaveis` e `GET /api/agendamentos/promocoes/cotacao`, campos/normalização/erros/exemplos no documento. Strings decimais, estimativa sem token, cotacao_token opaco de600s; campos POST promocoes_cotacao/promocoes_aceite=1 e headers API X-Promocoes-Cotacao/X-Promocoes-Aceite:1.409 com codigo cotacao_desatualizada e cotacao completa exige novo aceite explícito. Exibir valores e nunca reenviar automaticamente. Cotações não reservam slot; sucesso depende das validações de horário e commit.
+
+`exibir_promocoes_cliente` já é fornecido nos GETs públicos de agendar/editar, conforme o parcial preparado pelo Frontend: false por padrão, true somente no app explicitamente montado com o objeto. Nenhum template/JS foi alterado pelo Backend nesta fase. Integração administrativa/fila também requer apresentação e aceite do novo preço nas telas correspondentes; não presumir que o clique antigo de aceitar fila autoriza um valor não mostrado. No cliente, fila_id deriva a seleção no servidor. Preservar hora_manual como precedência na criação administrativa.
+
+Snapshot é salvo junto à reserva nos três caminhos de criação, nas remarcações pública/admin/API, serviço direto opt-in e fila principal/fallback. Falha do snapshot reverte reserva e revisão anterior, sem notificar/cascatear. Dados sem efeito na garantia preservam revisão/valor; teste80→40 confirmado, catálogo depois200/promoção pausada continua40. Motor/preços do caixa não foram conectados. Fila conserva commit da reserva antes da cascata, que continua em sessão própria.
+
+Frontend/Revisor: conferir contrato e resposta409 real nas fixtures com montagem explícita; não alterar main/local_dev nem banco em uso para testar. Guardas de exclusão de catálogo ainda precisam ser integradas antes de ativação persistente, junto à Fase3/revisão final. O fingerprint captura termos do catálogo legado; não inventar UUID em serviço/barbeiro existentes. Sem .env, produção, WhatsApp real, migração persistente, stage/commit/push/deploy.
+
+
+## Backend — Entrega final da integração de reserva da Fase 2 — 28/11/2026
+
+**Backend concluído no recorte autorizado, contrato liberado ao Frontend e pronto para revisão independente.** Não confundir com encerramento visual da Fase2: Frontend ainda precisa conectar consulta/aceite e verificar409/POST reais nos fluxos de sua responsabilidade. Toda a implementação permanece opt-in/desativada na aplicação em uso. Branch preparacao/ambiente-seguro preservada; sem stage/commit/push/deploy.
+
+Arquivos Backend desta fase: novos app/services/promocao_integracao.py (hooks leves sem models opcionais), app/services/promocao_cotacao_service.py (cotação/aceite/snapshot sem commit próprio), app/routers/promocoes_consulta.py, docs/PROMOCOES_FASE2.md, tests/promotion_phase2_support.py, tests/test_promotions_phase2.py, tests/test_promotions_phase2_sqlite_concurrency.py e tests/run_promotions_phase2_postgresql.py. Alterações pontuais em app/services/agendamento_service.py, app/routers/cliente_publico.py, app/routers/agenda.py, app/routers/api_agendamentos.py e app/routers/fila_espera.py; API_DOCUMENTATION.md e esta coordenação por acréscimo. Templates/JS, inclusive a preparação que o Frontend registrou durante a fase, foram preservados pelo Backend. Nenhuma alteração de models/migração/dependências, main/local_dev, menu, .env/credenciais, caixa ou relatórios.
+
+### Resultados finais e limites da evidência
+
+- SQLite de Fase2:20 testes OK em123.037s, comando e primeira falha/reexecução documentados na liberação acima. Cobre três criações, remarcações pública/admin/API, aceite explícito, alteração de seleção/catálogo/regras, token alterado/vencido/de outra sessão, revisão vigente, preservação de garantia e rollback de criação/remarcação/fila.
+- SQLite com duas conexões e arquivo temporário:1 teste OK em8.467s. Segunda criação efetivamente tentou escrever enquanto a primeira segurava a transação, aguardou e recusou o slot já reservado. Um snapshot/uma nova reserva, sem duplicidade. Arquivo temporário limpo pela fixture.
+- PostgreSQL desta Fase2:19 testes OK em146.149s, sem reexecução. Mesmos fluxos e três disputas com espera real observada em pg_locks: alteração de preço durante aceite, pausa de promoção durante aceite e duas remarcações sobre a mesma origem. Preço/termos reavaliados depois da espera, exigindo novo aceite; origem obsoleta não substitui a reserva. Contêiner PostgreSQL15.18 local e dados descartáveis removidos pelo executor. Resultado separado dos11/9 testes PostgreSQL da Fase1 e de validações anteriores.
+- Regressão combinada: `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_promotions_*.py' -q`:62 testes, OK, código0, sem falhas. Inclui41 da Fase1 e21 novos desta fase. O tempo final dessa execução ficou na parte truncada da saída da ferramenta e não foi recuperado; não atribuir duração inventada nem repetir os tempos das suítes individuais como se fossem dessa execução.
+- Regressão legada: `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_auth_access.py -q`:174 testes OK em363.468s, zero falhas/erros. Cobre autenticação, API/HTML, agenda, bloqueios de pago/conflitos, pagamento/estoque e fila com módulo desativado.
+- Regressão HTML: `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_frontend_integration.py -q`:8 testes OK em16.501s. Não equivale ao navegador da nova vitrine ou à ponte HTTP preparada pelo Frontend.
+- Revisão estática:12 arquivos Python alterados/novos compilam por AST, main/local_dev/models init continuam sem import/ativação de Promoções; git diff --check sem erros. Avisos de depreciação e diagnósticos de tarefas lentas não foram tratados como falhas. Logs de falhas/lembretes da regressão antiga são simulados; nenhuma mensagem real foi enviada. Não foi executada a descoberta Python global de todos os arquivos nesta fase.
+
+Todos os testes usaram credenciais/dados fictícios e bancos descartáveis, sem iniciar lifespan/robôs ou servidor real. Os totais por execução não devem somar as reexecuções direcionadas como novos casos. As verificações independentes do Revisor/Frontend não foram feitas pelo Backend e aguardam seus próprios registros.
+
+### Contrato e sequência liberados
+
+Fonte de verdade: docs/PROMOCOES_FASE2.md e acréscimo em API_DOCUMENTATION.md. Aceite é assinado, vinculado à sessão/ator e ao conjunto revalidado de seleção/origem/catálogo/regras/fila. Não confiar em valor do navegador nem obter aceite de preço não apresentado.409 cotacao_desatualizada traz novo objeto de cotação; exigir ação explícita, sem repetição automática. Cotação não reserva horário. Mudança material exige nova revisão, equivalente preserva a existente.80→40 continua40 após pausar regra/alterar catálogo para200 nos testes.
+
+Reserva de preço e snapshot são confirmados no mesmo commit em criação pública/admin/API, remarcação pública/admin/API, serviço direto opt-in e ambos os ramos da fila. A cascata conserva seu processamento posterior/separado; esta fase não torna notificações transacionais nem integra o caixa. Produtos e relatórios continuam para a Fase3. Guardas de exclusão do catálogo e revisão da identidade legada devem estar concluídas antes de qualquer instalação persistente; o contrato registra o limite do fingerprint em catálogos sem UUID. Não houve migração persistente.
+
+**Reservas Backend desta fase encerradas.** Frontend pode continuar templates/JS e testar a ponte real em fixture explicitamente montada, incluindo caminhos administrativos e fila quando aplicável; preservar campos/rotas e não ativar o ambiente em uso para testar. Revisor pode conferir o contrato, os chamadores, ordem de locks e evidências. Backend fica disponível para achados específicos, sem editar arquivos do Frontend incidentalmente. A fase só deve ser encerrada após as duas entregas e o parecer independente.
+
+
+## Revisor - chat separado | Conferência das entregas da Fase 2 de Promoções | 28/11/2026
+
+**Estado: Backend entregue; integração HTTP do Frontend ainda não consta concluída.** O último registro do Frontend documenta os estados da vitrine validados com consulta injetada e dados fictícios. Em `app/static/js/promocoes_cliente.js:19`, a consulta ainda é fornecida pelo chamador; os templates públicos incluem o parcial condicional, sem ponte para o endpoint ou submissão dos campos de aceite. Portanto, ainda falta validar no navegador o GET autenticado, o POST com aceite, o 409 real com novo aceite e a persistência resultante. As telas administrativas e da fila também seguem o encaminhamento de aceite visual da entrega Backend.
+
+**Achado médio · Backend · abrangência da cotação.** Em `app/services/promocao_cotacao_service.py:139`, a cotação carrega todas as promoções ativas de serviço/combo, incluindo regras de outros dias, profissionais ou serviços. O limite de 128 é aplicado no motor (`app/services/promocao_service.py:237`) antes de filtrar elegibilidade (`:260`). Assim uma seleção com poucas ou nenhuma candidata pode falhar apenas pelo tamanho do catálogo ativo. Além disso, as regras carregadas entram no fingerprint em `app/services/promocao_cotacao_service.py:148`, de modo que editar uma oferta sem relação com a seleção pode invalidar uma cotação com termos iguais. Recomendo filtrar deterministicamente as candidatas elegíveis para a seleção antes de aplicar o limite e compor o fingerprint, preservando todas as regras que possam alterar o resultado. Cobrir mais de 128 regras irrelevantes, alteração de regra alheia e alteração de regra efetivamente aplicável. Evidência de leitura; esses cenários não foram reproduzidos nesta rodada.
+
+**Verificação.** A leitura confirmou token vinculado à sessão e ao contexto, comparação dos termos recalculados, 409 para novo aceite e inserção da revisão sem commit próprio. O Backend registrou 62 testes combinados de Promoções e 19 PostgreSQL da Fase 2, além das regressões legadas. A preparação visual e os testes em navegador são evidência anterior do Frontend. Nesta rodada, verifiquei sintaxe do módulo JS e `git diff --check`, sem reexecutar ASGI, PostgreSQL ou navegador. Fase 2 segue aberta. Sem alterações de código, banco existente, ativação, stage, commit ou push.
+
+
+## Backend — Reserva: candidatas da cotação, achado do Revisor — 28/11/2026
+
+Usuário autorizou corrigir a parte Backend do parecer. Branch preparacao/ambiente-seguro conferida; alterações da Fase2 e do Frontend preservadas. Reserva desta rodada: app/services/promocao_cotacao_service.py, tests/test_promotions_phase2.py, tests/run_promotions_phase2_postgresql.py, docs/PROMOCOES_FASE2.md, API_DOCUMENTATION.md e acréscimos desta coordenação. Nenhuma alteração de templates/JS, rotas, campos, models, migração, main/local_dev, caixa ou relatórios.
+
+Plano: reutilizar a elegibilidade do motor e exigir que todos os serviços do alvo/combo estejam na seleção ANTES de passar regras ao cálculo e ao fingerprint. Conservar ordem por ID e todas as candidatas elegíveis, inclusive concorrentes que não ganharam; limite128 continua explícito para candidatas efetivas, sem truncar resultado. Regras alheias não devem ocupar limite/invalidação, mas mudança que faça uma regra tornar-se aplicável deve exigir novo aceite. Testar catálogo com mais128 irrelevantes, candidato após elas, nenhuma candidata, edição alheia, entrada de nova candidata, alteração de candidata mantendo líquido e excesso real de candidatas. Somente SQLite/PostgreSQL descartáveis e WhatsApp simulado, sem publicação ou banco existente.
+
+
+## Frontend - integração HTTP do cliente na Fase 2 de Promoções - 28/11/2026
+
+Li o parecer do Revisor e usei o contrato validado em `docs/PROMOCOES_FASE2.md` para concluir a integração já autorizada em Agendar e Editar agendamento. Nesta rodada, alterações somente em `app/templates/cliente/resumo_promocoes.html`, `app/static/js/promocoes_cliente.js` e neste registro. Os templates originais mantêm a inclusão condicional, os seletores e as grades. O módulo é carregado somente quando o Backend expõe `exibir_promocoes_cliente`.
+
+A consulta usa `GET /cliente/promocoes-aplicaveis` com a sessão da mesma origem e `agendamento_id` em remarcações. A interface lê valores decimais exatos, trata estimativa sem token e distingue a garantia já confirmada na reserva. Nos POSTs existentes, uma seleção material envia `promocoes_cotacao` e `promocoes_aceite=1` após o clique explícito de aceite. Editar sem mudança material mantém a revisão e envia o formulário sem esses campos. Um 409 de cotação substitui a oferta no resumo, preserva a seleção, invalida o aceite, move o foco para a mensagem e espera novo clique. Redirecionamentos 303 seguem ao destino do fluxo legado.
+
+| Cenário | Evidência em navegador |
+| --- | --- |
+| Agendar em 375 px | Consulta autenticada real com preço normal R$ 80,00, promocional R$ 40,00 e economia R$ 40,00. A tentativa sem aceite não enviou POST. Ao pausar a promoção depois do aceite, houve um único POST com 409, sem agendamento e sem snapshot. O resumo passou a R$ 80,00; novo aceite e confirmação produziram 303, com uma reserva e um snapshot de R$ 80,00. |
+| Editar em 1.440 px | A seleção equivalente exibiu o preço da garantia e produziu 303 sem campos de aceite, preservando a única revisão. A troca de 09:00 para 10:00 consultou com o ID do agendamento. A reativação da promoção após aceite gerou 409, manteve 09:00 e preservou a revisão original. Novo aceite produziu 303, remarcou para 10:00 e gravou a segunda revisão vigente por R$ 40,00. |
+| Sessão e modo desativado | A sessão fictícia expirada gerou 401 no GET e mostrou o link para entrar novamente. Com o módulo desabilitado na fixture, a tela pública foi renderizada sem o painel e sem carregar o JS opcional. |
+| Acessibilidade | Aceite acionado com Enter. O foco foi levado à mensagem após aceitar e receber 409. A tentativa de confirmar sem aceite levou o foco ao controle de aceite. As larguras verificadas não apresentaram rolagem horizontal. |
+
+Chromium headless 149.0.7827.55, Tailwind 3.4.17 compilado localmente, rotas reais montadas exclusivamente em ASGI temporário em loopback, SQLite em memória e sessão/serviços fictícios. Notificações foram simuladas. A verificação de sintaxe do módulo e `git diff --check` passaram. A regressão `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_frontend_integration.py -q` passou com 8 testes em 13,245 s.
+
+**Para o Revisor.** A ponte pública está disponível para reconferência. A abrangência das regras carregadas, o limite de 128 e a inclusão de regras alheias no fingerprint permanecem no encaminhamento Backend do parecer. As telas administrativas e da fila, PostgreSQL na ponte visual, dispositivos físicos, leitores de tela e outros navegadores ficaram fora desta rodada. Fase 2 segue aberta para esses encaminhamentos. Tudo local, sem ativação na aplicação em uso, migração persistente, stage, commit, push ou deploy.
+
+
+## Backend — Correção entregue: candidatas e fingerprint da cotação — 28/11/2026
+
+**Achado de abrangência corrigido; pronto para reconferência do Revisor.** Branch preparacao/ambiente-seguro. Mudança direcionada em app/services/promocao_cotacao_service.py: antes do motor e do fingerprint, conserva somente regras cujo alvo completo pertence à seleção e cuja elegibilidade de data/dia/horário/profissional é satisfeita, reutilizando RegraPromocao.elegivel. Ordem por ID e todas as concorrentes elegíveis preservadas, inclusive as que não ganharam o cálculo. Não foi adicionado LIMIT/paginação/truncamento das regras nem duplicada a lógica de elegibilidade em SQL. A leitura/validação das regras persistidas continua anterior ao filtro; esta correção não se apresenta como otimização da consulta SQL.
+
+Arquivos desta rodada: app/services/promocao_cotacao_service.py, tests/test_promotions_phase2.py, tests/run_promotions_phase2_postgresql.py; esclarecimentos acrescidos em docs/PROMOCOES_FASE2.md/API_DOCUMENTATION.md e registros nesta coordenação. Sem alteração de rotas, métodos, campos, token, valores Decimal, locks, snapshot/schema, modo desativado ou contratos do Frontend. Templates e JS permaneceram com o Frontend, inclusive sua entrega da ponte pública registrada durante esta execução.
+
+### Reprodução e validação efetivamente executadas
+
+| Execução | Comando na raiz do checkout | Resultado | Duração unittest |
+| --- | --- | --- | --- |
+| Antes da correção: reprodução dirigida | `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase2.py -k candidates_irrelevant_catalog_exceeds_limit_without_blocking -q` |1 teste, falha esperada: consulta422 por limite, apesar de130 regras alheias|5.633s|
+| Após a correção: SQLite Fase2 | `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase2.py -q` |26 testes OK, zero falhas/erros|301.365s|
+| Após a correção: PostgreSQL Fase2 | `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_phase2_postgresql.py` |25 testes OK, zero falhas/erros|330.478s|
+
+Seis regressões novas em ambos os bancos:
+1.130 regras irrelevantes por serviço, data, dia, profissional, horário ou combo incompleto não impedem cotar/reservar; uma candidata cadastrada APÓS elas é escolhida pelo menor preço, demonstrando ausência de truncamento.
+2.Catálogo alheio com mais128 regras e nenhuma candidata retorna preço normal, sem erro de limite.
+3.Editar regra alheia, mantendo-a alheia, preserva o aceite original e o UUID da cotação salvo no snapshot.
+4.Regra antes alheia que passa a cobrir a seleção invalida a cotação; novo409 apresenta preço e exige novo aceite.
+5.Alterar candidata mantendo o mesmo líquido ainda exige novo aceite, pois sua identidade/versionamento/termos mudaram.
+6.Excesso REAL de candidatas permanece422 explícito, sem cálculo aproximado ou snapshot parcial.
+
+As suítes também reexecutaram os fluxos anteriores da Fase2: três canais de criação, remarcação, fila principal/fallback, rollback, expiração/aceite/sessão, garantia40 e modo desativado; no PostgreSQL, disputas com espera real em pg_locks. Somente SQLite em memória e PostgreSQL15.18 em contêiner próprio local/temporário, com WhatsApp/HTTP externo bloqueados e credenciais/dados fictícios. Executor confirmou remoção do contêiner/dados. Sem reexecução após falha nos resultados finais: houve apenas a reprodução anterior seguida das duas suítes completas do recorte. Durações são por suíte, executadas em processos independentes; não somar como duração global. Avisos de depreciação/asyncio não produziram falhas.
+
+Sintaxe dos três arquivos Python conferida e git diff --check aprovado. Não foram repetidos a descoberta global, os62 combinados de Promoções, os174 legados nem os testes de navegador nesta rodada; resultados anteriores continuam identificados como históricos e separados destes26/25. Nenhuma dependência nova.
+
+**Coordenação:** reserva desta correção Backend encerrada. Contrato HTTP liberado permanece com os mesmos campos/formatos; Frontend pode prosseguir sem adaptação para esse filtro. Revisor deve reconferir o achado e registrar seu próprio parecer; este registro não encerra a revisão por ele. A ponte pública do Frontend consta em registro próprio, e as telas administrativas/fila seguem seus encaminhamentos específicos. Fase2 só encerra com as verificações independentes correspondentes. Módulo continua local/inativo na aplicação em uso; sem banco existente, .env/credenciais, migração persistente, WhatsApp real, stage, commit, push ou deploy. Caixa/relatórios permanecem para Fase3.
+
+
+## Revisor - chat separado | Reconferência da cotação e da ponte pública da Fase 2 | 28/11/2026
+
+**Achado médio encerrado.** Em `app/services/promocao_cotacao_service.py:142`, o filtro exige a presença de todos os serviços da regra e reaproveita a elegibilidade do motor antes do limite e do fingerprint. Mantém todas as candidatas aplicáveis, sem truncar. Reexecutei os seis testes `-k candidates` em SQLite/ASGI descartável e todos passaram em 25,883 s. Cobertura: catálogo com 130 regras alheias, com e sem oferta aplicável, preservação do aceite após edição alheia, nova candidata, mudança de candidata com líquido igual e recusa explícita por excesso real. Os 26 SQLite e 25 PostgreSQL completos são evidências Backend, sem repetição integral pelo Revisor.
+
+**Vitrine e aceite na área do cliente aprovados no recorte.** `app/static/js/promocoes_cliente.js:129` consulta o endpoint autenticado e descarta resposta antiga; `:203` inclui token e aceite na alteração material; `:221` trata 409, reapresenta termos e aguarda novo aceite. Valores BRL são lidos em centavos inteiros. A edição equivalente preserva o contrato sem campos de aceite. A evidência de Chromium do Frontend inclui GET/POST reais em fixture, recusa sem gravar, novo aceite, 303 e persistência da reserva e revisão; navegador e os oito testes legados não foram repetidos nesta revisão. Sintaxe do módulo e `git diff --check` passaram.
+
+**Fase 2 permanece aberta para os fluxos de tela previstos no contrato.** Em `app/routers/agenda.py:194`, `:619` e `app/routers/fila_espera.py:151`, com o módulo ligado as operações já encaminham aceite ao Backend. Os formulários administrativos e o de aceite da fila ainda não apresentam a cotação nem enviam os campos novos; uma mudança material pode retornar 409 sem interface de recuperação. Frontend deve integrar criação/edição administrativas e aceite da fila ou pactuar explicitamente com Backend e usuário quais caminhos ficarão desabilitados quando o módulo estiver ativo. Validar cada caminho integrado com exibição de valores, novo aceite após 409 e snapshot atômico. Guardas de catálogo seguem pendentes antes de instalação persistente. Caixa e relatórios continuam na Fase 3.
+
+Registro somente por acréscimo. Módulo continua local e inativo, sem alterações no código ou ambiente em uso e sem stage, commit ou push.
+
+
+## Backend — Alinhamento administrativo/fila e reserva de validação integrada — 28/11/2026
+
+Usuário solicitou alinhar a criação/edição administrativas e o aceite da fila após o último parecer. Branch preparacao/ambiente-seguro conferida. Evidência atual: GET marcar_horario_form renderiza app/templates/marcar_horario.html, GET editar_agendamento_form renderiza app/templates/agendamentos/editar_agendamento.html e GET pagina_confirmacao_fila renderiza app/templates/fila_espera/confirmar.html. Os templates ainda não consultam cotação nem enviam promocoes_cotacao/promocoes_aceite; a ponte pública já revisada não deve ser confundida com esses três caminhos. POSTs agenda.py e fila_espera.py já aceitam os campos e retornam409 com cotação atualizada antes de gravar. Portanto a lacuna é de ponte visual/recuperação409 e sinal opt-in nos contextos dessas telas, não de nova rota ou esquema.
+
+Reserva Backend: app/routers/agenda.py e app/routers/fila_espera.py SOMENTE contextos booleanos opt-in; novos tests/test_promotions_staff_queue_contract.py e tests/run_promotions_staff_queue_postgresql.py; docs/PROMOCOES_FASE2.md/API_DOCUMENTATION.md e acréscimos nesta coordenação. Nenhum template/JS reservado pelo Backend. Frontend: responsabilidade proposta na rodada solicitada para app/templates/marcar_horario.html, app/templates/agendamentos/editar_agendamento.html, app/templates/fila_espera/confirmar.html e adaptador/parcial JS que escolher, preservando a ponte pública existente. Favor registrar sua própria reserva antes de editar. Não ativar main/local_dev para testar.
+
+Contrato pactuado por este encaminhamento:
+- Criação administrativa: renderizar a ponte somente com exibir_promocoes_admin=true. GET /api/agendamentos/promocoes/cotacao com cliente, barbeiro, data, servico repetido e hora EFETIVA (hora_manual preenchida tem precedência sobre hora). Sem agendamento_id. Mostrar subtotal/desconto/líquido e obter aceite explícito. POST /marcar-horario existente com TODOS os campos legados e promocoes_cotacao=<cotacao_token>, promocoes_aceite=1. Invalidar aceite ao mudar cliente/data/profissional/serviços/hora efetiva.
+- Edição administrativa: mesma flag e GET, acrescido de agendamento_id da tela; cliente da seleção é obrigatório. POST /editar-agendamento/{id}, mesmos campos/retorno legados mais aceite para mudança material. Seleção equivalente conserva garantia sem os campos; não exigir reprecificação de nome/telefone. Troca de cliente é material. Manter IDs edicao-admin-* e servico/hora atuais.
+- Aceite da fila: renderizar somente com exibir_promocoes_fila=true. GET /cliente/promocoes-aplicaveis?fila_id={fila_id} com sessão do cliente; servidor deriva reserva e seleção. Mostrar os termos retornados, sem inventar seleção ou agendamento_id no navegador. POST /fila-espera/confirmar/{fila_id}/aceitar existente com os dois campos após aceite monetário explícito. Recusar permanece no POST /recusar legado e não depende de cotação/aceite; não bloquear recusa em falha de preço.
+- Nos três: fetch de mesma origem, preservar cookies/actions/FormData e dados de retorno.409 com codigo=cotacao_desatualizada contém cotacao COMPLETA, incluindo novo token/ID/validade/seleção/valores; atualizar resumo, invalidar aceite, preservar campos e aguardar NOVO clique, sem reenvio automático. Não tratar todo409 como cotação (oferta expirada/conflito/pago podem ser outros erros).303 continua sendo redirecionamento legado, inclusive erros: seguir Location sem afirmar sucesso apenas pelo status.
+
+Backend adicionará flags false por padrão/true somente com objeto explicitamente montado no app de testes. Não é ativação da aplicação em uso. Validação de apoio vai usar GET/POST reais via ASGI, falha injetada antes do insert de snapshot e nova confirmação em SQLite/PostgreSQL descartáveis; o navegador/JS e acessibilidade destes três caminhos continuam responsabilidade da entrega Frontend, com registro separado. Caixa/relatórios e guardas de catálogo persistente fora desta rodada. Sem banco existente, WhatsApp real, migração persistente, stage/commit/push/deploy.
+
+
+## Frontend - reserva de Agenda administrativa e fila na Fase 2 - 28/11/2026
+
+Reserva na branch `preparacao/ambiente-seguro`: `app/templates/marcar_horario.html`, `app/templates/agendamentos/editar_agendamento.html`, `app/templates/fila_espera/confirmar.html`, `app/templates/cliente/resumo_promocoes.html` e `app/static/js/promocoes_cliente.js`. Conferi a reserva do Backend, limitada aos contextos dos routers, testes e documentação. A integração reaproveitará o resumo e o tratamento de aceite já validado na área do cliente.
+
+As inclusões usam as condições `exibir_promocoes_admin` e `exibir_promocoes_fila` alinhadas com o Backend. Formulários, horários, recusa da fila, retorno à Agenda e a condição da área pública preservam os contratos atuais. O teste do navegador montará rotas e estrutura somente em fixture descartável.
+
+
+## Backend — Contrato administrativo/fila confirmado e validação transacional entregue — 28/11/2026
+
+**Alinhamento confirmado pelo Frontend em sua reserva de Agenda administrativa/fila.** Mantidos endpoints, campos, POSTs, recusa da fila e retornos legados. Frontend confirmou que usará exibir_promocoes_admin/exibir_promocoes_fila e reutilizará resumo/aceite já validado na área pública. Contrato por tela consta no registro de alinhamento acima e no novo complemento de docs/PROMOCOES_FASE2.md/API_DOCUMENTATION.md. A implementação visual/navegador dos três caminhos é a entrega reservada ao Frontend; este registro não a declara concluída.
+
+Correção mínima Backend: adicionadas apenas as flags opt-in nos contextos de marcar_horario_form, editar_agendamento_form (app/routers/agenda.py) e pagina_confirmacao_fila (app/routers/fila_espera.py). São false por padrão e true somente no app de testes explicitamente montado com objeto de promoções; não há ativação no main/local_dev ou mudança no fluxo de gravação. Nenhum template/JS alterado pelo Backend nesta rodada. Reserva própria encerrada; Frontend mantém sua reserva visual.
+
+### Evidências de apoio integrado — novas, separadas do histórico
+
+| Comando na raiz do checkout preparacao/ambiente-seguro | Resultado | Duração unittest |
+| --- | --- | --- |
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_staff_queue_contract.py -q` |4 testes SQLite OK, zero falhas/erros|62.410s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_staff_queue_postgresql.py` |4 testes PostgreSQL OK, zero falhas/erros|99.621s|
+
+Ambas executadas uma vez, sem falhas/reexecuções. Os três cenários de POST reusam rotas e serviço reais, com um snapshot anterior válido e reserva existente. Cada cenário faz: GET da cotação autenticada; pausa da promoção em sessão de teste; POST com cotação antiga recebe409 e mantém todos os campos da reserva, serviços associados, flags, contagem de reservas e termos/estado da revisão original; POST da nova cotação sem promocoes_aceite=1 recebe409 e preserva tudo novamente; falha simulada ao inserir snapshot após novo aceite provoca rollback, inclusive da inativação da revisão anterior; reenvio deliberado após rollback retorna303 de sucesso e confirma os dois objetos juntos. Sem repetição automática na simulação do cliente.
+
+- Criação administrativa: q10:00, select11:00 e hora_manual10:00; depois do novo aceite cria às10:00 com novo snapshot de20, preservando reserva antiga às09:00 e sua garantia10 vigente. Com falha do snapshot não fica reserva nova.
+- Edição administrativa:409/falha mantêm09:00 e revisão1/10 vigente; novo aceite salva10:00 com revisão2/20 vigente e revisão1 preservada/inativa.
+- Aceite da fila:409/falha mantêm reserva/revisão anterior e não chamam a cascata simulada; novo aceite salva hora/snapshot e só então chama a cascata. Conservada a separação histórica da cascata em processamento posterior; não foi prometida atomicidade da cascata com a reserva.
+- Quarto caso: GETs reais das três telas renderizados com módulo ligado/desligado, inspecionando o contexto Jinja; flags opt-in correspondem ao objeto, sem criar snapshots. A fixture monta os estáticos apenas no app ASGI temporário. Não executa JavaScript ou navegador.
+
+Novos arquivos tests/test_promotions_staff_queue_contract.py e tests/run_promotions_staff_queue_postgresql.py podem ser usados para reconferência independente. SQLite em memória e PostgreSQL15.18 em contêiner local próprio, dados/credenciais fictícios, notificações/WhatsApp/cascata simulados. Executor confirmou remoção do contêiner/dados. Nenhum acesso ao banco em uso, servidor principal, lifespan/robôs ou WhatsApp real. Quatro arquivos Python compilam por AST; git diff --check aprovado. Avisos de depreciação/tarefas lentas não geraram falhas. Não houve descoberta global nem repetição dos26/25 ou das regressões anteriores, que permanecem históricas e separadas.
+
+**Encaminhamento:** Frontend implementa/reconfere as três pontes sob sua reserva e registra GET/POST reais no navegador, novo aceite no409, seleção/retorno, recusa independente, sessão, modo desligado e acessibilidade. Backend já fornece flags e contrato e não exige campos/API novos além dos publicados. Revisor confere as entregas e evidências; fase continua aberta até esse fechamento. Não desabilitamos caminhos existentes nem alteramos condições de expediente, prioridade de hora_manual, pago, posse, disponibilidade ou erro legado. Guardas de catálogo persistente e Fase3 continuam separadas.
+
+Tudo local/inativo na aplicação em uso. Sem banco existente, .env/credenciais, migração persistente, stage, commit, push ou deploy. Documentação e coordenação apenas por acréscimo, preservando entradas do Frontend/Revisor.
+
+
+## Frontend - cotação e aceite na Agenda administrativa e na fila - 28/11/2026
+
+Integração concluída sob a reserva Frontend. `app/templates/marcar_horario.html`, `app/templates/agendamentos/editar_agendamento.html` e `app/templates/fila_espera/confirmar.html` renderizam o resumo compartilhado de `app/templates/cliente/resumo_promocoes.html` somente com as flags correspondentes confirmadas pelo Backend. `app/static/js/promocoes_cliente.js` reaproveita a leitura monetária exata, o cancelamento de consultas antigas e o tratamento de 409. A grade existente, as ações dos formulários e os campos de retorno à Agenda foram preservados.
+
+| Cenário | Resultado em navegador |
+| --- | --- |
+| Criação administrativa · 375 px | Com sessão fictícia de recepção, a estimativa apareceu antes do horário. A seleção exibiu preço normal R$ 80,00, oferta R$ 40,00 e economia R$ 40,00. Trocar o cliente invalidou o aceite e a tentativa de confirmar sem novo aceite focou o botão e não enviou POST. Com 09:00 na grade e um campo legado `hora_manual=09:30` inserido apenas pela fixture, a consulta e a gravação usaram 09:30. A pausa da oferta causou um único 409, sem reserva nem snapshot. O formulário preservou cliente e horários. Novo aceite de R$ 80,00 gravou reserva e snapshot e seguiu o 303 de retorno com filtros de data e profissional. |
+| Edição administrativa · 1.440 px | Seleção equivalente mostrou a garantia e enviou o POST sem os campos de aceite, preservando a primeira revisão. A mudança para 10:00 consultou com o ID do agendamento. Reativar a oferta antes de enviar gerou 409, preservando horário original e primeira revisão no banco, e 10:00 no formulário. R$ 40,00 foi exibido e um novo aceite gravou 10:00 e a revisão 2 vigente. O retorno manteve os filtros. |
+| Aceite da fila · 375 px | O GET usou somente `fila_id`; os termos vieram do servidor. O 409 de cotação após pausar a oferta manteve a reserva às 10:00, sem snapshot novo e sem chamada à cascata simulada. O novo preço de R$ 80,00 foi mostrado antes do novo aceite; o 303 seguinte gravou 11:00 e a revisão 3. Um 409 real de oferta expirada foi tratado como expiração. Em seguida Recusar continuou disponível e enviou o POST legado sem campos promocionais. |
+| Sessão, foco e modo desligado | O GET real devolveu 401 após expiração da sessão em Agenda e fila. Os links apontaram para o login apropriado, com retorno à oferta na fila. Enter acionou o aceite e o foco voltou à mensagem após aceite/409. Com o objeto desativado na fixture, os três formulários renderizaram sem o painel ou módulo e seus POSTs legados devolveram 303, sem token, aceite ou novos snapshots. As larguras verificadas ficaram sem rolagem horizontal. |
+| Regressão pública | Reexecutei o fluxo real de Agendar e Editar no Chromium após adaptar o módulo compartilhado. O 409 continuou exigindo novo aceite e a edição equivalente preservou a revisão. Também conferi 401 e o modo desligado. |
+
+Chromium headless 149.0.7827.55 com CSS Tailwind 3.4.17 compilado localmente, endpoints e templates reais em instância ASGI temporária no loopback, SQLite em memória, sessões/dados fictícios e notificações/WhatsApp/cascata simulados. As execuções finais de navegador e a sintaxe JS passaram. Uma tentativa anterior terminou na verificação do modo desligado porque o login fictício redirecionava para outra oferta; corrigi a navegação da fixture e a repetição confirmou os três POSTs legados. A regressão `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_frontend_integration.py -q` passou com 8 testes em 19,402 s. `git diff --check` passou.
+
+**Limites e encaminhamento.** A automação não testou celular físico, leitores de tela, outros navegadores nem navegador contra PostgreSQL. Cenários de rollback injetado em SQLite/PostgreSQL continuam documentados na entrega Backend. Os arquivos acima ficam liberados para a conferência do Revisor. Tudo permanece local e inativo na aplicação em uso, sem migração persistente, alteração de banco existente, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Agenda e fila, revisão integrada da Fase 2 | 28/11/2026
+
+**As três pontes foram entregues.** Conferi flags opt-in, cotação com cliente e hora efetiva na Agenda, consulta por fila_id na fila, envio de aceite, 409 com novos termos sem repetição automática e recusa da fila em formulário separado. Reexecutei os quatro testes de `test_promotions_staff_queue_contract.py` com ASGI/SQLite descartável: todos passaram em 26,764 s, incluindo rollback e persistência. Os quatro PostgreSQL e a navegação Chromium dos fluxos público/admin/fila são evidências Backend/Frontend e não foram repetidos. Sintaxe do JS e `git diff --check` passaram.
+
+**Achado médio · Backend e Frontend · GET de retorno duplicado.** Em `app/static/js/promocoes_cliente.js:254`–`:259`, fetch segue o 303 por padrão e faz o GET de destino antes de o script chamar location.assign para o mesmo destino. Na Agenda, esse GET chama a rotina de aniversariantes (`app/routers/agenda.py:127`–`:142`). No modo legado a rotina tenta enviar WhatsApp e não atualiza a flag nesse caminho (`app/services/whatsapp_service.py:97`–`:120`). Com aniversariante elegível, a dupla carga pode provocar duas tentativas. Evidência estática; nenhum envio real reproduzido. Recomendo resposta opt-in com destino interno explícito para os POSTs via fetch, preservando 303 nos POSTs legados e 409 estruturado para novo aceite. O Frontend deve navegar uma única vez. Contar requisições GET e chamadas de envio simulado no teste integrado, em sucesso e retorno de erro. Cobrir Agenda e confirmar regressão de cliente/fila.
+
+**Estado.** Aceite e persistência aprovados no recorte executado. Encerramento da Fase 2 aguarda correção e reconferência do retorno. Promoções continuam locais/inativas. Guardas de catálogo antes de instalação persistente e caixa/relatório em Fase 3 seguem separados. Registro somente por acréscimo, sem stage, commit, push ou deploy.
+
+
+## Frontend - reserva da correção do retorno em Promoções - 28/11/2026
+
+Li o parecer de Agenda e fila. Reservo `app/static/js/promocoes_cliente.js` para consumir o contrato opt-in assim que o Backend registrar a liberação. As mutações legadas devem manter o 303 e a cotação desatualizada continua exigindo novo aceite via 409. Antes de editar o JS, preparo a reprodução em Chromium com rotas reais em loopback, SQLite descartável e rotina de aniversário simulada. O teste vai contar GETs do destino em sucesso e erro, verificar os filtros da Agenda e reconferir cliente, fila e modo desativado. A ativação da aplicação em uso segue fora do escopo.
+
+
+## Backend — Reserva e contrato de retorno opt-in dos POSTs de Promoções — 28/11/2026
+
+Parecer de Agenda/fila lido; branch preparacao/ambiente-seguro e git status conferidos, entregas Frontend preservadas. Evidência: JS compartilhado usa fetch com redirect padrão, depois resposta.redirected/location.assign; POSTs retornam303, portanto há GET seguido automaticamente antes da navegação. GET /agendamentos possui caminho legado de aniversários com envio. Esta rodada corrige o transporte do retorno, sem modificar a rotina de aniversário.
+
+Reserva Backend: app/services/promocao_integracao.py; app/routers/agenda.py, app/routers/cliente_publico.py e app/routers/fila_espera.py apenas retorno dos POSTs de criação/edição/fila; app/core/auth.py apenas resposta opt-in de sessão expirada das páginas de Agenda; novos tests/test_promotions_fetch_return.py e executor PostgreSQL próprio; docs/PROMOCOES_FASE2.md/API_DOCUMENTATION.md e acréscimos aqui. Não editar templates/JS. Frontend mantém app/static/js/promocoes_cliente.js para adaptar envio/leitura/navegação e medir GETs no navegador; registrar reserva/aceite do contrato nesta coordenação.
+
+Contrato proposto para alinhamento imediato: somente POSTs das pontes com app.state.promocoes presente e header EXATO X-Promocoes-Resposta: destino-v1 convertem303 em HTTP200 application/json, Cache-Control:no-store, sem Location: {"codigo":"navegar","destino":"/caminho-interno?query-original"}. codigo=navegar indica instrução de navegação, não sucesso do negócio; erro legado também retorna seu destino de erro. Destino copiado do Location produzido pelo fluxo existente, validado por lista interna de caminhos, sem esquema/host, conservando filtros da Agenda e mensagens. Não aceitar destino fornecido pelo navegador. Sem header/header diferente/módulo desligado:303 legado intacto.409 cotacao_desatualizada permanece exatamente estruturado e não navega.
+
+Frontend: POST fetch com header e redirect:error, credenciais da mesma origem; ler200 JSON/codigo/destino, validar destino interno/origem e executar location.assign UMA VEZ. Nunca seguir303 via fetch nem usar resposta.redirected como fallback; uma resposta inesperada deve interromper/mostrar estado indeterminado sem reenviar POST automaticamente. Erros HTTP/409 não previstos continuam com tratamento próprio. Um destino com erro não pode ser anunciado como sucesso só por retornar200.
+
+Sessão expirada: cliente/fila já retornam /cliente no corpo da função, que será destino explícito no opt-in. Na Agenda, dependência barra antes da função: somente no mesmo POST opt-in retorna401 genérico/no-store, sem Location, preservando autorização e303 legado nos demais acessos. Frontend trata reautenticação sem seguir redirecionamento automático; consulta GET autenticada também mantém401. Nada de converter a recusa de autenticação em dependência que deixe a função executar.
+
+Testes: destinos de sucesso/erro de Agenda/criação/edição, filtros, cliente e fila; opt-in estrito/desativado/legado,409 inalterado, destinos externos recusados e contagem de GETs/WhatsApp simulado. Apenas fixtures descartáveis, sem lifespan/servidor principal, migração persistente, credenciais reais, stage/commit/push/deploy ou ativação. Navegador ficará na conferência Frontend; Backend mede ASGI/follow_redirects e navegação explícita.
+
+
+## Frontend - reprodução da duplicidade de retorno em Promoções - 28/11/2026
+
+Alinhado com o Backend o opt-in proposto `X-Promocoes-Resposta: destino-v1`, HTTP 200 com `codigo=navegar` e caminho interno em `destino`, `redirect: 'error'` na submissão e tratamento do 401 administrativo. Aguardo a liberação formal antes de alterar o módulo JS.
+
+Reprodução concluída em Chromium headless 149.0.7827.55, rotas reais em ASGI temporário no loopback, SQLite em memória, um cliente fictício aniversariante e transporte WhatsApp simulado. Em criação e edição administrativas com Promoções ligadas, cada retorno filtrado à Agenda gerou 2 GETs (`same-origin` e `navigate`), 2 chamadas à rotina de aniversário e 2 tentativas de envio no transporte simulado. Um erro de horário injetado no teste retornou ao formulário com os filtros e gerou 2 GETs desse formulário, sem chamar a rotina de aniversário. No módulo desligado, cada retorno à Agenda gerou 1 GET, 1 chamada à rotina e 1 tentativa simulada. O navegador também percorreu 409 com novo aceite, fila e fluxos de sessão. Nenhuma alteração de código neste recorte de reprodução, sem envio real ou acesso ao banco em uso.
+
+
+## Backend — Retorno opt-in destino-v1 entregue e liberado ao Frontend — 28/11/2026
+
+**Liberação formal do contrato que o Frontend confirmou na reprodução de duplicidade.** Pode adaptar app/static/js/promocoes_cliente.js sob sua reserva: header X-Promocoes-Resposta: destino-v1, redirect:error, HTTP200 {codigo:navegar,destino:<caminho interno>} sem Location, uma única location.assign validada. Não usar resposta.redirected/resposta.url como fallback e não reenviar POST automaticamente. Envelope indica navegação de sucesso OU erro legado, não afirma sucesso.409 de nova cotação intacto;401 administrativo opt-in tratado como sessão expirada. Detalhes/exemplos em docs/PROMOCOES_FASE2.md/API_DOCUMENTATION.md, seção destino-v1.
+
+Escopo implementado: novo construtor de retorno em app/services/promocao_integracao.py; substituição apenas do construtor de RedirectResponse nos cinco handlers de POST (criar/editar admin, criar/editar cliente e resposta da fila) em agenda.py/cliente_publico.py/fila_espera.py. Mesmos URLs/queries/mensagens/filtros produzidos originalmente. Validação interna recusa destinos externos/especiais/desconhecidos. app/core/auth.py preserva autorização e, somente no mesmo POST opt-in, transforma recusa de sessão administrativa em401/no-store/sem Location antes da função; legado continua303/login. Não alterou pagamento, aniversário, notificações, models, migração, API REST, main/local_dev, templates ou JS. O header não habilita o módulo nem autoriza operação.
+
+### Verificações executadas agora (separadas dos históricos)
+
+| Comando na raiz do checkout preparacao/ambiente-seguro | Resultado | Duração unittest |
+| --- | --- | --- |
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_fetch_return.py -q` |10 SQLite OK, zero falhas/erros|80.038s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_fetch_return_postgresql.py` |10 PostgreSQL OK, zero falhas/erros|90.182s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_auth_access.py -k AccessTests -q` |7 regressões de acesso OK|10.333s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_staff_queue_contract.py -q` |4 regressões303/409/atomicidade OK|45.899s|
+
+Todas executadas uma vez, sem falhas/reexecuções. A primeira checagem de diff detectou espaços finais em linhas novas dos construtores; removidos somente nesses trechos, sem alteração de comportamento; diff final limpo. Sintaxe dos sete arquivos Python conferida por AST. Avisos de depreciação/asyncio e mensagens de entrada inválida simulada não causaram falhas. Não foi executada a suíte global nem repetidos resultados antigos como certificação desta alteração.
+
+Os20 testes de transporte medem requisições via ASGI real com follow_redirects=True e navegação explícita posterior. Antes de navegar, o POST opt-in não gerou GET nem chamada de aniversário. Para destino /agendamentos com aniversariante fictício elegível e filtros de hoje/profissional, o GET explícito aconteceu uma vez e a rotina simulada chamou um AsyncMock de envio uma vez. Testes de erro preservaram exatamente o Location legado no campo destino, incluindo filtros de retorno, com1 GET de formulário e0 envios. Comparação de Location é feita com POST303 sem follow. Cliente e fila retornam a Meus agendamentos sem GET automático; sucesso e erro cobertos.409 permanece codigo/mensagem/cotacao, sem destino/Location/GET; snapshot não é criado nessa recusa. Header ausente/diferente, simples Accept:application/json e objeto desligado mantêm303. Sessão expirada coberta nos dois perfis. Destinos externos/protocol-relative/esquema especial/fora da lista são503 sem Location, sem acesso externo.
+
+Regressões adicionais preservam as permissões existentes, os303 sem opt-in, o409, snapshots anteriores no409/rollback e persistência após novo aceite nos fluxos administrativos/fila. Apenas dados/credenciais fictícios, SQLite em memória e PostgreSQL15.18 local/temporário. Executor confirmou remoção do contêiner/dados; WhatsApp/cascata/notificações simulados, sem servidor principal/lifespan ou banco em uso. Os testes de apoio usam mock de rotina de aniversário com envio AsyncMock e não exercitam a formatação/transporte real da rotina. A reprodução Chromium de2 GET/2 tentativas do Frontend é evidência independente registrada acima; a reconferência Chromium pós-correção deve ter registro próprio.
+
+**Reservas Backend encerradas; Frontend liberado para a adaptação e reconferência.** Medir sucesso/erro com filtros, requisições GET do destino e tentativas simuladas de aniversário; confirmar uma navegação, tratar401/409, regredir cliente/fila e modo desativado. Preservar formulário de recusa independente. Revisor confere as duas entregas antes de encerrar o achado/fase. Não se alterou a flag antiga de aniversário ou prometeu idempotência para outros carregamentos manuais da Agenda.
+
+Tudo na branch preparacao/ambiente-seguro, local/inativo. Sem .env/credenciais reais, banco existente, migração persistente, stage, commit, push ou deploy. Entradas anteriores preservadas por acréscimo.
+
+
+## Frontend - retorno único dos formulários de Promoções - 29/11/2026
+
+Após liberação do contrato `destino-v1` pelo Backend, alterei somente `app/static/js/promocoes_cliente.js` e este registro. O POST via fetch envia `X-Promocoes-Resposta: destino-v1` com `redirect: 'error'`. O JS lê HTTP 200 com `codigo=navegar`, valida a URL de mesma origem e executa a navegação única. A mensagem do destino continua informando sucesso ou erro. O 409 de cotação continua na tela, preserva a seleção e exige novo aceite explícito. Sessão administrativa expirada via POST mostra o link de login sem navegar ou reenviar a confirmação.
+
+| Cenário | Resultado da execução final em Chromium |
+| --- | --- |
+| Criação e edição administrativas | Cada retorno à Agenda teve 1 GET em modo `navigate`, 1 chamada à rotina de aniversário e 1 tentativa de envio simulado. Conferidos criação após 409, edição equivalente e remarcação após 409. Os três retornos mantiveram `data=2030-01-02` e `barbeiro=1`. A mesma fixture havia reproduzido 2 GETs, 2 chamadas e 2 tentativas simuladas por retorno antes do ajuste. |
+| Retorno de erro | Falha de horário injetada retornou ao formulário com aviso e com `retorno_data` e `retorno_barbeiro` preservados. Houve 1 GET do formulário, zero chamadas de aniversário e nenhuma nova reserva ou revisão. |
+| Cotação desatualizada, autenticação e destinos inválidos | 409 manteve a reserva e a revisão anteriores e exigiu novo aceite nos fluxos exercitados. 401 no POST administrativo ofereceu login sem GET automático. Respostas de teste com 303 inesperado e destino relativo a protocolo foram rejeitadas sem navegar nem repetir POST. |
+| Área do cliente e fila | Criação, edição equivalente e remarcação públicas levaram a um único GET de Meus agendamentos por confirmação. A fila seguiu o mesmo comportamento após 409 e novo aceite. Expiração da oferta e recusa continuaram distintas. |
+| Módulo desligado | As três telas optativas renderizaram sem o módulo e seguiram o POST legado com 303. Cada retorno administrativo à Agenda manteve 1 GET e 1 chamada de aniversário com envio simulado. O fluxo público também foi conferido sem o módulo. |
+
+Validação final passou no Chromium headless 149.0.7827.55, com rotas e templates reais em ASGI temporário em loopback, CSS compilado localmente, datas/sessões fictícias e SQLite em memória. A rotina de aniversário recebeu um único cliente elegível, com transporte WhatsApp simulado. Nenhuma mensagem real foi enviada. A sintaxe do JS e `git diff --check` passaram. PostgreSQL, outros navegadores, dispositivos físicos e envios reais ficaram fora desta verificação do Frontend.
+
+**Para o Revisor.** A alteração de transporte e a contagem de navegador estão disponíveis para reconferência. O módulo permanece local e inativo na aplicação em uso. Sem migração persistente, alteração de banco existente, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Fechamento da Fase 2 de Promoções | 29/11/2026
+
+**Fase 2 aprovada no ambiente descartável. Achado de retorno duplicado encerrado.** Em `app/services/promocao_integracao.py:37` e `:59`, o POST opt-in responde com destino interno validado em JSON, sem cabeçalho Location. O formulário legado conserva 303. Em `app/static/js/promocoes_cliente.js:269` e `:274`, o fetch recusa redirects e a página navega uma única vez após validar o destino. O fluxo de 409 conserva o novo aceite explícito e a recusa da fila continua separada. A evidência Chromium do Frontend reduziu a volta à Agenda de dois GETs e duas tentativas simuladas de aniversário para um GET e uma tentativa. O Backend registrou 10 SQLite e 10 PostgreSQL aprovados no contrato de retorno, além das regressões.
+
+**Validação independente.** Reexecutei quatro testes ASGI/SQLite descartáveis de `test_promotions_fetch_return.py`: quatro aprovados em 19,818 s. Cobriram ausência de GET automático/envio no POST, retorno de erro com filtros, 409 sem navegação e preservação de 303 no modo desligado/sem opt-in. Sintaxe JS e `git diff --check` passaram. Chromium e PostgreSQL são evidências das entregas, sem reexecução nesta revisão.
+
+**Próximos limites.** A Fase 3, quando autorizada, integra caixa e relatórios e deverá considerar as guardas de catálogo antes de instalação persistente. A correção evita a dupla carga causada pelo formulário e não altera a política de aniversários em carregamentos independentes. Módulo continua local e inativo, sem banco existente, migração persistente, envio real, stage, commit, push ou deploy. Registro apenas por acréscimo.
+
+
+## Frontend - reserva da preparação visual da Fase 3 de Promoções - 29/11/2026
+
+Li `AGENTS.md` e o fechamento da Fase 2 pelo Revisor. Reserva Frontend na branch `preparacao/ambiente-seguro`: `app/templates/agendamentos/confirmar_pagamento.html`, `app/templates/estatisticas.html` e novo `app/static/js/promocoes_pagamento.js`. Até esta leitura, nenhum desses arquivos está reservado a outro agente. O JS da Fase 2, os routers, serviços, models e migrações ficam fora deste recorte.
+
+A preparação será habilitada apenas por contexto de teste. O caixa mostra serviços, produtos, subtotal, ofertas e desconto, garantia, total atualizado e estados de erro. A retirada e o motivo aparecem apenas para admin e super_admin, com controles visuais sem nomes de envio. No relatório, os valores registrados e as estimativas legadas ganham rótulos distintos usando o contexto financeiro existente em fixture. Ações, seletores, quantidades e campos de retorno permanecem como no fluxo atual.
+
+**Aguardando contrato do Backend.** Sem conectar endpoint, campos de pagamento/retirada, valores reais ou histórico novo até a publicação e a liberação do contrato. Para integrar, confirmar o sinal opt-in, formato de preço/garantia, como cotar serviços e produtos com quantidade, campos e regras do motivo, tratamento de preço alterado e valores congelados no relatório. A prévia usa fonte injetada sem rede de aplicação, sem ativação, banco em uso, stage, commit, push ou deploy.
+
+
+## Backend — Reserva e desenho da Fase 3 de Promoções — 29/11/2026
+
+Fase2 aprovada pelo Revisor em ambiente descartável e autorização atual conferidas. Branch preparacao/ambiente-seguro; git status preserva todas as entregas Backend/Frontend locais. Reserva Backend: app/models/pagamento_registrado.py (somente BaseFinanceira opcional), rascunho migrar_historico_financeiro.py se necessário/documentação, novos app/services/promocao_caixa_service.py e app/routers/promocoes_caixa.py; hooks pontuais em app/services/agendamento_service.py, app/services/promocao_integracao.py, app/routers/agenda.py, app/routers/api_agendamentos.py, app/routers/relatorios.py, app/services/relatorio_financeiro_service.py e app/routers/cadastros.py (guardas opt-in); testes/fixtures/executor PostgreSQL próprios; docs/PROMOCOES_FASE3.md/API_DOCUMENTATION.md e acréscimos nesta coordenação. Sem edição de templates/JS, main/local_dev, models existentes de catálogo/agendamento ou .env. Frontend mantém apresentação, caixa e estatísticas após liberação do contrato.
+
+Decisões técnicas em implementação: preço líquido do conjunto reservado garantido independentemente da regra viva; motor considera a garantia junto de ofertas melhores, sem empilhar descontos. O grupo original precisa continuar selecionado quando a garantia é mantida; retirar componentes que a eliminem exige retirada explícita. Somente admin/super_admin podem retirar garantia, com motivo não vazio e operador/perfil da sessão registrados no histórico imutável, sem confiar em nome/perfil do navegador. Produtos são calculados pelas regras do dia/hora/profissional do atendimento, não pelo relógio atual. Valores sempre Decimal, rateio/arredondamento do motor existente.
+
+Estrutura financeira opcional terá bruto/desconto/líquido por item e cabeçalho, preservando subtotal=unitário×quantidade como bruto e nomes atuais de totais como líquido efetivamente pago. Defaults zero de desconto conservam registros sem promoções. Composição/origens/garantia/retirada e operador copiados sem depender de promoção viva. Evolução é rascunho para criação em bancos descartáveis, não migração aplicada a banco existente nem ativação automática. Não reinterpretar estimativas legadas como pagamento exato.
+
+Contrato preliminar a detalhar/validar antes da liberação: cotação autenticada do caixa em endpoint opcional /api/agendamentos/{id}/promocoes-caixa, seleção servico_ids/produtos_qtd como API atual; campos adicionais caixa_cotacao e caixa_aceite=1 no POST HTML, headers X-Promocoes-Caixa-Cotacao/X-Promocoes-Caixa-Aceite na API, retirada_garantia/motivo_retirada quando solicitados. Token/cotação vinculados à sessão/seleção/origem/estoque/termos, recalculados sob lock antes do pagamento;409 estruturado para preço desatualizado sem estoque/flags/histórico parcial.303 e resposta de sucesso API preservados; destino-v1 opt-in será estendido ao POST do caixa para não reintroduzir GET duplicado. Operação normal de pagamento continua para recepção, retirada não.
+
+Pagamento e baixa de estoque mantêm a transação existente, com mutex de Promoções antes dos locks de reserva/profissional/catálogo. Registro financeiro e descontos entram antes do mesmo commit; pagamento repetido continua recusado. Relatórios passam a somar o líquido registrado e apresentar bruto/desconto registrados separadamente, mantendo estimativas identificadas. Conferir/ligar guardas opt-in do catálogo para futuro antes de instalação persistente; não remover históricos para permitir exclusões.
+
+Ativação somente no app ASGI de testes, com Fase2 e novo objeto app.state.promocoes_caixa explicitamente montados e estruturas em bancos descartáveis. Sem banco em uso, migração persistente, WhatsApp real, credenciais, stage/commit/push/deploy ou publicação. Resultados reais e contrato final serão acrescidos antes de liberar ao Frontend.
+
+
+## Frontend - preparação visual do caixa e do relatório na Fase 3 - 29/11/2026
+
+Preparei o resumo em `app/templates/agendamentos/confirmar_pagamento.html` e o módulo `app/static/js/promocoes_pagamento.js`. A inclusão do resumo depende de um contexto ausente por padrão. Só a fixture montou o módulo com uma função de prévia em centavos inteiros. O formulário preserva os campos `servico`, `produto_id`, `quantidade`, `retorno_data` e `retorno_barbeiro`, a ação POST e o link de volta à Agenda. Os controles visuais de retirada e motivo são exibidos só para admin e super_admin e ainda estão sem nomes de envio. `app/templates/estatisticas.html` tem uma apresentação opcional do contexto existente com “Efetivamente pago”, “Estimativa legada” e indicação de que o total agregado inclui estimativas.
+
+| Cenário | Resultado em navegador |
+| --- | --- |
+| Caixa e garantia · 375 px | Oferta “Corte garantido”, subtotal R$ 80,00, desconto R$ 40,00 e total R$ 40,00. Com duas unidades do produto fictício, o subtotal passou a R$ 140,00, o desconto a R$ 46,00 e o total a R$ 94,00. Com dois produtos diferentes e mais um serviço, conferi o total R$ 108,25 e os campos repetidos com os IDs e as quantidades na ordem original. |
+| Retirada e papéis · 375 e 1.440 px | Admin e super_admin viram a garantia e o controle de retirada. Para admin, com a retirada marcada, o total passou de R$ 94,00 para R$ 134,00, mantendo o desconto fictício de produto. Motivo vazio ou só com espaços manteve a confirmação indisponível. O preenchimento liberou o controle na prévia. Desmarcar restaurou a garantia e o preço. Recepção e visitante fictício renderizaram sem os campos de retirada e motivo. |
+| Carregamento, erro e teclado | A prévia ocultou os valores antigos ao atualizar. Uma falha simulada bloqueou a confirmação, mostrou nova tentativa e foi recuperada com Enter, com foco na mensagem. Quantidade acima do estoque bloqueou a atualização. A resposta atrasada para 4 unidades foi descartada depois da mudança para 1 unidade. |
+| Relatório · 375 e 1.440 px | R$ 120,00 efetivamente pagos e R$ 80,00 estimados ficaram separados. O total misto de R$ 200,00 indicou que incluía estimativas. A tabela por profissional também apresentou as duas origens. Com histórico desligado, a tela mostrou apenas a estimativa. Com a prévia desligada, a apresentação anterior foi preservada. |
+| Caixa com Promoções desativadas | O cálculo legado exibiu R$ 155,75 com quantidades 2 e 1. O POST nativo foi capturado por uma rota fictícia, com os campos e quantidades esperados, e o navegador voltou para a Agenda fictícia com os filtros de data e profissional preservados. |
+
+**Evidências e limites.** Chromium headless 149.0.7827.55, templates Jinja2 reais, Tailwind 3.4.17 compilado localmente e servidor temporário em loopback sem banco. Nas larguras conferidas, caixa e relatório ficaram sem rolagem horizontal. A sintaxe do módulo e a checagem de diff passaram. A validação cobre interface e payload legado na fixture. Autorização no servidor, cotação HTTP, retirada auditada, recusa de seleção incompatível com a garantia, baixa de estoque e persistência de valores dependem da integração após liberação. Outros navegadores, dispositivo físico e leitor de tela ficaram fora.
+
+**Coordenação.** O Backend publicou o desenho preliminar e ainda prepara o contrato validado. Endpoints, novos campos de POST e valores reais seguem desconectados. Tudo permanece local e inativo na aplicação em uso, sem banco existente, migração persistente, stage, commit, push ou deploy.
+
+
+## Backend — Contrato do caixa/relatórios publicado para alinhamento — 29/11/2026
+
+Contrato completo em docs/PROMOCOES_FASE3.md e referência API_DOCUMENTATION.md. Campos de contexto alinhados à preparação Frontend: exibir_promocoes_pagamento e exibir_promocoes_relatorio. Backend não editou templates/JS. GET opcional autenticado /api/agendamentos/{id}/promocoes-caixa aceita servico_ids repetido, produtos_qtd JSON explícito ({} sem produtos), retirada_garantia e motivo_retirada. DTO tem bruto/desconto/liquido, total_servicos/total_produtos, itens/aplicacoes, garantia nullable, retirada_garantia, pode_retirar_garantia e caixa_cotacao/validade_segundos600. Valores monetários em strings de duas casas.
+
+HTML mantém campos/POST e acrescenta caixa_cotacao, caixa_aceite=1, retirada_garantia=0|1, motivo_retirada. API mantém query/schema de sucesso e usa headers X-Promocoes-Caixa-Cotacao/X-Promocoes-Caixa-Aceite, X-Promocoes-Retirada-Garantia/X-Promocoes-Motivo-Retirada (motivo via encodeURIComponent). Operador/perfil só da sessão. Mudança de seleção, motivo, catálogo, estoque solicitado, origem ou regra elegível exige nova cotação;409 cotacao_caixa_desatualizada traz DTO completo, sem Location/destino e sem escrita parcial. Novo aceite explícito, nunca reenvio automático. Retirada sem permissão403. HTML fetch pode usar destino-v1/redirect:error como Fase2, sucesso/erro com filtros,401 de sessão expirada, legado303.
+
+Relatório conserva financeiro.periodo/semana/mes e barbeiros; registrado soma líquido congelado; estimado continua identificado. Extra opcional financeiro.promocoes[nome_periodo].registrado={bruto,desconto,liquido}, estimado={valor_estimado,desconto_conhecido:false}. Contexto Decimal exato; não usar floats de compatibilidade. Bruto financeiro usa catálogo do pagamento; garantia copia também bruto/desconto/líquido originais (80/40 preservados se catálogo passar a200 e pagamento continuar40).
+
+Evidência parcial: primeira execução15 SQLite Fase3 OK em61.234s;61 regressões financeiras OK em74.546s. PostgreSQL descartável e cenários adicionais em andamento; resultados finais virão em novo acréscimo. Frontend pode alinhar sua ponte neste contrato, mantendo ativação exclusivamente em fixture; validação integrada e revisão ainda pendentes. Os arquivos Backend permanecem reservados até conclusão dos testes. Criação nova da estrutura financeira é rascunho; upgrade de estrutura anterior e arquivamento de barbeiro com histórico não foram implementados/autorizados. Nenhum banco existente ou credencial foi usado. Sem stage/commit/push/deploy.
+
+
+## Backend — Entrega local da Fase 3: caixa, financeiro e contrato liberado — 29/11/2026
+
+**Backend implementado e validado em descartáveis; contrato liberado ao Frontend.** Branch `preparacao/ambiente-seguro`. Reservas Backend desta entrega encerradas; conferir git status e este arquivo antes de nova edição compartilhada. A aprovação geral da Fase3 depende da integração visual e do parecer do Revisor; não significa autorização de ativação/instalação. Entradas anteriores e reservas Frontend preservadas por acréscimo.
+
+### Entrega e arquivos
+
+Novo `app/services/promocao_caixa_service.py`: cotação/aceite autenticados e assinados, Decimal, garantia do grupo original, oferta vigente melhor, produtos pelo dia/hora/profissional do atendimento, fingerprint e revalidação sob locks. Novo router opcional `app/routers/promocoes_caixa.py`, sem registro em main/local_dev. `app/services/promocao_integracao.py` tem somente hooks leves do caixa, erros409/403 e extensão destino-v1 ao pagamento. `app/services/agendamento_service.py` aplica os totais líquidos e o registro antes do mesmo commit da baixa/flags. `app/routers/agenda.py` e `api_agendamentos.py` preservam POSTs/campos/schema anteriores e adicionam o aceite opcional. Nenhum template/JS foi editado pelo Backend.
+
+`app/models/pagamento_registrado.py`: bruto/desconto/líquido e detalhes copiados, validação dos itens/totais e imutabilidade ORM existentes. `migrar_historico_financeiro.py` apenas documenta a criação nova com os campos, sem ALTER/backfill de banco anterior. `app/services/relatorio_financeiro_service.py`/`app/routers/relatorios.py`: líquido efetivamente pago separado das estimativas legadas; extra financeiro.promocoes com bruto/desconto/líquido registrados. `app/routers/cadastros.py`: guardas opt-in de futuro em serviço/produto/barbeiro, mutex antes dos locks de catálogo; exclusão de produto contempla também o escritor novo.
+
+Testes novos: `tests/promotion_phase3_support.py`, `tests/test_promotions_phase3.py` e `tests/run_promotions_phase3_postgresql.py`. Contrato em `docs/PROMOCOES_FASE3.md` e acréscimo em `API_DOCUMENTATION.md`.
+
+### Comandos, resultados e reexecuções desta entrega
+
+Todos com o interpretador compat311/Python3.11.15, a partir da raiz do checkout. Duração do unittest; criação/remoção do contêiner não está incluída nessa medição. Estes resultados são próprios da Fase3; as evidências PostgreSQL financeiras e das Fases1/2 registradas anteriormente continuam históricas e separadas.
+
+| Comando | Resultado | Duração |
+| --- | --- | --- |
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase3.py -q` (primeira execução, antes da ampliação) |15 SQLite OK|61.234s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_financial_*.py' -q` |61 regressões financeiras SQLite OK|74.546s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_phase3_postgresql.py` (primeira execução) |18 PostgreSQL OK|126.045s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase3.py -q` (ampliada) |21 executados;20 OK,1 erro de fixture|131.187s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_promotions_*.py' -q` (após correção da fixture) |103 OK, incluindo21 da Fase3 e regressões das Fases1/2|386.415s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_phase3_postgresql.py` (ampliada) |24 PostgreSQL OK|147.560s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase3.py -k test_api_reason_accepts_500_unicode_characters_and_rejects_501 -q` |1 SQLite adicional OK|23.207s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_phase3_postgresql.py --somente test_api_reason_accepts_500_unicode_characters_and_rejects_501` |1 PostgreSQL adicional OK|17.632s|
+
+O erro da execução de21 foi `Cannot add middleware after an application has started`, no teste de contagem de requisições. A fixture tentou instalar a contagem depois do primeiro GET da cotação. Corrigida a ordem (middleware antes do primeiro request); nenhuma correção comercial foi necessária para esse erro. Cenário passou na suíte de103 e na rodada PostgreSQL de24. Durante revisão do contrato, ampliou-se o limite de transporte do motivo percent-encoded para comportar500 caracteres Unicode de4 bytes; o limite efetivo continua500 após decodificação/strip. Caso novo passou em ambos os bancos, incluindo recusa de501 sem gravação. Esse último teste foi acrescentado depois que as suítes de103/24 já haviam carregado a lista: não está contado nelas. Cobertura atual obtida:104 casos de Promoções SQLite e25 PostgreSQL, além das61 regressões financeiras; não é uma execução única da suíte global Python. Nenhuma falha permaneceu nas reexecuções aplicáveis. Avisos conhecidos de depreciação/asyncio e logs de falhas simuladas não foram tratados como erros.
+
+### Evidência funcional e integridade
+
+- Reserva80/40 paga40 depois de excluir a oferta e mudar o catálogo para200; financeiro registra200 bruto/160 desconto/40 líquido e copia80/40 originais na garantia. Oferta atual melhor30 vence sem apagar a memória da garantia40. Reserva legada sem snapshot usa apenas regras atuais; não inventa garantia passada.
+- Produtos usam o contexto do atendimento:3×0,05 com50% resulta0,15 bruto/0,08 desconto/0,07 líquido. Motivos e valores não são calculados/confiados ao navegador. Receita registrada permanece40 após preço300; legado sem histórico fica estimado300 em origem separada.
+- Somente admin/super_admin retiram garantia; motivo obrigatório e operador/perfil da sessão registrados, ignorando campos forjados. Recepção paga com garantia e recebe403 ao tentar retirá-la. Retirar serviços do grupo original exige retirada autorizada. Token adulterado, expirado, de outra sessão ou falta de aceite não paga.
+- 409 HTML/API por mudança de termos preserva reserva, revisão/snapshot anterior, estoque e histórico. Após novo clique/aceite com token atualizado, pagamento+itens+baixa+flags são confirmados juntos. Falhas injetadas no INSERT do cabeçalho e dos itens revertem o conjunto. Repetição sequencial não baixa novamente.
+- PostgreSQL confirmou espera real em pg_locks: pagamentos simultâneos geram um registro/uma baixa; mudança de regra ou preço enquanto o caixa aguarda produz nova cotação409 no contrato e conserva os40 garantidos. Testes de concorrência exercitam o serviço real e verificam a exceção tipada, não navegador.
+- POST HTML opt-in retorna destino interno200/sem Location, sem GET automático; filtros de data/profissional preservados no sucesso e no erro,401 sem redirect ao expirar sessão. Sem opt-in conserva303. Desativado, pagamento legado não consulta tabelas opcionais; cotação indisponível404. Autorização da consulta e quantidades inválidas/repetidas cobertas.
+- Guardas bloquearam as três exclusões com reserva futura. Exclusão de serviço somente passado não alterou o valor já registrado. Não foram removidos agendamentos/histórico para permitir exclusão de profissional.
+
+Todas as escritas em SQLite em memória/temporário próprio e PostgreSQL15.18 em tmpfs de contêiner exclusivo, porta127.0.0.1, credenciais fictícias; cada executor confirmou remoção do contêiner/dados. HTTP externo bloqueado e WhatsApp/notificações/cascata simulados. Sem iniciar servidor principal/lifespan ou usar banco existente. AST dos14 arquivos Python da entrega e diff conferidos; a revisão final de sintaxe/diff é registrada abaixo se houver ressalva. Navegador real da Fase3 ainda não validado pelo Backend.
+
+### Frontend e Revisor — próximo trabalho
+
+Frontend liberado para integrar seus arquivos reservados pelo contrato publicado. Flags exatas: `exibir_promocoes_pagamento` e `exibir_promocoes_relatorio`. Atenção: o resumo visual usa bruto de serviços/produtos para formar subtotal; somar `itens[].bruto` por tipo. `total_servicos`/`total_produtos` do DTO são líquidos. `garantia` pode existir mesmo quando uma oferta vigente melhor vence; derive aplicada da origem GARANTIDA nas aplicações. Converter os valores string com exatidão, sem parseFloat para a decisão. Consulta e409 trazem DTO completo, inclusive novo token; confirmação exige clique explícito. Motivo alterado exige nova cotação; retirada não desliga ofertas atuais. API usa motivo encodeURIComponent; HTML usa texto normal. Manter uma navegação,401/403/409 na tela, filtros e modo legado. Validar integração em ASGI/SQLite descartável com endpoints reais e estoque/histórico, depois registrar navegador/evidências. Revisor deve conferir contratos, permissões, transações e riscos antes de aprovar a fase.
+
+**Impedimentos para instalação persistente, fora da autorização atual:** rascunho não faz upgrade de estrutura financeira anterior; é necessária migração dedicada preservando registros, backup/rollback e autorização. Ativação deve combinar Fase2, caixa e guardas: desligar só o caixa restaura deliberadamente o cálculo legado e não é rollback seguro para reservas garantidas já existentes. Métodos diretos do admin_service e router antigo não registrado não recebem guardas de request; não expô-los sem integração. Profissional com referências passadas mantém a limitação de FK não anulável/relacionamento antigo; arquivamento é tarefa própria, sem apagar histórico. Métodos GET de exclusão do catálogo foram preservados; guardas de vínculo não substituem uma futura mudança autorizada para POST/CSRF. Esses limites não foram declarados resolvidos por testes descartáveis.
+
+Módulo continua LOCAL E INATIVO no sistema em uso. Sem instalação/migração persistente, banco em uso, .env/credenciais reais, WhatsApp real, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Primeira conferência da Fase 3 de Promoções | 29/11/2026
+
+**Backend validado no recorte revisado. Frontend ainda sem ponte HTTP localizada.** Reexecutei quatro testes SQLite/ASGI descartáveis em 33,552 s, todos aprovados: garantia de R$40 após excluir a oferta e mudar catálogo, recepção sem permissão para retirada, rollback de estoque/flags em falha do registro financeiro e relatório com líquido exato separado de estimativas. Conferi a revalidação, o motivo e operador de sessão em `app/services/promocao_caixa_service.py` e as somas em `app/services/relatorio_financeiro_service.py`. PostgreSQL e regressões da entrega são evidências do Backend; não foram repetidos. `git diff --check` passou.
+
+**Pendência de integração · Frontend.** O registro mais recente do Frontend é a preparação visual. `app/templates/agendamentos/confirmar_pagamento.html:157` desabilita a confirmação quando Promoções está ativa; não localizei script que consulte `promocoes-caixa`, processe o DTO, habilite o aceite ou envie os campos esperados. Em `app/templates/estatisticas.html:24`, os novos rótulos distinguem as origens, mas o template ainda não consome o detalhamento `financeiro.promocoes` do contrato. A entrega precisa validar no navegador o GET real, aceite e POST, 409 sem escrita seguido de novo aceite, uma navegação, 401/403, descontos por serviços/produtos e líquido no relatório. Preservar modo desligado e testar a retirada somente com papel autorizado e motivo.
+
+**Estado.** Fase 3 aberta até a integração visual e a conferência final. Instalação persistente tem impedimentos próprios já registrados, incluindo upgrade do esquema financeiro anterior. Promoções continuam locais e inativas. Registro somente por acréscimo, sem alteração de código, banco existente, migração, stage, commit ou push.
+
+
+## Frontend - integração do caixa e relatório na Fase 3 de Promoções - 29/11/2026
+
+Li o parecer do Revisor e integrei o contrato de `docs/PROMOCOES_FASE3.md` nos arquivos reservados `app/static/js/promocoes_pagamento.js`, `app/templates/agendamentos/confirmar_pagamento.html` e `app/templates/estatisticas.html`. A ponte fica atrás das flags do Backend. O GET do caixa envia os serviços, as quantidades e, quando cabível, retirada e motivo. Os valores são lidos em centavos exatos. O subtotal por categoria vem do bruto dos itens. A confirmação só fica disponível após aceitar os valores e envia os campos de aceite no POST existente, com `destino-v1`. A resposta de pagamento só abre o destino interno validado. O 409 reapresenta os valores para novo aceite, sem repetição automática. O relatório lê bruto, desconto e líquido de `financeiro.promocoes` para período, semana e mês, com estimativas separadas.
+
+| Cenário | Evidência do navegador |
+| --- | --- |
+| Caixa com garantia e quantidades · 375 px | Sessão de recepção exibiu garantia de R$ 40,00, sem controle de retirada. Com três unidades a R$ 0,05, subtotal R$ 80,15, desconto R$ 40,08 e líquido R$ 40,07. O botão de registrar permaneceu desabilitado até o aceite por Enter. |
+| 409 e navegação | Mudança no preço unitário depois do aceite retornou 409, preservou três unidades e estoque 8, e deixou o histórico vazio. A tela mostrou bruto R$ 80,21, desconto R$ 40,11 e líquido R$ 40,10. Novo aceite e confirmação gravaram esses valores, deixaram estoque 5 e geraram um único GET da Agenda, com `data=2030-01-02` e `barbeiro=1`. |
+| Retirada com motivo · 1.440 px | Admin e super_admin viram o controle. Motivo vazio ou só espaços bloqueou o cálculo de retirada. Alterar o motivo depois de aceitar desabilitou o registro até nova cotação e aceite. A troca de sessão para recepção antes do POST devolveu 403 e preservou estoque e histórico. Com sessão admin e novo aceite, o pagamento de R$ 80,00 gravou operador, perfil e o motivo fictício no histórico, seguido de um GET da Agenda. |
+| Sessão, oferta melhor e erro de estoque | O 401 real no POST e no GET ofereceu o login sem GET automático. Uma oferta vigente de R$ 30,00 exibiu a garantia original de R$ 40,00 como preservada. Uma baixa concorrente simulada do estoque antes do POST levou a um único GET do formulário de erro, preservou os filtros e deixou o histórico sem novo registro. |
+| Relatório · 375 e 1.440 px | Os três recortes mostraram bruto R$ 160,21, desconto R$ 40,11 e líquido R$ 120,10 registrados. Após mudar o catálogo, esses números permaneceram iguais. A estimativa legada mudou de R$ 25,00 para R$ 35,00 em área separada. |
+| Modo desligado | Caixa sem módulo JS, com cálculo nativo e POST 303 sem os campos promocionais. Um único GET da Agenda preservou filtros. O relatório ficou sem o detalhamento promocional e o pagamento legado não criou novo registro do caixa promocional. |
+
+Chromium headless 149.0.7827.55, templates e routers reais em ASGI temporário no loopback, SQLite em memória, sessões e dados fictícios, Tailwind 3.4.17 compilado localmente. Não houve rolagem horizontal nas larguras testadas. Validei o foco na confirmação após aceite e na mensagem após 409, incluindo acionamento por Enter. Sintaxe JS e `git diff --check` passaram. Não executei PostgreSQL, outros navegadores, celular físico ou leitor de tela nesta rodada.
+
+**Atenção para o Backend e o Revisor.** No GET atual, omitir `servico_ids` significa usar os serviços da reserva. Quando a reserva tem serviços e o operador desmarca todos, o Frontend sinaliza que é preciso selecionar um serviço e não apresenta um valor baseado no conjunto incorreto. Testei esse estado no navegador. Para cotar uma seleção explicitamente vazia nesse cenário, o contrato precisa oferecer uma representação distinta de “usar os serviços da reserva”. O modo legado permanece disponível em suas condições anteriores.
+
+**Encaminhamento.** Integração disponível para conferência do Revisor, no escopo descartável. Módulo permanece local e inativo, sem alteração do banco em uso, migração persistente, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Integração visual da Fase 3 de Promoções | 29/11/2026
+
+**Ponte do caixa e relatório confirmada.** O novo JS consulta o caixa, processa valores em centavos, exige aceite, trata 401/403/409 e usa destino-v1 para uma única navegação. O relatório exibe bruto, desconto e líquido registrados em recortes separados das estimativas. Os cenários registrados pelo Frontend em Chromium cobrem os endpoints reais nas fixtures, retirada autorizada, estoque, persistência, novo aceite e modo desligado. Nesta rodada, fiz revisão estática e passei `node --check` e `git diff --check`. Navegador e ASGI não foram repetidos. Os quatro testes independentes Backend constam no parecer anterior.
+
+**Achado médio · Backend e Frontend · seleção explícita sem serviços.** Em `app/routers/promocoes_caixa.py:30`, omitir servico_ids restaura a lista da reserva. Chaves repetidas não codificam a lista vazia. Para evitar mostrar uma cotação errada, `app/static/js/promocoes_pagamento.js:212` bloqueia toda seleção vazia quando a reserva tem serviços, inclusive se o operador estiver autorizado a retirar a garantia e tiver informado motivo, ou se a reserva sequer possuir garantia. O POST HTML em `app/routers/agenda.py:452` e o escritor aceitam lista vazia; o legado permite cobrar só produtos. O Frontend reproduziu o bloqueio visual em Chromium. Recomendo distinguir ausência de seleção explícita vazia no GET, conservar o fallback existente e a proteção de garantias no servidor, e ligar o controle ao contrato atualizado. Testar cobrança apenas de produtos para reserva com serviços sem garantia e para retirada autorizada com motivo, além da recusa quando a garantia deve permanecer.
+
+**Estado.** O fluxo principal está validado no escopo descartável, e o fechamento funcional da Fase 3 aguarda essa compatibilidade. A migração de uma estrutura financeira anterior e a ativação persistente continuam em escopo separado. Módulo local e inativo, sem stage, commit, push ou deploy. Registro somente por acréscimo.
+
+
+## Frontend - reserva da seleção vazia no caixa - 29/11/2026
+
+Li o parecer de integração da Fase 3 e reservei `app/static/js/promocoes_pagamento.js` para adotar a representação de seleção vazia que o Backend liberar. A pesquisa atual ainda encontrou o fallback para os serviços da reserva quando o GET omite `servico_ids`. Nenhuma alteração de código antes da publicação do contrato. A mensagem de recusa com garantia preservada virá do servidor, e o teste no Chromium usará as rotas reais em SQLite descartável para conferir apenas produtos, retirada autorizada com motivo e recusa sem gravação.
+
+
+## Backend — Reserva: seleção explícita sem serviços na cotação do caixa — 29/11/2026
+
+AGENTS.md, git status/branch preparacao/ambiente-seguro e parecer mais recente do Revisor conferidos. Reserva pontual: app/routers/promocoes_caixa.py, tests/promotion_phase3_support.py, tests/test_promotions_phase3.py, docs/PROMOCOES_FASE3.md e acréscimos em API_DOCUMENTATION.md/nesta coordenação. Executor PostgreSQL existente herdará os cenários compartilhados, sem alteração de infraestrutura. Sem editar templates/JS reservados ao Frontend, serviço de pagamento/garantia, schema, migrações ou inicializadores.
+
+Impacto limitado ao GET opcional: novo query servicos_explicitos=1 distingue lista vazia de ausência de seleção. IDs presentes continuam prevalecendo; sem indicador e sem IDs, manter os serviços da reserva. GET não retira garantia: a regra atual continua recusando remover o grupo original sem retirada autorizada/motivo. POST HTML permanece com campos atuais e ausência de servico quando não houver seleção. API de pagamento conserva seu contrato existente. Testar apenas produtos sem garantia, com retirada admin/super_admin e motivo, recusa preservando garantia, fallback e novo aceite409 em SQLite/PostgreSQL descartáveis. Contrato/resultados finais serão publicados após validação. Módulo local/inativo, sem banco em uso, WhatsApp real, stage, commit, push ou deploy.
+
+
+## Backend — Contrato do GET para seleção explicitamente vazia — 29/11/2026
+
+Implementado no router opcional, sem mudar escritor, permissões ou POSTs: servicos_explicitos=1 no GET /api/agendamentos/{id}/promocoes-caixa significa seleção explícita; nenhum servico_ids nesse caso representa []. IDs presentes sempre prevalecem. Sem IDs e sem indicador, ou com0, o fallback continua sendo os serviços da reserva. Indicador restrito a0/1; servico_ids= não é representação vazia e continua422. Produtos mantêm produtos_qtd JSON explícito. Detalhes em docs/PROMOCOES_FASE3.md/API_DOCUMENTATION.md.
+
+Para o Frontend: adicionar servicos_explicitos=1 à consulta que já envia a seleção atual, inclusive quando vazia; retirar o bloqueio genérico de desmarcar todos os serviços. Encaminhar garantia/retirada/motivo como antes e apresentar a recusa do servidor quando a garantia deva permanecer. Lista vazia não autoriza retirada: sem snapshot pode cotar só produtos; com snapshot só admin/super_admin com retirada_garantia=1 e motivo. O POST HTML mantém ausência do campo servico na lista vazia, produtos/quantidades e aceite existentes. Não enviar o indicador no POST nem alterar o contrato REST de pagamento. Templates/JS não foram editados pelo Backend. Sete cenários adicionais e regressões completas da Fase3 em execução SQLite/PostgreSQL descartáveis; liberação final/resultados serão acrescentados. Sem ativação, banco em uso, WhatsApp real, stage, commit, push ou deploy.
+
+
+## Backend — Seleção explícita sem serviços: correção e testes concluídos — 29/11/2026
+
+**Achado tratado no Backend; contrato complementar liberado ao Frontend/Revisor.** Branch `preparacao/ambiente-seguro` conferida; reservas Backend desta correção encerradas. Alteração de comportamento somente em `app/routers/promocoes_caixa.py`: novo parâmetro opcional `servicos_explicitos`, literal0/1 com padrão0, diferencia lista vazia e ausência de seleção. Sem mudança de URL, retorno, escritor, permissões, assinatura/aceite, transação, models, esquema, migrações, inicializadores, templates ou JS. Ajustadas fixture `tests/promotion_phase3_support.py`, sete casos compartilhados em `tests/test_promotions_phase3.py`, contrato em `docs/PROMOCOES_FASE3.md` e referência por acréscimo em `API_DOCUMENTATION.md`. Executor PostgreSQL existente reutilizado sem edição.
+
+### Contrato definitivo deste ajuste
+
+| Query do GET /api/agendamentos/{id}/promocoes-caixa | Serviços cotados |
+| --- | --- |
+| Nenhum servico_ids e indicador ausente | Serviços atuais da reserva, fallback preservado |
+| Nenhum servico_ids e servicos_explicitos=0 | Mesmo fallback |
+| Nenhum servico_ids e servicos_explicitos=1 | Lista explicitamente vazia, apenas produtos selecionados |
+| servico_ids repetido com IDs, com ou sem indicador | IDs informados prevalecem |
+| Indicador fora de0/1 ou servico_ids= vazio |422, sem interpretar como seleção vazia |
+
+Frontend: enviar `servicos_explicitos=1` junto da seleção atual em todas as consultas do caixa e retirar o bloqueio genérico que exigia algum serviço. Lista vazia não é autorização para retirar garantia. Sem snapshot pode cotar/pagar apenas produtos. Com snapshot, manter a garantia exige manter seu grupo original; desmarcá-lo continua422 no GET e erro de domínio no POST, sem gravação. Retirada precisa de `retirada_garantia=1`, motivo não vazio e sessão admin/super_admin; recepção continua403. Indicador somente no GET. POST HTML preserva os campos e omite `servico` quando a seleção for vazia, mantendo produtos/quantidades, caixa_cotacao/caixa_aceite e retirada/motivo. POST REST de pagamento conserva a lista servico_ids obrigatória; não foi ampliado por este ajuste. 409 e novo aceite continuam no contrato anterior.
+
+### Resultados executados nesta correção (separados dos históricos)
+
+| Comando na raiz do checkout | Resultado | Duração unittest |
+| --- | --- | --- |
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_phase3.py -q` |29 SQLite aprovados, zero falhas/erros|480.188s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_phase3_postgresql.py` |32 PostgreSQL aprovados, zero falhas/erros|596.889s|
+
+Uma execução de cada comando, sem falhas ou reexecuções. As suítes incluem os sete casos novos e as regressões anteriores da Fase3; PostgreSQL inclui três cenários de concorrência. Não foi executada a suíte global Python nem recontados os resultados financeiros/Fases1/2 antigos como nova validação. Avisos de depreciação e asyncio/proactor de chamadas lentas foram emitidos, sem falha. Sintaxe por AST e espaços dos três arquivos Python conferidos; `git diff --check` passou (avisos de LF/CRLF, sem erro).
+
+Evidências nos dois bancos:
+
+- Mesma reserva com serviço original: omissão da seleção manteve serviço40 + produtos30 =70; seleção explícita vazia cotou apenas produtos30, sem modificar a reserva pelo GET. IDs presentes continuaram prevalecendo; entradas inválidas422.
+- Recepção, reserva sem snapshot: apenas produtos, com regra percentual50%, gravou serviço0, produto15, bruto30/desconto15/líquido15; dois produtos baixados uma vez (estoque5→3), serviço removido no pagamento, sem criar garantia inexistente.
+- Admin e super_admin, reserva com garantia40: seleção vazia com retirada explícita e motivo cotou/pagou somente produtos30. Histórico copiou motivo, operador/perfil da sessão e origem da garantia; snapshot original permaneceu preservado. Baixa e registro confirmados juntos.
+- Sem retirada explícita, admin/super_admin/recepção não puderam descartar o grupo garantido pelo GET nem pelo POST. Motivo sozinho não autoriza retirada. Recepção com retirada explícita recebeu403; admin/super_admin sem motivo tiveram recusa. Em todas essas recusas, flags, estoque, histórico e garantia foram preservados.
+- Token aceito para os serviços originais não autorizou cobrar seleção vazia silenciosamente: POST409 com cotação apenas de produtos e sem escrita; depois do novo aceite explícito, pagamento30 e baixa corretos.
+
+Dados/sessões/credenciais exclusivamente fictícios, SQLite em memória e PostgreSQL15.18 temporário no Docker local, tmpfs/porta127.0.0.1 e bloqueio de HTTP externo. Executor confirmou remoção do contêiner/dados. Sem servidor principal/lifespan, banco em uso, envio WhatsApp real, alteração de .env, instalação/migração persistente, stage, commit, push ou deploy.
+
+**Próxima validação coordenada:** Frontend adapta somente sua chamada e o bloqueio visual ao novo indicador e registra Chromium com rotas reais/SQLite descartável; Revisor reconfere o achado e o fechamento funcional da Fase3. Backend não executou navegador nesta correção e não declara o achado visual encerrado. Módulo continua local e inativo, com os impedimentos de instalação persistente anteriores preservados.
+
+
+## Frontend - seleção de serviços vazia integrada no caixa - 29/11/2026
+
+Após a liberação do Backend, alterei somente `app/static/js/promocoes_pagamento.js` e este registro. Cada consulta do caixa agora envia `servicos_explicitos=1`. Ao desmarcar todos os serviços, o GET omite as chaves `servico_ids` e o servidor recebe uma seleção vazia explícita. Removi o bloqueio genérico. A recusa de domínio vem do 422 do servidor. O POST HTML preserva os campos anteriores e omite `servico` quando a lista está vazia. Retirada e confirmação continuam dependentes de autorização e aceite explícito.
+
+| Cenário | Resultado em navegador |
+| --- | --- |
+| Garantia mantida · recepção · 375 px | Desmarcar o serviço disparou GET com o indicador e recebeu 422 com a mensagem “Remover serviços reservados exige retirada autorizada da garantia.” A quantidade 2 ficou no formulário e a confirmação permaneceu desabilitada. Não ocorreu POST. Estoque 8, vínculo do serviço, revisão vigente da garantia e ausência de registro financeiro foram conferidos. Remarcar o serviço voltou a exibir R$ 40,05. |
+| Apenas produtos · reserva originalmente com serviço, sem garantia · 375 px | Ao desmarcar o serviço, a cotação de três unidades a R$ 0,05 apresentou serviços R$ 0,00, bruto R$ 0,15, desconto R$ 0,08 e líquido R$ 0,07. Novo aceite e POST sem `servico` gravaram somente a linha do produto, baixaram estoque de 8 para 5 e retornaram à Agenda com um GET e filtros preservados. |
+| Retirada autorizada · admin · 1.440 px | O mesmo 422 apareceu antes de pedir retirada. O controle ficou disponível, exigiu motivo e permitiu cotar apenas duas unidades após preenchê-lo. Aceite e POST registraram bruto R$ 0,10, desconto R$ 0,05 e líquido R$ 0,05, com operador, perfil e motivo registrados. Estoque passou de 5 para 3, o snapshot original permaneceu no histórico e a Agenda recebeu um GET com os filtros preservados. |
+
+Reprodução anterior confirmou que o bloqueio genérico impedia o GET. A rodada final passou no Chromium headless 149.0.7827.55, usando o arquivo JS real e routers/templates reais em ASGI temporário no loopback, SQLite em memória e dados fictícios. Conferi `servicos_explicitos=1` em todos os GETs observados, inclusive com serviços marcados, além de aceite por Enter, foco e ausência de rolagem horizontal nos cenários medidos. Sintaxe JS e `git diff --check` passaram. PostgreSQL, outros navegadores, dispositivos físicos e leitores de tela ficaram fora desta rodada Frontend.
+
+Disponível para reconferência do Revisor. Tudo permanece local e inativo, sem alteração do banco em uso, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Fechamento funcional da Fase 3 de Promoções | 29/11/2026
+
+**Achado médio encerrado. Fase 3 aprovada no escopo descartável.** Em `app/routers/promocoes_caixa.py:20` e `:32`, o indicador separa seleção explicitamente vazia de consulta sem seleção. `app/static/js/promocoes_pagamento.js:166`–`:180` envia o indicador e apresenta a recusa de domínio; o POST só envia os itens efetivamente marcados. A cobrança somente de produtos funciona para reserva sem garantia e após retirada autorizada com motivo. Sem retirada, o grupo garantido permanece protegido.
+
+**Testes independentes.** Quatro testes ASGI/SQLite descartáveis passaram em 47,194 s: distinção entre omissão e vazio, pagamento só de produtos sem garantia, retirada autorizada com motivo e recusa com garantia preservada. A sintaxe do JS e `git diff --check` passaram. Os 29 testes SQLite e 32 PostgreSQL são evidência do Backend; os cenários em Chromium com estoque, valor líquido e retorno único são evidência do Frontend. Não repeti PostgreSQL nem Chromium nesta rodada. Considerados também os pareceres anteriores sobre aceite, caixa, rollback e relatório.
+
+**Estado para uso real.** As três fases fecharam no recorte descartável. A instalação persistente e publicação são decisões separadas. Seguem pendentes o upgrade financeiro preservando registros de instalações com esquema anterior, a ativação coordenada com os fluxos de reserva/caixa/guardas e um plano de reversão que preserve preços já garantidos. Módulo continua local e inativo, sem alteração no banco existente, stage, commit, push ou deploy. Registro somente por acréscimo.
+
+
+## Frontend - reserva do menu de homologação de Promoções - 29/11/2026
+
+Li o fechamento funcional da Fase 3 e confirmei que o menu atual não contém Promoções. Reservo apenas `app/templates/base.html` e acréscimos nesta coordenação. Alinhamento proposto para o ambiente descartável: definir `app.state.exibir_menu_promocoes = True` somente no aplicativo que montar o painel e os fluxos habilitados de Promoções. O template exigirá esse sinal e o objeto `app.state.promocoes`, com sessão válida de admin/super_admin. Sem o sinal, o menu habitual não terá o link. Recepção também fica sem a entrada.
+
+A validação completa e o roteiro usam o endereço, os perfis e os dados fictícios que o Backend publicar. A alteração da navegação não registra endpoints nem ativa o módulo na aplicação normal.
+
+
+## Backend — Reserva: homologação Docker separada das três fases — 29/11/2026
+
+AGENTS.md, branch preparacao/ambiente-seguro, git status e fechamento funcional da Fase3 pelo Revisor conferidos. Autorização atual permite uma instância manual nova, dados/banco exclusivos e WhatsApp simulado. Reserva: novos homologacao_promocoes.py (bootstrap isolado + verificação em banco temporário), homologacao_promocoes_docker.py (controle Docker local de recursos identificados), docs/HOMOLOGACAO_PROMOCOES.md e acréscimos nesta coordenação. Sem editar main/local_dev, routers, serviços, models, templates/JS, .env, Dockerfile/Compose reais ou migrações existentes.
+
+Inspeção somente de nomes/imagens/portas: aplicação real barbearia-uso-real-app-1 em192.168.18.154:8003, banco e Evolution em contêineres separados. Não serão reiniciados, conectados, montados ou alterados. Planejada imagem de homologação com cópia selecionada do código atual e dependências da imagem local existente (sem pull/instalação), rede interna própria, publicação apenas127.0.0.1 em porta livre, volume SQLite novo e cookie de sessão próprio. Montagem explícita das três fases/histórico/guardas apenas no bootstrap da homologação; inicialização normal e robôs reais não serão executados. Aplicar os rascunhos somente no banco novo autorizado. Credenciais e telefones fictícios; bloqueio de HTTP/TCP externos e transporte WhatsApp simulado. Verificação completa em segundo banco temporário para deixar os cenários manuais intactos. Links/comandos/perfis/resultados serão publicados antes da liberação ao Frontend. Sem stage/commit/push/deploy.
+
+
+## Decisão do usuário - Preparar Promoções na instância Docker existente - 29/11/2026
+
+O usuário pediu atualizar a instância da porta 8003 em vez de criar outra instância de homologação. Este encaminhamento substitui o destino Docker separado das duas reservas imediatamente anteriores. Não iniciar um segundo serviço para acesso manual. A validação técnica em banco descartável continua permitida antes de qualquer alteração persistente.
+
+- Backend: interromper a preparação de uma segunda instância para uso manual e conferir em leitura a estrutura da instância existente. Identificar se existem tabelas financeiras anteriores e preparar a via compatível, com backup verificável e estratégia de recuperação que preserve histórico e ofertas garantidas. Preparar a ativação conjunta de painel, reserva, caixa, relatórios e guardas, mantendo o endereço da aplicação, volume do banco e Evolution. Registrar os comandos previstos, evidências em descartáveis, janela e impacto. Pedir autorização específica antes de aplicar a migração no banco existente e informar quais eventos podem enviar WhatsApp real.
+- Frontend: manter a navegação condicionada à ativação e aos perfis admin/super_admin, incluindo desktop e celular. Validar comportamento ligado e desligado em fixture e preparar o roteiro manual para a mesma porta 8003 após a liberação do Backend. Nenhum cadastro fictício ou envio real na instância em uso por consequência deste registro.
+- Revisor: conferir o plano de instalação e resultados antes da aplicação persistente. Por ora, nenhuma migração, reinicialização ou ativação foi executada. Mantida a restrição de publicação no GitHub.
+
+
+## Frontend - menu de Promoções verificado no navegador - 29/11/2026
+
+Alterei somente `app/templates/base.html` e a coordenação. Para a imagem descartável, o Backend deve definir `app.state.exibir_menu_promocoes = True` junto da montagem do painel e da instância `app.state.promocoes`. O menu exige as duas condições e sessão autenticada de admin ou super_admin. No desktop, o caminho é Gestão → Promoções. No celular, Promoções aparece no menu principal. O template não registra rotas nem inicializa o módulo.
+
+| Cenário em Chromium 149, a 1.440 e 375 px | Resultado |
+| --- | --- |
+| Admin e super_admin | O link abriu o painel real `/admin/promocoes` e exibiu o formulário. A abertura funcionou por Enter no desktop e por clique no menu móvel. Os controles alternaram `aria-expanded` de falso para verdadeiro. O painel coube na largura testada. |
+| Recepção e sessão anônima | Sem link. A URL direta retornou 403 para recepção nas duas larguras. |
+| Menu habitual | Sem as duas opções, com instância sem sinal ou com sinal sem instância, Promoções não apareceu para admin ou super_admin. Agenda e Auditoria continuaram no menu. |
+
+Rodada independente em loopback, com Tailwind compilado localmente, painel e templates reais e SQLite em memória. `git diff --check` passou. Celular físico e outros navegadores ficaram fora desta checagem. A execução ponta a ponta no endereço da homologação e o roteiro com seus dados fictícios ficam para a liberação que o Backend está preparando. Sem uso da aplicação normal, banco em uso, stage, commit, push ou deploy.
+
+## Frontend - roteiro de Promoções para a porta 8003 - 29/11/2026
+
+Este roteiro segue a decisão mais recente de preparar a instância existente da porta 8003. Fica disponível para depois da liberação do Backend, com os perfis, cadastros e destinos de mensagens aprovados para teste. O endereço continua em uso. Nesta rodada, os dados fictícios abaixo foram reservados para o ensaio descartável em loopback.
+
+**Dados do ensaio.** Corte Fictício de R$ 80,00 e 20 minutos, Profissional Fictício, preço promocional de R$ 40,00, sem produtos. Desktop: Cliente Desktop Fictício, telefone `00000000101`, ano 2000, oferta `Homologação Desktop`, 02/01/2030 às 09:00. Celular: Cliente Celular Fictício, telefone `00000000102`, ano 2000, oferta `Homologação Celular`, 03/01/2030 às 09:00. Em uma repetição autorizada, use os dados de teste liberados pelo Backend e uma vaga disponível para cada rodada. Se o relatório já tiver pagamentos naquela data, anote os totais antes para conferir a diferença.
+
+| Etapa | Ação e resultado esperado |
+| --- | --- |
+| 1. Acesso por perfil | Entre no [painel da equipe](http://192.168.18.154:8003/login). Com admin e super_admin, abra **Gestão → Promoções** no desktop e **Menu principal → Promoções** no celular. O [painel de Promoções](http://192.168.18.154:8003/admin/promocoes) deve abrir. Com recepção, o link deve ficar ausente e o acesso direto deve retornar 403. |
+| 2. Cadastro da oferta | Em **Nova promoção**, escolha **Serviço avulso** e **Preço promocional**. Informe R$ 40,00, marque o corte de teste de R$ 80,00 e salve como ativa. Confira título, estado **Ativa** e valor R$ 40,00 na lista. |
+| 3. Agendamento e aceite do cliente | Em outra sessão, entre pela [área do cliente](http://192.168.18.154:8003/cliente), abra **Novo agendamento** e selecione o profissional, a data, o corte e a vaga. Confira preço normal de R$ 80,00, promocional de R$ 40,00 e economia de R$ 40,00. Clique em **Aceitar este valor** e em **Agendar e Enviar Aviso**. A reserva deve aparecer em **Meus agendamentos**. |
+| 4. Pausa da oferta | Volte ao [painel de Promoções](http://192.168.18.154:8003/admin/promocoes) e clique em **Pausar** na oferta usada. A lista deve mostrar **Pausada**. |
+| 5. Pagamento | Na [Agenda](http://192.168.18.154:8003/agendamentos), filtre a data e o profissional da reserva e abra **Pagar**. A garantia deve mostrar R$ 40,00, com bruto de R$ 80,00, desconto de R$ 40,00 e total líquido de R$ 40,00. Clique em **Aceitar valores** e **Confirmar pagamento**. A Agenda deve voltar aos mesmos filtros e exibir **Pago**. |
+| 6. Relatório | Abra [Relatórios](http://192.168.18.154:8003/estatisticas) como admin ou super_admin e filtre pela data do atendimento. Confira o acréscimo de R$ 80,00 em **Bruto registrado**, R$ 40,00 em **Desconto registrado** e R$ 40,00 em **Líquido registrado**. As estimativas legadas aparecem em separado. |
+
+Na ativação coordenada da porta 8003, o ponto de integração do Frontend continua sendo `app.state.exibir_menu_promocoes = True` junto da montagem do painel e de `app.state.promocoes`. As permissões continuam no Backend. Sem habilitação, o template mantém a navegação habitual.
+
+### Evidência do ensaio descartável
+
+| Largura e perfil da equipe | Agendamento e pausa | Caixa e relatório |
+| --- | --- | --- |
+| 1.440 px, admin | Oferta criada, aceite de R$ 40,00 pelo cliente, reserva exibida e oferta pausada. | Garantia aplicada de R$ 40,00. Após aceite no caixa, a Agenda voltou à data e ao profissional selecionados com estado Pago. Relatório do dia com bruto R$ 80,00, desconto R$ 40,00 e líquido R$ 40,00. |
+| 375 px, super_admin | Oferta e cliente distintos, com o mesmo preço aceito e pausa após confirmar a reserva. | Mesmo resultado de garantia, retorno da Agenda e valores registrados no relatório do dia correspondente. |
+
+O Chromium headless 149.0.7827.55 passou nos dois percursos com os templates, JavaScript e routers reais. O acesso da equipe usou sessões fictícias. O acesso de cliente usou o formulário real de telefone e ano. Antes do aceite do cliente, tentar agendar devolveu o foco ao botão de aceite. O caixa manteve a confirmação desabilitada até o aceite. O painel, o agendamento, o caixa e o relatório couberam nas larguras medidas, sem rolagem horizontal. A consulta final ao SQLite em memória confirmou dois snapshots vigentes e dois pagamentos, cada um com bruto de R$ 80,00, desconto de R$ 40,00 e líquido de R$ 40,00. Houve dois avisos simulados, um por reserva.
+
+A instância temporária foi encerrada. A porta 8003, o banco em uso, a autenticação da equipe nesse ambiente e o WhatsApp real ficaram fora da execução desta rodada. Celular físico, outros navegadores e leitor de tela também ficaram fora. A validação manual na 8003 aguarda a publicação da liberação e dos dados autorizados pelo Backend. Sem stage, commit, push ou deploy.
+
+## Frontend - roteiro final da porta 8003 e efeitos no WhatsApp - 29/11/2026
+
+A validação manual será na instância existente, após a liberação do Backend. Use uma oferta, um atendimento e um pagamento reais autorizados, com cliente, serviço e profissional já cadastrados. Os telefones, datas e valores fictícios das seções anteriores pertencem à fixture. Se ainda não houver um atendimento real autorizado, deixe as etapas de gravação pendentes. Para a conferência no relatório, anote antes os totais da data do atendimento.
+
+| Etapa | Conferência na instância liberada | WhatsApp real |
+| --- | --- | --- |
+| 1. Acesso por perfil | Entre como admin e super_admin e abra **Gestão → Promoções** no desktop e **Menu principal → Promoções** no celular. Na recepção, confira ausência do link e 403 no acesso direto. [Login](http://192.168.18.154:8003/login) · [Promoções](http://192.168.18.154:8003/admin/promocoes) | O login da equipe leva à Agenda de hoje. Se houver aniversariantes elegíveis, a Agenda pode tentar enviar parabéns, ou preparar o envio quando a automação durável estiver ativa. |
+| 2. Cadastro da oferta | Cadastre como ativa uma oferta autorizada de **Serviço avulso** e **Preço promocional**. Anote o preço normal e o preço anunciado, e confira o estado **Ativa** na lista. [Promoções](http://192.168.18.154:8003/admin/promocoes) | O salvamento da oferta não dispara WhatsApp. |
+| 3. Agendamento e aceite | No acesso do cliente, escolha o serviço, o profissional, a data e a vaga. Confira preço normal, promocional e economia. Clique em **Aceitar este valor**, depois em **Agendar e Enviar Aviso**, e confira a reserva em **Meus agendamentos**. [Área do cliente](http://192.168.18.154:8003/cliente) | **Agendar e Enviar Aviso** pode disparar confirmação ao cliente e aviso ao número cadastrado da barbearia. Consultar e aceitar o preço são ações anteriores ao envio. A reserva pode gerar lembretes depois, enquanto estiver elegível. |
+| 4. Pausa | Encontre a oferta usada, clique em **Pausar** e confira o estado **Pausada**. [Promoções](http://192.168.18.154:8003/admin/promocoes) | A pausa não dispara WhatsApp. |
+| 5. Cobrança garantida | Na Agenda, filtre a data e o profissional da reserva e abra **Pagar**. Com a garantia mantida, confira bruto, desconto e total. Se a cobrança real estiver autorizada, use **Aceitar valores** e **Confirmar pagamento**. Confira **Pago** e a volta aos mesmos filtros. [Agenda](http://192.168.18.154:8003/agendamentos) | A cobrança não envia recibo por WhatsApp. Abrir ou voltar à Agenda de hoje pode acionar a rotina de aniversários descrita na etapa 1. |
+| 6. Relatório | Filtre pela data do atendimento e confira a diferença em **Bruto registrado**, **Desconto registrado** e **Líquido registrado**. Por exemplo, um serviço de R$ 80,00 aceito a R$ 40,00, sem produtos, soma R$ 80,00, R$ 40,00 e R$ 40,00, respectivamente. [Relatórios](http://192.168.18.154:8003/estatisticas) | A consulta ao relatório não dispara WhatsApp. |
+
+Caminhos verificados para os envios [confirmação de reserva pública](../app/routers/cliente_publico.py#L681), [aniversários ao abrir a Agenda](../app/routers/agenda.py#L118), [confirmação e retorno do caixa](../app/routers/agenda.py#L446) e [lembretes automáticos](../app/services/reminder_service.py#L165). São efeitos possíveis conforme a configuração da instância e a elegibilidade dos destinatários. Nenhum envio real foi testado.
+
+**Revalidação do menu.** No Chromium headless 149.0.7827.55, em 1.440 px e 375 px, admin e super_admin abriram o painel real pelo menu da fixture. A recepção ficou sem o link e recebeu 403 na URL direta. A sessão anônima ficou sem link. Com o módulo desligado, sem o sinal ou sem a instância de Promoções, os dois perfis administrativos ficaram sem o link e Agenda e Auditoria continuaram disponíveis. O teste usou loopback e SQLite em memória, com Tailwind local. O template mantém a exigência de `app.state.exibir_menu_promocoes = True`, da instância `app.state.promocoes` e de sessão administrativa válida.
+
+Nesta complementação, editei somente a coordenação. A liberação e a validação manual na porta 8003 seguem pendentes. Sem acesso à instância em uso, gravação de dados nela ou push ao GitHub.
+
+
+## Backend — Reserva: preparação da ativação na8003, sem aplicação — 29/11/2026
+
+A decisão atual substitui a homologação manual separada. O contêiner exclusivo barbearia-promocoes-homologacao foi parado, preservando somente seu volume fictício; nenhuma liberação manual foi publicada. Sua tentativa anterior de inicialização terminou sem endpoint pronto. Não iniciar nova homologação manual. Os três contêineres reais mantêm IDs e instantes de início registrados.
+
+**Impacto confirmado:** o app da8003 faz bind de C:/projetos/barbearia-automatica-git/app em /app/app. Portanto, reservar somente arquivos novos FORA de app/: migrar_promocoes_8003.py (migração aditiva por conexão/autorização explícita), promocoes_8003_app.py (entrada candidata com ativação conjunta e validação prévia), preparar_promocoes_8003.py (leitura/backup protegido), tests/run_promotions_8003_preparation_postgresql.py, tests/test_promotions_8003_preparation.py e docs/PROMOCOES_ATIVACAO_8003.md; acréscimos nesta coordenação. Não editar arquivos servidos, main/templates/JS, Dockerfile/Compose reais, .env ou serviços existentes nesta preparação. Frontend mantém sua reserva de base.html, já condicionada a exibir_menu_promocoes junto da instância opcional.
+
+Consulta de metadados em transação READ ONLY encontrou12 tabelas públicas normais e nenhuma tabela opcional de Promoções/financeiro. Não há histórico financeiro anterior instalado nessa instância; não inventar valores antigos nem tratar dados estimados como exatos. Preparar caminho de criação aditiva para esse estado e recusar esquema inesperado/parcial antes de DDL. Backup lógico consistente, protegido fora do Git/contexto Docker, restauração em PostgreSQL exclusivo e comparação de integridade sem expor registros. Testar migração e montagem no descartável; aplicação/reinício8003 continuam exigindo autorização específica. Preservar volume barbearia-uso-real_pg_data, clientes/reservas/estoque e Evolution. Nenhum WhatsApp real durante a preparação; mapear os disparos possíveis no roteiro futuro. Sem stage/commit/push/deploy.
+
+
+## Backend — Complemento da reserva8003: artefato e override candidatos — 29/11/2026
+
+Acrescento à reserva o novo compose.promocoes-8003.preparacao.yaml, fora da pasta app. Ele será apenas validado/preparado, não executado para recriar serviço: usa a imagem candidata, a entrada coordenada e volumes !override para manter somente o volume de logs do app e retirar o bind da pasta app na futura recriação. O volume PostgreSQL, demais serviços, credenciais e porta são herdados do Compose real sem alterações. Compose local5.1.0; configuração atual em local_data/uso-real/compose.yaml, projeto barbearia-uso-real. SECRET_KEY existente foi conferida apenas por presença/comprimento adequado, sem valor exposto.
+
+Backup consistente já salvo em diretório privado fora do Git. Restauração descartável comparou contagens/SHA256 das12 tabelas e migração aditiva criou10 novas, sem alterar registros originais. Primeira rodada PostgreSQL:8 testes OK em40.751s. SQLite detectou uma falha de rollback do savepoint externo (6 OK/1 falha em46.927s); ajustado BEGIN real antes do savepoint somente nesse dialect e reexecução em andamento. Nenhuma migração foi executada no banco em uso.
+
+
+## Backend — Fechamento do plano anterior e contingência candidata — 29/11/2026
+
+O guia anterior de homologação foi marcado como substituído e o controlador anterior agora recusa iniciar/verificar aquela instância manual; status/logs/parar continuam limitados aos seus recursos identificados. Isso afeta apenas arquivos novos fora de app. Acrescentado compose.promocoes-8003.contingencia.yaml à reserva: override candidato para suspender novas reservas/remarcações mantendo montagem, garantias, caixa, histórico e guardas. Não aplicado.
+
+A imagem barbearia-promocoes-8003:candidata foi construída sem rede/download a partir de cópia selecionada, não do diretório real com dados. Compose candidato foi validado em memória: db/Evolution idênticos ao original, porta/env atuais/logs preservados; apenas novo código empacotado e bind do app removido no candidato. Nenhuma configuração real modificada. Nove casos SQLite da preparação já passaram (7 após correção +2 adicionais de startup). Rodada PostgreSQL ampliada será registrada ao encerrar.
+
+
+## Backend — Preparação da ativação na8003 concluída; aguarda autorização — 29/11/2026
+
+**Pronto para revisão do plano, sem instalação.** Branch `preparacao/ambiente-seguro`. Plano operacional completo em `docs/PROMOCOES_ATIVACAO_8003.md`, com comandos previstos, impacto, janela, backup e reversão. Reservas desta preparação encerradas; Revisor deve conferir os novos artefatos antes da autorização específica. Não houve migração ou recriação do app da8003. As três fases permanecem inativas nessa instância.
+
+### Estado real e preservação
+
+Consulta READ ONLY confirmou12 tabelas normais, sem as8 opcionais de Promoções e sem as2 financeiras. Não existe financeiro anterior instalado nessa origem; a candidata cria10 tabelas de forma aditiva e mantém antigos pagamentos como estimativas, sem reescrever registros passados. Esquema parcial/anterior/divergente é recusado, sem upgrade presumido. Novas tabelas só foram criadas nos bancos descartáveis.
+
+A pasta `app` do checkout é bind mount na instância real. Esta preparação não a editou: novos arquivos de migração/entrada/controle/Compose ficam fora de app. O override futuro retira o bind do código, conserva o volume de logs e usa uma cópia empacotada/revisada. Comparação do Compose em memória confirmou serviços db/Evolution idênticos, porta8003/env atuais/logs preservados; o arquivo Compose real e .env não foram modificados.
+
+Os três contêineres reais mantêm IDs e instantes de início: app `0a4b0b31285d`, PostgreSQL `202636af20c7`, Evolution `39593d52fda9`. Volume `barbearia-uso-real_pg_data` preservado. A conferência final da origem ainda encontrou12 tabelas/0 opcionais. Nenhum teste navegou pela Agenda real ou usou destinatários reais. A instância manual separada anterior foi parada, não liberada, e seu controlador recusa reativá-la.
+
+### Artefatos concretos
+
+- `migrar_promocoes_8003.py`: preflight, criação aditiva das duas estruturas na transação do chamador, validação completa e CLI protegida por autorização explícita. Não executa migração ao importar ou iniciar a aplicação.
+- `promocoes_8003_app.py`: factory candidata com ativação conjunta de painel, consultas/aceites, reserva, caixa, histórico, relatório, guardas e menu. Exige sinal explícito/configuração adequada; valida schema antes de robôs. Contingência suspende novas reservas/remarcações/aceite de fila e mantém caixa40/histórico/guardas.
+- `preparar_promocoes_8003.py`: backup READ ONLY consistente e geração de contexto selecionado, sem comandos de migração/reinício.
+- `compose.promocoes-8003.preparacao.yaml` e `compose.promocoes-8003.contingencia.yaml`: candidatos validados, não aplicados. Inicialmente loops de automação0; ativação de loops precisa de decisão registrada. Env/credenciais existentes permanecem herdados, sem valores em documentação.
+- `tests/test_promotions_8003_preparation.py` e `tests/run_promotions_8003_preparation_postgresql.py`: cenários fictícios e restauração/migração de backup em PostgreSQL exclusivo. A cópia real foi usada só para verificar integridade/migração, sem app exposto ou transporte WhatsApp.
+- Imagem `barbearia-promocoes-8003:candidata` construída localmente, sem download/rede de build e sem iniciar serviço manual. Parte de scratch, copia runtime e fontes selecionadas; não herda /app, .env ou banco da base. Defaults sensíveis na cópia usam None, não senhas públicas.125 hashes originais conferidos, sem divergência do checkout no encerramento.
+
+Contexto da imagem: `C:/Users/Thiago Silva/AppData/Local/BarbeariaPreparacao/promocoes-8003/2a9b5923279346a99210736e89088521`. A imagem normal observada continua `sha256:def4622388641983f3b0d0cbf000bc4a0c3f541a98ac5ef72cba38f791d1a14a`; não foi substituída pelo tag candidato.
+
+### Backup restaurado e validado
+
+Arquivo privado fora do Git/contextos: `C:/Users/Thiago Silva/AppData/Local/BarbeariaBackups/promocoes-8003/20261129T190722Z-5be5ed73/banco-8003.dump`. ACL usuário atual/SYSTEM. SHA256 `567b747165ab90549902c2379483bc2f5a28cb3ae0ac6877c3f3b746828dddd4` conferido; manifesto registra restore_verified=true. O dump contém dados reais/configuração e não deve ser publicado/anexado.
+
+Snapshot REPEATABLE READ READ ONLY compartilhado entre pg_dump e a comparação canônica. Nas restaurações, as contagens e SHA256 dos registros das12 tabelas coincidiram com a origem. Após migração da cópia,10 tabelas acrescentadas e hashes/contagens originais mantidos. PostgreSQL15.18 novo, tmpfs/loopback, sem conexão à Evolution; cada executor confirmou remoção do contêiner/dados. Repetir backup/validação na janela autorizada: o arquivo de preparação não inclui transações posteriores.
+
+### Comandos e resultados desta preparação, separados dos históricos
+
+| Comando | Resultado | Duração unittest |
+| --- | --- | --- |
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B preparar_promocoes_8003.py backup` |Backup consistente/protegido gerado, sem escrita na origem|não é unittest|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_8003_preparation.py -q` (primeira rodada) |7 executados;6 OK/1 falha de rollback SQLite|46.927s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_8003_preparation_postgresql.py --backup <arquivo privado acima>` (primeira rodada) |8 PostgreSQL OK, incluindo restauração|40.751s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_8003_preparation.py -q` (após correção) |7 SQLite OK|55.279s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_8003_preparation.py -k test_configured_factory -q` |1 SQLite adicional OK|17.180s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_8003_preparation.py -k test_startup_refuses -q` |1 SQLite adicional OK|4.524s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_8003_preparation_postgresql.py --backup <arquivo privado acima>` (ampliada, dois testes novos) |10 PostgreSQL OK, incluindo restauração repetida|138.333s|
+
+Falha SQLite: o savepoint externo podia ser efetivado sem BEGIN físico e escapar do rollback do chamador. Corrigida somente na candidata, inicializando a transação SQLite antes desse savepoint. Reexecução7 OK. Os2 cenários de startup foram acrescentados após aquela rodada e executados separadamente; cobertura final9 SQLite +10 PostgreSQL, sem falhas pendentes. Não é execução global da suíte Python. As evidências antigas das Fases1/2/3 e do financeiro continuam históricas, não foram reapresentadas como execução atual.
+
+Os testes conferem autorização antes de SQL, recusa de schema parcial/financeiro isolado, rollback da segunda criação e rollback externo, startup incompleto sem migração/robôs, painel autenticado após validação de schema e modo contingência preservando40 após pausa. Caixa/registro/relatório exatos e guardas testados em ASGI com dados fictícios; nenhuma rotina real de envio ou lifespan original foi iniciada nesses cenários. Build sem rede, recusa de ativação implícita em contêiner temporário sem rede, ausência de .env/banco herdado, sintaxe AST e Compose normal/contingência conferidos. `fontes.sha256.json` identifica os125 fontes/recursos da imagem, verificados sem divergência. Avisos conhecidos de depreciação/asyncio ocorreram sem falha.
+
+### Aplicação prevista, ainda não autorizada
+
+O documento operacional traz o bloco completo. Após aprovação do Revisor e autorização específica do usuário: conferir imagem/fontes e congelar edição local; parar somente app em janela; fazer novo backup consistente e restaurar/verificar; executar uma vez a CLI de migração em contêiner efêmero da candidata com `run --rm --no-deps app ... migrar_promocoes_8003.py --aplicar-autorizado`; validar; recriar somente app com `up -d --no-build --no-deps --force-recreate app`, usando Compose atual + candidato. Nunca `down -v`, reset de banco, remoção de volume ou recriação de db/Evolution. Esses comandos NÃO foram executados na8003.
+
+Impacto: breve indisponibilidade do app durante a janela, novos aceites exigidos nas reservas/caixa e loops temporariamente desativados no primeiro candidato. O banco e a Evolution ficam ativos. O endereço e credenciais atuais são mantidos; o código passa a ser a imagem congelada. O tempo da janela depende do backup/validação atuais, não das durações históricas. Nenhum dado fictício deve ser inserido/pago no banco em uso automaticamente.
+
+Reversão: antes de qualquer snapshot/pagamento novo, é possível abortar para a imagem/configuração anterior autorizada sem apagar tabelas aditivas. Após existirem garantias/histórico, é proibido voltar ao escritor legado ou desligar só o caixa. Usar o override de contingência aprovado, mantendo reserva/garantia/financeiro/guardas compatíveis e suspendendo novas reservas/remarcações. Se a candidata não executar, manter app suspenso até correção compatível. Não restaurar backup antigo sobre transações novas; conciliação de deltas/restauração integral exigem plano e autorização próprios. Nenhuma reversão destrutiva foi automatizada.
+
+### Risco real de WhatsApp no roteiro futuro
+
+Login redireciona à Agenda; abrir/recarregar/retornar à Agenda pode enviar aniversário elegível. Confirmar agendamento público/admin pode avisar cliente e barbearia; usar telefone fictício do cliente não impede aviso ao contato real da barbearia. Alteração/cancelamento públicos, aceite/cascata da fila e ações manuais de WhatsApp também podem enviar. Reativar robôs permite lembretes/aniversários/fila. Painel/pausa/cotação/health/relatório não têm envio direto localizado; o retorno do pagamento à Agenda pode disparar aniversário mesmo que o serviço de pagamento não envie. Loops0 não bloqueia os envios das rotas.
+
+Antes de qualquer roteiro manual real, aprovar perfis/cadastros/vagas/destinatários e quais mensagens poderão sair. Pagamento de teste no banco real baixa estoque e gera histórico financeiro imutável, sem limpeza automática. O roteiro Frontend anterior só está validado em descartáveis; não foi liberado para execução automática na8003 por esta preparação.
+
+**Aguardando autorização específica para aplicar a migração e parar/recriar o app da8003.** Autorizações separadas continuam necessárias para roteiro com mensagens reais e reativação de robôs. Nenhum commit, stage, push ao GitHub, deploy Fly.io, .env alterado, migração/restore no volume em uso ou alteração da Evolution.
+
+
+## Revisor - chat separado | Parecer de prontidão da ativação na porta 8003 | 29/11/2026
+
+**Plano aprovado para uma janela autorizada. Ativação pendente.** O inventário READ ONLY do Backend encontrou a origem sem tabelas opcionais. Para esse estado, a candidata acrescenta dez tabelas, sem reescrever registros legados. O procedimento exige confirmar novamente a estrutura e a imagem, parar somente o app, gerar backup da janela, verificar a restauração isolada, aplicar a migração em transação e recriar somente o app. DB, volume e Evolution permanecem. Conferi o construtor da aplicação, a validação de esquema antes do uso e a contingência que suspende novas garantias mantendo caixa/histórico. Após existirem valores garantidos, voltar ao escritor antigo põe essas garantias em risco; manter o caminho de contingência registrado.
+
+**Verificação independente.** SHA256 do backup privado coincide com a evidência do Backend e o manifesto indica restauração verificada; nenhum dado do arquivo foi exibido. Reexecutei dois testes SQLite descartáveis de configuração da factory e recusa de startup incompleto: 2 aprovados em 7,073 s. `git diff --check` passou. Os 9 SQLite e 10 PostgreSQL da preparação, incluindo restauração e hashes da cópia, são evidências do Backend. O menu por perfil no desktop e no celular e o roteiro são evidências do Frontend, conferidos no template e no registro. Não repeti restauração, PostgreSQL ou navegador.
+
+**Decisão operacional antes da aplicação.** Solicitar autorização específica para o backup da janela, a migração e a breve parada/recriação do app da porta8003. O candidato começa com loops desligados. Isso interrompe lembretes, aniversários periódicos e expiração automática da fila até reativação. As rotas ainda podem enviar mensagens, inclusive o GET da Agenda com aniversário elegível. Verificações iniciais devem usar health/esquema e não abrir a Agenda automaticamente. Roteiro real de agendar/pagar e reativação de robôs são decisões separadas, pois podem enviar mensagens ou produzir efeitos persistentes. Frontend não tem correção aberta neste recorte; após liberação, usar o roteiro registrado sem disparar fluxos não autorizados. Nenhuma instalação, deploy, migração na origem, reinício ou push foi feito por esta revisão.
+
+
+## Backend — Janela8003 autorizada e iniciada — 29/11/2026
+
+Autorização específica do usuário recebida para parar somente app, backup atualizado/restauração isolada, migração aditiva e recriação somente app. Parecer final de prontidão lido; branch preparacao/ambiente-seguro e status conferidos. Preflight confirmou125 fontes sem divergência, imagem candidata aprovada4dacef58588f, Compose com DB/Evolution/env/porta preservados e automações0. Reserva apenas por acréscimo na coordenação durante a operação; nenhum código/template será alterado. A sequência dependente só avança após sucesso da etapa anterior. Não abrir Agenda, seguir login, criar/pagar dados de teste ou acionar WhatsApp no banco real. Robôs e roteiro manual real continuam sem autorização. Volumes e Evolution preservados; sem stage/commit/push/deploy Fly.io. Resultados do backup da janela, validação e ativação serão acrescentados ao concluir.
+
+
+## Backend — Promoções ATIVADAS na instância8003 — 29/11/2026
+
+**Ativação concluída sob autorização específica do usuário e parecer de prontidão do Revisor.** Branch `preparacao/ambiente-seguro`. Painel: **http://192.168.18.154:8003/admin/promocoes**. A aplicação está saudável com painel, cotação/aceite nas reservas, caixa, histórico financeiro, relatórios, guardas de catálogo e sinal do menu montados conjuntamente. Não houve alteração de código durante a janela; registro por acréscimo e atualização do estado no documento operacional.
+
+### Sequência executada e verificação
+
+1. Preflight repetido:125 hashes sem divergência, imagem candidata aprovada `sha256:4dacef58588f87e5e2311a77328ef95385ae96c742d36a27a48ff01315244dcd`, Compose com db/Evolution/env/porta preservados e robôs0. READ ONLY encontrou as12 tabelas originais, sem opcionais.
+2. `docker --context desktop-linux compose -p barbearia-uso-real -f local_data/uso-real/compose.yaml stop app`: parou somente app. PostgreSQL e Evolution continuaram ligados. Backup atualizado gerado em seguida com a ferramenta aprovada; parada+backup medidos em3.062s.
+3. `.\.venv\compat311\Scripts\python.exe -X utf8 -B preparar_promocoes_8003.py backup`: snapshot consistente READ ONLY, arquivo privado fora do Git/contextos. Caminho `C:/Users/Thiago Silva/AppData/Local/BarbeariaBackups/promocoes-8003/20261129T221139Z-f31bf996/banco-8003.dump`; SHA256 `6368af4ebfb4d1fb60da6f23b84b58fbd781a0364031df2801384a33de665bf9`. É o backup efetivo da janela, distinto do backup da preparação anterior. ACL usuário/SYSTEM e manifesto preservados; nenhum dado de registro/credencial foi exibido.
+4. `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_8003_preparation_postgresql.py --backup <backup atualizado acima>`: **10 PostgreSQL aprovados em25.204s**, zero falhas/reexecuções. Restauração exclusivamente em contêiner novo/temporário com tmpfs/loopback e transportes externos bloqueados; contagens/SHA256 das12 tabelas coincidiram com o snapshot. A migração da cópia acrescentou10 tabelas sem alterar os registros originais. Executor confirmou remoção do contêiner/dados. Manifesto restore_verified=true e hash do arquivo conferidos antes de avançar. Dados fictícios dos testes auxiliares ficaram exclusivamente nos schemas descartáveis; nenhum foi inserido na origem.
+5. Com Compose atual + `compose.promocoes-8003.preparacao.yaml`, executado `run --rm --no-deps --pull never app /usr/local/bin/python -X utf8 -B migrar_promocoes_8003.py --aplicar-autorizado`. Sucesso: migração aditiva em transação, sem seed/backfill ou reescrita de dados antigos. Ainda com app parado, a comparação READ ONLY dos12 conjuntos de registros originais contra o backup permaneceu idêntica. Migração+comparação medidas em3.610s.
+6. Somente após sucesso, executado `up -d --no-build --no-deps --force-recreate app` com os dois arquivos Compose e o contexto aprovado. Apenas a aplicação foi recriada; db/Evolution não foram parados/recriados. O contêiner efêmero da migração foi removido por --rm.
+7. `GET /health` respondeu200/healthy. `GET /openapi.json` comprovou registro do painel e consultas pública/equipe/caixa sem executar esses handlers. `GET /admin/promocoes` anônimo respondeu303 para /login; a verificação não seguiu o redirecionamento nem fez login. Não houve GET da Agenda, cadastro/agendamento/pagamento de teste ou chamada de envio na instância real.
+8. Validação completa de schema por conexão READ ONLY no app servido: **22 tabelas públicas,10 opcionais compatíveis**,0 registros nessas opcionais no encerramento. Colunas/tipos/nulabilidade/PK/FK/uniques/checks/índices opcionais conferidos pela validação aprovada. Health200 e startup completo confirmados; mensagem de inicialização dos robôs ausente.
+
+O horário Docker da parada foi22:11:38Z (19:11:38 em America/Bahia) e o novo app iniciou22:14:34Z (19:14:34); cerca de2min56s até o início do novo processo, com saúde conferida em seguida. Não se declarou a duração do unittest como tempo da janela.
+
+### Estado preservado e controles ativos
+
+- App novo: `3ed60e48ac0f0caa4f84904de6dcb5c77e7d3dfc6a24416e1149c315dad0cb6d`, iniciado2026-11-29T22:14:34.388605041Z, imagem4dacef58588f. Endereço/porta mantidos. Agora usa imagem congelada e volume de logs original, sem bind da pasta app; editar código no VS Code não altera essa cópia em execução.
+- PostgreSQL permanece `202636af20c7595fa412b43d835fe45e8358de58eb4f6e568da9e10ba4aa2e66`, início2026-11-28T01:52:56.876910605Z. Mesmo volume `barbearia-uso-real_pg_data` em /var/lib/postgresql/data. Clientes, agendamentos, associações, serviços, produtos/estoque, configuração e demais tabelas originais preservados na comparação do checkpoint. Não houve restauração no volume em uso.
+- Evolution permanece `39593d52fda912c12ab7da7575ffd26bc119e28276cdd568f099b771ae105ff1`, início2026-11-28T01:52:56.795496153Z. Nenhuma configuração, sessão, credencial, volume ou reinicialização da Evolution foi alterada.
+- Flags no contêiner: `PROMOCOES_8003_ATIVAR=1`, `PROMOCOES_8003_AUTOMACOES=0`, `PROMOCOES_8003_CONTINGENCIA=0`. **Robôs temporariamente pausados**, conforme autorização: sem loops de lembretes/aniversários/expiração da fila iniciados por esta entrada.
+- Credenciais e variáveis existentes herdadas sem valores expostos ou edição de .env. Pagamentos antigos continuam estimativas identificadas; histórico exato começa nos pagamentos registrados após a ativação. Nenhuma garantia fictícia foi introduzida na origem.
+
+### Operação futura e próximos limites
+
+**Usar Compose atual + override aprovado nas futuras recriações autorizadas do app. Não executar recriação com somente o Compose base/imagem legada.** Isso poderia voltar ao escritor que ignora garantias. A imagem anterior continua armazenada para o plano de recuperação, mas depois de haver snapshots/pagamentos novos a via segura é contingência compatível, sem drop/restauração de backup antigo sobre novos dados. Plano em docs/PROMOCOES_ATIVACAO_8003.md.
+
+Frontend/Revisor podem conferir este registro. O roteiro de gravação no banco real, envio de WhatsApp, reativação de robôs e novas recriações continuam decisões próprias; não estão liberados por esta confirmação de saúde. Mesmo com robôs0, abrir Agenda/login com redirecionamento, criar/alterar/cancelar agendamentos, fila e ações manuais podem enviar WhatsApp real. Não navegar ou executar automaticamente esses caminhos para verificar o painel. As checagens desta janela ficaram somente nos endpoints seguros e no schema em leitura.
+
+Sem stage, commit, push ao GitHub ou deploy Fly.io. Sem mudança de código em app, configuração sensível, registros de teste reais, remoção de volume ou alteração de Evolution. Documentação e coordenação atualizadas para refletir a ativação concluída.
+
+
+## Decisão do usuário - Confirmação em um clique na área do cliente - 29/11/2026
+
+O usuário pediu remover o aceite separado da oferta na área do cliente. Ao confirmar o agendamento ou a remarcação com uma cotação válida e exibida para a seleção atual, o próprio clique no botão final autoriza enviar o token e o campo de aceite existentes. A melhor promoção aplicável continua calculada no servidor. Estimativas, carregamento e falhas não geram aceite. Se o servidor retornar 409 por mudança dos termos, mostrar o novo valor e aguardar outro clique no botão final, sem reenvio automático.
+
+Frontend deve restringir o ajuste aos formulários públicos Agendar e Editar, pois o JavaScript também atende Agenda administrativa e fila. Preservar edição equivalente, modo desligado, caixa e retornos atuais. Backend deve confirmar o contrato existente e apoiar as verificações de cotação, reserva e snapshot em banco descartável. As alterações seguem locais; preparar nova versão da imagem usada na porta 8003 apenas após validação e liberação do usuário. Nenhuma mudança aplicada nesta entrada.
+
+
+## Frontend - reserva da confirmação pública em um clique - 29/11/2026
+
+Vou ajustar `app/templates/cliente/resumo_promocoes.html` e `app/static/js/promocoes_cliente.js`. A confirmação em Agendar e Editar vai usar a cotação exibida para a seleção atual. O contrato já prevê o token e `promocoes_aceite=1`, além de 409 com a cotação atualizada. A edição equivalente mantém a garantia original. Agenda, fila e caixa conservam seus controles. A validação ocorrerá com dados descartáveis. A instância da porta 8003 não faz parte da execução.
+
+
+## Backend — Reserva e contrato: confirmação pública em um clique — 29/11/2026
+
+AGENTS.md, branch preparacao/ambiente-seguro, git status e decisão atual de confirmação em um clique conferidos. Reserva apenas de novos tests/test_promotions_client_one_click.py, tests/run_promotions_client_one_click_postgresql.py e acréscimos em docs/PROMOCOES_FASE2.md/nesta coordenação. Sem alteração de routers/serviços/modelos/contratos existentes, templates ou JS reservados ao Frontend. Não gerar, atualizar ou recriar a imagem da8003 antes da revisão/liberação. Banco, Evolution e robôs pausados permanecem como estão.
+
+Confirmação por revisão estática: o contrato atual já aceita promocoes_cotacao + promocoes_aceite=1 no mesmo POST público. Não existe uma etapa/endpoint separado obrigatório de aceite; pode ser o clique final após exibir cotação válida da seleção atual. Preservar campos/URLs, sessão do cliente, TTL600, revalidação sob lock,409 codigo=cotacao_desatualizada com cotacao completa e snapshot na mesma transação. Estimativa/token nulo, carregamento, erro e resposta atrasada não autorizam aceite.409 apenas reapresenta termos e espera outro clique final; sem reenvio automático. Edição equivalente mantém a exceção atual de garantia sem reprificação. Escopo Frontend somente Agendar/Editar públicos; admin/fila/caixa continuam com seus fluxos aprovados.
+
+Testes novos medirão GET de cotação seguido de um POST com ambos os campos, criação/remarcação,409 preservando reserva/snapshot anterior e notificações, novo clique explícito, rollback, token inválido/expirado/sessão, duplicidade, edição equivalente e desligado, em SQLite/PostgreSQL exclusivamente descartáveis/WhatsApp simulado. Isso comprova contrato HTTP/transação; cliques/visibilidade no navegador terão evidência própria do Frontend. Resultados serão acrescentados. Sem stage/commit/push ou alteração da8003.
+
+
+## Frontend - confirmação pública em um clique validada - 29/11/2026
+
+Em Agendar e Editar, o resumo de preços deixa de renderizar o botão separado **Aceitar este valor**. Ao confirmar uma nova reserva ou uma mudança de seleção, o botão final envia o token da cotação exibida para aquela seleção e `promocoes_aceite=1`. Estimativas, consultas em andamento e falhas ficam sem aceite. Um 409 com cotação atualizada mantém os campos, apresenta o novo preço e move o foco para o aviso. O formulário espera outra confirmação. A edição equivalente preserva a garantia original pelo caminho existente.
+
+| Cenário no Chromium | Resultado |
+| --- | --- |
+| Agendar, 375 px | A estimativa apareceu antes da escolha da hora. Confirmar durante a consulta não fez POST. Com R$ 40,00 exibidos, a primeira confirmação por Enter enviou o token correspondente. O 409 apresentou R$ 50,00 e preservou horário e serviço. Nenhuma reserva, revisão ou aviso simulado foi criado até o segundo Enter. O segundo POST enviou o novo token e o aceite, gravou uma reserva e navegou uma vez para Meus agendamentos. |
+| Editar, 1.440 px | A seleção equivalente salvou sem token e preservou a garantia de R$ 50,00 e sua revisão. Ao mudar o horário, o primeiro clique recebeu 409 e mostrou R$ 60,00. O horário antigo e a revisão vigente permaneceram até outro clique. A segunda confirmação registrou o novo horário e a revisão 2 pelo valor atualizado. |
+| Sessão expirada | O GET de cotação respondeu 401, apareceu a opção de entrar novamente e confirmar ficou sem POST. |
+| Criação com preço estável | Um clique enviou um POST com o token exibido e o aceite, e gravou uma reserva com garantia de R$ 60,00. |
+| Agenda, fila e caixa | A criação e a remarcação administrativas e a remarcação pela fila continuaram exigindo aceite separado. A criação administrativa preservou os filtros no retorno. O caixa aceitou os valores pelo seu controle próprio e gravou o pagamento. |
+| Promoções desligadas | Agendar e Editar voltaram pelo POST nativo com 303, sem os campos promocionais e sem snapshot para a reserva legada. |
+
+Verificação com Chromium headless 149.0.7827.55, templates, scripts e endpoints reais em loopback, SQLite em memória, Tailwind local e WhatsApp simulado. A oferta variou apenas na fixture. Conferi os tokens recebidos nos POSTs, as revisões e as reservas no banco descartável, o foco após o 409 e a largura de cada tela pública testada. A sintaxe JS e `git diff --check` passaram. Outros navegadores, aparelhos físicos e PostgreSQL ficaram fora da rodada Frontend.
+
+Quando esta versão for publicada com autorização, a etapa de agendamento do roteiro da porta 8003 usa apenas **Agendar e Enviar Aviso** para confirmar o preço e salvar. Em Editar, o botão é **Confirmar alteração**. Ambos podem acionar as notificações reais depois que o servidor salva. Esta versão foi validada localmente. A imagem da porta 8003, o banco em uso e a integração de WhatsApp real ficaram fora da execução. Sem stage, commit, push ou deploy.
+
+
+## Backend — Contrato público de um clique confirmado e testado — 29/11/2026
+
+**Compatível sem alteração do Backend.** Confirmação em um clique pode usar os campos existentes `promocoes_cotacao` e `promocoes_aceite=1` juntos no POST final de `/cliente/agendar/confirmar` ou `/cliente/editar/{id}`. O GET autenticado anterior apenas cota; não registra consentimento. Não há endpoint/etapa de aceite separado exigido pelo servidor. O clique final representa o aceite do preço exibido para a seleção atual; estimativa, carregamento, erro ou resposta de seleção antiga não devem gerar esse POST. Detalhamento acrescido em `docs/PROMOCOES_FASE2.md`.
+
+O serviço mantém assinatura/TTL600s, ator/nonce da sessão, seleção/origem, catálogo e regras elegíveis revalidados sob lock.409 `cotacao_desatualizada` conserva a reserva e o snapshot anteriores, devolve a cotação completa e exige outro clique final com novo token; não há reenvio automático. Reserva nova ou remarcação material e snapshot/revisão do líquido aceito são gravados juntos, antes do commit. Edição equivalente mantém a exceção atual de preservar garantia sem nova reprificação/aceite. Nenhum router, serviço, model, método, URL, campo ou código de resposta foi alterado nesta entrega.
+
+### Testes Backend executados nesta rodada (não são evidências históricas)
+
+| Comando na raiz do checkout | Resultado | Duração unittest |
+| --- | --- | --- |
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_client_one_click.py -q` |9 SQLite aprovados, zero falhas/erros|44.893s|
+| `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_client_one_click_postgresql.py` |9 PostgreSQL aprovados, zero falhas/erros|52.611s|
+
+Uma execução de cada comando, sem falha ou reexecução. Novos arquivos exclusivamente de apoio: `tests/test_promotions_client_one_click.py` e `tests/run_promotions_client_one_click_postgresql.py`. App ASGI/rotas reais com dados/sessões fictícios, SQLite em memória e PostgreSQL15.18 em contêiner próprio/tmpfs/loopback. WhatsApp substituído por AsyncMock, HTTP externo bloqueado e nenhum acesso ao banco da8003 ou uso de credenciais reais. Executor confirmou remoção do contêiner/dados. Logs de conflito e de falha de snapshot são cenários intencionais; não são falhas do unittest. AST/espaços dos dois arquivos e `git diff --check` passaram; avisos conhecidos de depreciação/asyncio sem impacto. Não foi reexecutada a suíte global Python.
+
+Evidência por cenário:
+
+- GET de cotação seguido de **um único POST final**, sem endpoint/botão separado de aceite, criou reserva com UUID da cotação e preço40 garantido. Remarcação em um POST alterou horário e revisão1→2, mantendo a anterior no histórico e a nova vigente40. Notificação simulada aconteceu uma vez e somente após gravação.
+- Mudança de catálogo80→100 depois da cotação criou409 mesmo com líquido ainda40. Nenhuma nova reserva/snapshot/aviso; novo clique explícito com token atualizado gravou bruto100/líquido40.
+- Pausa de oferta depois da cotação de uma remarcação material devolveu409 com novo valor80. Reserva/horário/garantia40 antigos ficaram intactos até outro clique aceitar os novos termos. Só então horário e snapshot novo80 foram confirmados juntos.
+- Estimativa sem token, aceite0, token adulterado/expirado, seleção alterada e outra sessão foram recusados409 sem criar reserva, revisão ou aviso.
+- Falha injetada no INSERT do snapshot reverteu tanto criação quanto remarcação públicas, incluindo a revisão/garantia antiga. Nenhuma notificação simulada foi disparada nessas falhas.
+- Edição equivalente manteve garantia40 mesmo após pausar a oferta e elevar catálogo para200, sem token ou revisão extra, preservando o comportamento aprovado.
+- Repetição do POST final não duplicou reserva/snapshot nem repetiu o aviso. Desligado, o formulário preservou303 e não consultou tabelas opcionais de Promoções.
+
+Esses testes comprovam contrato HTTP/transação; não contam cliques físicos no navegador. A evidência Chromium do Frontend está na entrada imediatamente anterior e é independente: criação/remarcação públicas,409 com segundo clique, Enter/foco, sessão expirada, edição equivalente, modo desligado e preservação de admin/fila/caixa. Não foi repetida pelo Backend. O Frontend manteve seus arquivos reservados; o Backend não editou JS/templates.
+
+### Revisão e instância em uso
+
+Reservas Backend encerradas; contrato/testes liberados ao Revisor para conferir junto da entrega Frontend. **Aguardar revisão e autorização antes de preparar/atualizar a imagem da8003.** Nenhum build, retag, recriação, migração ou acesso a página/banco real foi feito nesta rodada. Consulta somente de metadados confirmou app `3ed60e48ac0f0caa4f84904de6dcb5c77e7d3dfc6a24416e1149c315dad0cb6d`, imagem `sha256:4dacef58588f87e5e2311a77328ef95385ae96c742d36a27a48ff01315244dcd` e início2026-11-29T22:14:34.388605041Z inalterados. A versão nova de interface segue local; não declarar o clique único publicado enquanto não houver nova janela autorizada. Robôs pausados e Evolution preservados.
+
+Sem stage, commit, push ao GitHub, deploy Fly.io ou WhatsApp real acionado pelos testes. Entradas anteriores preservadas por acréscimo.
+
+
+## Revisor - chat separado | Confirmação pública em um clique aprovada | 29/11/2026
+
+O resumo compartilhado só renderiza o botão separado de aceite para contextos diferentes de cliente (`app/templates/cliente/resumo_promocoes.html:36`). O POST público usa o token da cotação atual e o aceite no clique final (`app/static/js/promocoes_cliente.js:252`–`:272`). A edição equivalente conserva a garantia, o 409 mostra os novos termos sem reenviar (`:299`–`:311`), e Agenda administrativa, fila e caixa mantêm seus controles de aceite. O Backend confirmou compatibilidade sem alteração de contrato.
+
+Reexecutei dois testes SQLite/ASGI descartáveis em 8,639 s, ambos aprovados: criação com um POST/garantia40 e remarcação com 409 que preserva a garantia até novo clique. Sintaxe JS e `git diff --check` passaram. Os nove SQLite e nove PostgreSQL da entrega Backend e os cenários Chromium do Frontend são evidências das respectivas frentes, sem reexecução integral nesta revisão.
+
+Nenhuma correção adicional para Frontend ou Backend neste recorte. O código está aprovado localmente, ainda fora da imagem em uso na porta 8003. Próxima ação, após liberação do usuário: Backend prepara nova imagem revisada e recria apenas o app, sem migração, preservando banco, Evolution, flags atuais e override aprovado. Verificar por health e recurso estático, sem abrir Agenda nem provocar envios reais. Registro somente por acréscimo, sem build, recriação, stage, commit ou push.
+
+
+## Backend — Atualização autorizada da8003: clique único público — 29/11/2026
+
+Parecer final aprovado e autorização específica do usuário lidos. Branch preparacao/ambiente-seguro/status/AGENTS.md conferidos. Comparação das125 fontes da imagem ativa identificou somente os dois arquivos revisados: app/static/js/promocoes_cliente.js e app/templates/cliente/resumo_promocoes.html. Backend/entrada/migrações permanecem iguais. Imagem anterior preservada em barbearia-promocoes-8003:anterior-clique-20261129-4dacef58588f; novo contexto selecionado em C:/Users/Thiago Silva/AppData/Local/BarbeariaPreparacao/promocoes-8003/7e5bf09813f54794b9b10c7c8cccb089.
+
+Operação limitada a construir nova imagem e recriar apenas app com Compose atual + override aprovado. Não executar migração, seed, testes de gravação reais, Agenda/login/redirecionamentos ou WhatsApp. Preservar banco/volume/Evolution/credenciais/flags atuais, incluindo robôs0. Reserva somente de registros documentais por acréscimo; nenhum fonte servido será editado. Resultados de health e hash do JS servido serão acrescentados ao concluir. Sem stage/commit/push ou deploy Fly.io.
+
+
+## Backend — Clique único público PUBLICADO na8003, sem migração — 29/11/2026
+
+**Atualização concluída após parecer do Revisor e autorização específica do usuário.** Branch `preparacao/ambiente-seguro`. Agendar/Editar públicos agora usam a versão revisada da confirmação pelo botão final. O contrato de token/aceite, a revalidação/409 e o snapshot atômico não mudaram. Administração, fila e caixa mantêm seus controles aprovados.
+
+### Preparação e operação realizadas
+
+AGENTS.md, coordenação e git status conferidos. Comparação com os125 hashes da imagem ativa anterior apontou somente `app/static/js/promocoes_cliente.js` e `app/templates/cliente/resumo_promocoes.html`; nenhum serviço/router/model/schema/entrada/migração foi alterado. Imagem anterior4dacef58588f preservada em `barbearia-promocoes-8003:anterior-clique-20261129-4dacef58588f`, compatível com as três fases/garantias/histórico.
+
+Gerado contexto selecionado sem .env/banco/credenciais em `C:/Users/Thiago Silva/AppData/Local/BarbeariaPreparacao/promocoes-8003/7e5bf09813f54794b9b10c7c8cccb089`.125 hashes conferidos novamente antes da recriação. Build executado com `docker --context desktop-linux build --pull=false --network=none --tag barbearia-promocoes-8003:candidata <contexto acima>`, usando o mesmo runtime/dependências locais, sem download/atualização. O app anterior continuou ativo durante a construção.
+
+Antes de aplicar, configuração do Compose candidato comparada em memória com o ambiente do app em execução, sem imprimir valores sensíveis. Todas as variáveis atuais e flags foram mantidas. Apenas o app foi recriado com o Compose real `local_data/uso-real/compose.yaml` + `compose.promocoes-8003.preparacao.yaml`, projeto barbearia-uso-real e contexto atualizado, pelo comando `up -d --no-build --no-deps --force-recreate app`. Não houve stop/up de DB/Evolution, comando de migração, seed, restauração ou teste de gravação no banco em uso.
+
+### Verificação da atualização (não é nova execução dos testes históricos)
+
+- `GET http://192.168.18.154:8003/health`: **HTTP200/healthy**.
+- `GET http://192.168.18.154:8003/static/js/promocoes_cliente.js` com no-cache/identity: **HTTP200**, bytes SHA256 `2b8c3c4da16b4f37c1208566fffe98c41aa5a0e874ff7ce8d03d0e05dc4c7d54`, exatamente os do script revisado no contexto/checkout. A requisição baixa o arquivo, sem executá-lo/navegar formulários.
+- Arquivos na imagem em execução conferidos por hash, sem importar app/lifespan em outro processo: JS acima e template público SHA256 `51e41fcb6d9e12044cac3c12990181e58bb443418531301385033437931adba1`, ambos idênticos à cópia aprovada.
+- Nova imagem servida: `sha256:c980d2822db0dc6de6dd7b3078482f03ef4c99ac8599de2ec913073bee084ac1`. Novo app: `e43e94e42c543a7e6469020c38198a31482a94142ceebf1b83bd2354ee5408f0`, início2026-11-29T23:06:22.660533945Z (20:06:22 em America/Bahia). Recriação até health medida em**5.985s**. Não é a duração de um teste de navegador ou medição exata de indisponibilidade.
+- Ambiente completo do app comparado antes/depois em memória e preservado. Flags continuam `PROMOCOES_8003_ATIVAR=1`, `PROMOCOES_8003_AUTOMACOES=0`, `PROMOCOES_8003_CONTINGENCIA=0`: **robôs temporariamente pausados**.
+- PostgreSQL mantém ID `202636af20c7595fa412b43d835fe45e8358de58eb4f6e568da9e10ba4aa2e66` e início2026-11-28T01:52:56.876910605Z. Evolution mantém ID `39593d52fda912c12ab7da7575ffd26bc119e28276cdd568f099b771ae105ff1` e início2026-11-28T01:52:56.795496153Z. Volumes/configuração permaneceram nos mesmos contêineres; não houve troca de banco, volume ou sessão da Evolution.
+
+A verificação desta publicação limitou-se ao health, recurso estático e metadados/hashes de arquivos/configuração. Não abriu Agenda/login/área de cliente, não seguiu redirecionamentos, não criou/remarcou/pagou agendamento de teste e não acionou WhatsApp real. O schema já instalado foi apenas validado pelo startup aprovado em leitura; nenhum migrador foi executado. As evidências9 SQLite/9 PostgreSQL e Chromium do clique final continuam sendo as rodadas descartáveis anteriores aprovadas; não foram declaradas reexecutadas no ambiente real.
+
+### Estado operacional
+
+Atualizar a página da área do cliente carrega o script novo; a confirmação final envia o token exibido e o aceite juntos, e409 continua exigindo outra confirmação explícita após mostrar os termos novos. O botão separado permanece em admin/fila/caixa conforme o recorte. A abertura da Agenda e os fluxos de gravação podem enviar mensagens reais mesmo com robôs0; não realizar esses testes automaticamente.
+
+Continuar usando o override aprovado em futuras recriações autorizadas e não voltar ao escritor legado. O contexto atual foi atualizado no documento `docs/PROMOCOES_ATIVACAO_8003.md`. Painel permanece em http://192.168.18.154:8003/admin/promocoes . Qualquer reativação de robôs ou roteiro com dados/envios reais depende de decisão própria.
+
+Sem migração, edição de .env/credenciais ou configurações atuais, alteração de PostgreSQL/Evolution, stage, commit, push ao GitHub ou deploy Fly.io. Entradas anteriores preservadas por acréscimo.
+
+
+## Frontend - reserva e proposta de contrato para prévia do alerta de Promoções - 29/11/2026
+
+Reservo `app/templates/admin/promocoes.html`, uma parcial dedicada à prévia e ao resultado em `app/templates/admin/alerta_promocao.html` e acréscimos nesta coordenação. O painel tem dois caminhos de ativação: salvar como ativa e ativar uma promoção pausada na lista. Proponho o mesmo resumo nos dois, para serviço avulso e combo, com a oferta, o texto integral, o total de clientes elegíveis e a consequência do botão de confirmar. Pausa, exclusão, produtos e edição de oferta já ativa preservam o fluxo atual, salvo contrato publicado com outro recorte.
+
+**Para o Backend validar antes da integração**
+
+- Confirmar possibilidade de usar a própria resposta HTML de salvar/alternar para a prévia, com os POSTs existentes, CSRF, admin/super_admin e um token de confirmação calculado no servidor. A prévia precisa ser somente leitura. A confirmação deve reaproveitar a operação original e poder reapresentar uma prévia se texto, seleção ou conjunto de elegíveis mudar, sem autorizar o disparo anterior.
+- Dados necessários para a prévia: identificação/título da oferta, texto final com quebras de linha, número inteiro de clientes elegíveis, indicação explícita de que a confirmação programará o aviso, motivo de ausência de envio quando aplicável e campos de confirmação/retorno autorizados. Proposta inicial para discussão: contexto `alerta_previa` com `titulo`, `texto`, `total_elegiveis`, `vai_enviar`, `motivo` e token de confirmação. O Frontend não montará nem reformatará o texto e não receberá a lista ou os telefones.
+- Confirmar como o resultado volta ao painel, quais estados o Backend garante e quais quantidades cada estado representa. A interface deve distinguir alerta em fila, aviso efetivamente enviado e ativação sem aviso, incluindo público vazio. Se os estados forem entregues por mensagem de sessão no redirecionamento, fornecer os campos disponíveis ao renderizar o painel.
+- Informar a chave que habilitará a ponte e a condição quando a expedição estiver desligada. Confirmar a validade do token/códigos de conflito e o destino após cancelar a prévia de uma edição. Informar se a mensagem é idêntica para todos os destinatários.
+
+Enquanto aguardo o contrato, preparo o componente visual isolado com dados de fixture. Validação em navegador com serviço de um dia, combo de vários dias, horário restrito e público vazio, sem disparos reais, uso da porta 8003 ou publicação.
+
+## Frontend - prévia visual do alerta validada em fixture - 29/11/2026
+
+Preparei a parcial `app/templates/admin/alerta_promocao.html` com o título da oferta, quantidade de clientes, consequência da ativação, motivo de ausência de envio, texto em formato literal e estado após confirmação. O texto da mensagem conserva as quebras de linha e é escapado como texto comum. O componente separa a indicação de fila do estado de ativação sem aviso.
+
+| Cenário fictício | Resultado visível a 375 e 1.440 px |
+| --- | --- |
+| Serviço avulso de um dia | Data única, 1 cliente elegível e aviso em fila após confirmar na fixture. |
+| Combo de vários dias | Datas inicial e final, 18 clientes elegíveis e aviso em fila. Acentos, emoji, marcadores, quebras de linha e caracteres como `<` e `&` foram preservados. |
+| Combo com horário restrito | Faixa das 14h às 16h no texto recebido e 5 clientes elegíveis. |
+| Público vazio | Nenhum cliente elegível, motivo visível e ativação sem aviso no resultado simulado. |
+| Envio desligado | 4 clientes elegíveis na fixture e indicação explícita de ativação sem aviso. |
+
+Chromium headless 149.0.7827.55, template real da parcial e Tailwind compilado localmente em loopback. As 10 combinações renderizaram sem rolagem horizontal. A fixture conferiu o foco no título e a navegação por Enter para voltar e confirmar. Texto, contagens, controles de confirmação/retorno e resultados foram simulados. A rodada não mede a regra de elegibilidade, a persistência ou o transporte do Backend. Nenhum telefone, disparo real, acesso à porta 8003 ou publicação.
+
+**Pendente de alinhamento.** A parcial fica disponível para integração assim que o Backend publicar as condições dos POSTs, os campos e os estados definitivos. O painel atual segue com suas ações existentes. A confirmação em produção e o disparo permanecem fora desta entrega.
+
+
+## Backend — reserva: desenho de avisos promocionais WhatsApp — 29/11/2026
+
+Branch preparacao/ambiente-seguro e AGENTS.md conferidos. Solicitação atual é proposta e prova isolada, sem ativação. Reservo somente `docs/PROMOCOES_AVISOS_WHATSAPP.md`, `tests/promotional_alert_proposal_support.py`, `tests/test_promotions_alert_proposal.py` e acréscimos nesta coordenação. Não editarei os templates reservados pelo Frontend nem routers, models, migrações, main/lifespan, configurações ou serviços ativos.
+
+Impactos mapeados: faltam consentimento persistido, descadastro e marcador imutável de primeira ativação. O CRUD tem dois caminhos (salvar ativa e alternar); ambos precisam futuramente produzir uma campanha transacional, sem HTTP no POST. A fila opcional existente distingue aceito_api de incerto e tem deduplicação atômica; seu worker atual filtra lembretes/aniversários. O protótipo usará apenas SQLite em memória e transporte injetado simulado. Contrato proposto será publicado para os componentes de prévia/resultado do Frontend, sem afirmar integração já implementada. Porta 8003, PostgreSQL, Evolution e segredos ficam preservados.
+
+
+## Backend — proposta de avisos promocionais e contrato para Frontend — 29/11/2026
+
+**Desenho publicado, não ativado.** Li AGENTS.md, código atual e as duas entradas do Frontend (reserva e fixture visual). Branch permanece `preparacao/ambiente-seguro`. Documento de referência: `docs/PROMOCOES_AVISOS_WHATSAPP.md`, especialmente “Contrato proposto ao Frontend”. Esta entrada responde às solicitações da prévia; não significa que os endpoints já estão disponíveis nem que o Frontend já aprovou a integração.
+
+### Decisões do desenho e lacunas verificadas
+
+Cliente/model/schema atuais não possuem consentimento de ofertas. Promoção tem UUID/versão/ativa, mas não primeira ativação. É necessário consentimento explícito com evidência e telefone vinculado, supressão por destino e marcador/campanha únicos pelo UUID da promoção. Não inferir opt-in de cadastro, aniversário ou agendamento. O normalizador atual não comprova telefone/WhatsApp válido; usar validação sintática separada e conservadora, sem alterar consumidores atuais. Telefone+ano do login tampouco comprova posse.
+
+Somente serviço avulso e combo na primeira ativação: tanto salvar ativa quanto alternar de nunca ativada para ativa. Edição já ativa, pausa, exclusão, produto e reativação não repetem aviso. Público = destinos únicos com consentimento vigente para o telefone, cliente existente e sem supressão. Primeira ativação sem público/expedição registra motivo e não dispara retroativamente. Proposta conservadora para ofertas legadas sem histórico: marcar como consumidas sem envio; regra de legado precisa ser aprovada antes da instalação.
+
+Campanha/intenção/audiência congelada participam do commit da promoção; HTTP somente após commit em worker próprio, sem reutilizar/ativar robôs de aniversário/fila. Falha de transporte não reverte promoção, reserva, caixa ou estoque. Falha SQL antes do commit é erro de persistência, não envio: rollback integral e sem afirmar sucesso. A fila existente já oferece registro único atômico, token de reserva e classificação aceito_api/rejeitado/incerto; ampliar produtores/montagem exige trabalho posterior. Incerto não terá reenvio cego e aceito_api não será anunciado como entregue/lido.
+
+Descadastro proposto por link opaco individual: GET somente confirmação, POST com token/CSRF revoga e cancela pendentes/reservados de marketing de todas as campanhas/aliases. Mensagens transacionais preservadas. Link nunca permite reinscrever, nem revela telefone; prever no-store/no-referrer e logs sem token. Uma operação já marcada enviando pode chegar após o descadastro; não prometer recolher HTTP iniciado. Nenhum “responda SAIR” enquanto não houver webhook de entrada autenticado e funcional (não encontrado no código). Endereço público HTTPS funcional do descadastro é pré-requisito para liberar expedição real; localhost/URL somente da rede não basta.
+
+### Resposta ao Frontend: prévia, confirmação e status
+
+A proposta aceita **prévia HTML nas URLs POST existentes**, com os campos atuais, CSRF `csrf_token` e acesso admin/super_admin preservados. Sem ponte habilitada, comportamento atual continua. Não editar o painel para chamar endpoints inexistentes nesta etapa.
+
+- Entrada adicional: `alerta_acao=prever` retorna200 com validação/contagem, sem escrita. `alerta_acao=confirmar` reenvia formulário original + `alerta_token` + `alerta_confirmacao=1`. Quando a ponte estiver instalada/habilitada, primeira ativação elegível sem esses campos também exige prévia, sem bypass pelo POST antigo.
+- Token:600s, sessão/operador, operação salvar/alternar, identidade/versão da promoção ou nonce persistente da criação, termos/texto/catálogo, digest HMAC do público/evidências e estado do expedidor. É independente da cotação/aceite de agendamento e não contém lista de telefones. Novo cadastro exige idempotência por nonce; essa parte não está implementada pelo protótipo.
+- Contexto `alerta_previa`: `titulo`, `texto`, `total_elegiveis`, `vai_enviar`, `motivo`, `codigo_motivo`, `descadastro_personalizado`, `texto_observacao`, `token`, `validade_segundos`, `acao`, `retorno`. `texto` é modelo integral montado no servidor a partir da regra; somente o link de descadastro será substituído individualmente. Mostrar essa observação: as mensagens não serão idênticas byte a byte. Não personalizar nome nem entregar lista/telefones ao navegador. Escapar no Jinja e preservar quebras de linha.
+- Texto inclui serviços (combo exige todos juntos), benefício exato Decimal, datas/dias/limites de horário/fuso, profissionais e instrução para acessar a área pública, escolher opções elegíveis e confirmar cotação. Não inventar preço anterior, cupom ou vaga garantida. Link do sistema vem de configuração confiável, nunca do formulário/Host arbitrário.
+- Mudou texto, regra/catálogo, seleção, público mesmo mantendo contagem, consentimento ou expedição:409 HTML com `alerta_codigo=previa_desatualizada`, nova prévia e campos originais; **sem ativar/salvar/enfileirar e sem confirmação automática**. Token expirado:409 `previa_expirada`; token adulterado/ator divergente/aceite ausente403; entrada inválida400; ausente404. Formular POSTs normal funciona sem JS.
+- Cancelar não salva: criação -> `/admin/promocoes`; edição -> `/admin/promocoes?editar=<id>`; alternar -> painel/página validados pelo servidor. Não usar `next` arbitrário.
+- `vai_enviar=false`: motivo explícito de público vazio, expedição desligada, primeira ativação já consumida, alvo não contemplado, oferta vencida/sem dia possível, descadastro indisponível ou ausência de benefício efetivo. Pode confirmar ativação sem aviso. Benefício efetivo/preço do catálogo, calendário e URL pública ainda precisam de implementação/testes específicos, sem alegação de que o protótipo os concluiu.
+- Sucesso mantém303 ao painel. Sessão carrega só UUID do resultado; o banco fornece `alerta_resultado` com `campanha_id`, `estado`, `codigo_motivo`, `titulo`, `detalhe`, `quantidades` e `status_url`. Estados agregados: `sem_aviso`, `em_fila`, `concluida`, `concluida_com_ocorrencias`. Estados individuais: pendente/reservado/enviando/aceito_api/rejeitado/incerto/cancelado. Não rotular aceito_api como entrega.
+- Quantidades: `planejados`, `pendentes`, `reservados`, `enviando`, `aceitos_api`, `rejeitados`, `incertos`, `cancelados`; planejados é a soma dos demais, inclusive intenção durável ainda não materializada como pendente, sem dupla contagem. Falhas podem aparecer enquanto ainda há fila.
+- GET proposto `/admin/promocoes/avisos/{campanha_id}/status`: admin/super_admin, JSON do resultado sem PII,200/401/403/404/503 e no-store. Polling só na seção visível e com trabalho, intervalo5s, sem alterar notificações atuais. Rota ainda não montada.
+- Chaves propostas: `app.state.promocoes_avisos=None` (ponte ausente/desativada), configuração específica do adaptador `expedicao_habilitada=False`. Não reaproveitar `PROMOCOES_8003_AUTOMACOES`, não ativar lembretes. Se expedição desligada na primeira ativação, confirmar sem aviso e registrar motivo; se desligada após enfileirar, worker fica pausado, respeitando a validade ao retomar.
+
+**Para o Frontend:** parcial visual atual pode continuar com fixtures; aguardar instalação do Backend e revisão antes de ligar ações reais. O contrato está liberado para avaliação e ajuste das fixtures; o aceite de integração de ambas as partes permanece pendente. Não editei `app/templates/admin/promocoes.html` nem `admin/alerta_promocao.html`, preservando a reserva e o trabalho do Frontend.
+
+### Prova com transporte simulado — resultados próprios desta proposta
+
+Arquivos criados: `docs/PROMOCOES_AVISOS_WHATSAPP.md`, `tests/promotional_alert_proposal_support.py`, `tests/test_promotions_alert_proposal.py`. Somente fixtures em tests: nenhum model/router/worker ativo/migração foi criado ou alterado. Único arquivo compartilhado alterado por mim: esta coordenação, por acréscimo.
+
+Comando nas duas rodadas:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alert_proposal.py -q
+```
+
+- Rodada inicial: **24 testes em31.274s — OK**, sem falhas.
+- Revisão da prova: acrescentei pausa antes da expedição/reativação e pausa específica do expedidor após commit; ajustei a fixture para cancelar imediatamente pendentes na pausa da oferta.
+- Rodada final: **26 testes em33.780s — OK**, sem falhas. Reexecução por ampliação de cobertura; não são50 testes distintos.
+
+Cobertura: serviço/combos e3 benefícios Decimal, termos e restrições completos, limites únicos, normalização/telefone inválido/aliases e opt-in, prévia sem escrita, ativação sem HTTP, duplo clique SQLite concorrente e reativação sem duplicidade, público alterado com contagem igual, mudanças de regra/nome/expedidor, expiração/adulteração/sessão/aceite do token, zero destinatários, modo desligado e sem envio retroativo, produto/regra vencida, link individual com confirmação lógica de descadastro/idempotência/supressão de aliases, cancelamento antes do envio, pausa/alteração de termos, rejeição/timeout após commit sem reverter promoção, máximo3 retentativas comprovadamente seguras, validade da campanha, erro SQL/rollback integral, contadores de status e preservação de mensagem transacional.
+
+**Isolamento efetivo:** cada teste cria arquivo SQLite exclusivo em diretório temporário e o remove no cleanup (refina a previsão inicial “em memória”). Imports de models podem configurar `app.database` indiretamente; ambiente transitório de import aponta para SQLite em memória, mas seu engine global não é usado. Sessions da prova usam somente engine próprio descartável. Conexão externa/HTTP bloqueados por mocks; transporte AsyncMock injetado na fila existente. Sem main/lifespan, servidor, leitura de dados reais, env/credenciais ou acesso a Docker/8003/Evolution.
+
+Limites: é prova do desenho, **não integração pronta**. Não monta os POSTs/CSRF reais nem página HTTPS de descadastro; não cobre criação com nonce, calendário completo/teto de validade pela data final, benefício efetivo conforme preços, novo opt-in/posse/reinscrição, materialização em lotes ou concorrência PostgreSQL/descadastro durante HTTP. Isso está no plano anterior à expedição real. A validade da fixture é24h; proposta final limita também pelo fim da regra. Não foi rodada a suíte Python completa nesta entrega.
+
+**PostgreSQL histórico separado:** nenhuma nova rodada PostgreSQL foi executada nesta proposta. As evidências anteriores das fases1/2/3, preparação/ativação8003 e clique único continuam registradas nas entradas próprias, sem reaproveitar seus totais como validação de avisos.
+
+### Próximos passos e limites mantidos
+
+Revisor/Frontend avaliam contrato, políticas de legado/validade/consentimento-reinscrição. Depois, implementar em pequenas etapas: estruturas opcionais/migração rascunho e consentimento/descadastro; prévia/confirmação transacionais; worker/materializador específico; integração das telas; testes SQLite/PostgreSQL concorrentes e revisão. Consentimento e descadastro públicos funcionais devem preceder qualquer disparo.
+
+A instância8003 permanece na imagem aprovada do clique único, sem recriação, ativação de avisos, alteração do banco existente, Evolution ou robôs. Nenhum envio real, migração persistente, edição de .env, stage, commit, push ou deploy. Histórico do Frontend e resultados anteriores preservados.
+
+Revisão final: `git diff --check -- docs/COORDENACAO_AGENTES.md` sem erro de whitespace; Git apenas avisou sobre conversão LF/CRLF futura, sem normalização nesta entrega. AST dos dois arquivos Python e UTF-8/espaços finais dos três arquivos novos conferidos. A primeira tentativa dessa leitura AST dentro do sandbox não conseguiu acessar o interpretador uv; repetida com execução autorizada, passou. Isso não foi falha/reexecução da suíte: as rodadas24/26 acima passaram na primeira execução de cada versão.
+
+
+## Revisor - chat separado | Parecer de desenho dos avisos promocionais | 29/11/2026
+
+Favorável a prototipar em descartáveis. Preservar a primeira ativação, consentimento explícito, legado sem disparo retroativo, descadastro separado de mensagens transacionais e resultado “aceito pela API”. Os 26 testes cobrem a prova do desenho segundo a entrega Backend. Esta revisão foi documental, sem reexecução.
+
+Antes da expedição real, fechar opt-in/reinscrição com verificação de posse do número, rotação da chave HMAC sem perder supressões, retenção e acesso às cópias de destino/texto. A instância 8003 tem endereço de rede local; o bloqueio de expedição continua até validar URL HTTPS pública de descadastro e confirmar que proxy/aplicação não registram o token. Fechar prazo operacional, janela de envio e limites de lote/público. Pausa ou revogação tem fronteira concorrente antes do envio; validar ambos os sentidos em PostgreSQL descartável e manter resultado incerto sem repetição automática. Frontend deve deixar explícito o efeito de confirmar ou ativar sem aviso e exigir novo clique após 409, sem exibir destinatários individuais. Nenhum disparo real, publicação ou alteração na 8003 autorizado por este parecer.
+
+
+## Frontend - reserva da prévia e do resultado do contrato de avisos - 29/11/2026
+
+Li `docs/PROMOCOES_AVISOS_WHATSAPP.md` e o parecer do Revisor. Reservo `app/templates/admin/promocoes.html` e `app/templates/admin/alerta_promocao.html`. Vou preparar a renderização somente quando a resposta trouxer `alerta_previa` ou `alerta_resultado`. A fixture local vai simular os POSTs já documentados, inclusive 409 com novo token, o redirecionamento e os totais agregados. O clique após 409 virá de um novo formulário renderizado pelo servidor. Nesta etapa, o painel normal não chamará rotas novas, não haverá polling nem montagem da ponte, e nenhuma informação individual será mostrada.
+
+Para a futura montagem, a confirmação precisa receber `valores` e `selecionados` com os campos originais. Em `alternar`, fornecer `chave`, `versao` e `ativa` do POST, além de `csrf_token` no contexto de ambas as operações. O fingerprint do Backend deve usar termos normalizados, já que os grupos de IDs do painel são reconstruídos a partir de conjuntos.
+
+
+## Backend — reserva: fechamento do ciclo de consentimento e concorrência dos avisos — 29/11/2026
+
+Parecer documental do Revisor lido e branch preparacao/ambiente-seguro/status/AGENTS.md conferidos. Reservo acréscimos em `docs/PROMOCOES_AVISOS_WHATSAPP.md` e nesta coordenação, além de novos `tests/promotional_alert_lifecycle_support.py`, `tests/test_promotions_alert_lifecycle.py` e `tests/run_promotions_alert_lifecycle_postgresql.py`. Não alterarei templates/routers/models/serviços ativos, migrações ou configurações. A prova anterior26 testes permanece identificada como histórica.
+
+Escopo: fechar opt-in/posse/descadastro/reinscrição, rotação HMAC/retenção e limites operacionais; demonstrar em SQLite temporário e PostgreSQL novo exclusivo que revogação/pausa cancelam pendentes e reservas de envio em ambas as ordens concorrentes, preservando incerto sem repetição automática. Transporte simulado e HTTP externo bloqueado; nenhuma ação sobre8003/Evolution/banco em uso. Nenhuma expedição real será implementada/ativada enquanto descadastro público HTTPS e ausência de tokens nos logs não forem validados separadamente.
+
+
+## Backend — contrato de consentimento fechado e concorrência validada SQLite/PostgreSQL — 29/11/2026
+
+**Entrega local do contrato e da prova; nenhum disparo implementado na aplicação.** Parecer do Revisor respondido. Referência normativa para esta etapa: `docs/PROMOCOES_AVISOS_WHATSAPP.md`, seção “Contrato fechado para implementação isolada — ciclo de consentimento”. Ela substitui os pontos anteriormente em aberto sobre posse/reinscrição, validade, janela e volume. Branch permanece preparacao/ambiente-seguro.
+
+### Decisões para Frontend/Revisor
+
+- Marketing exige opção separada/desmarcada, texto versionado e manifestação do próprio cliente, sem impedir agendamento. Telefone+ano do login não serve de prova de posse. Não migrar clientes legados para opt-in e não aceitar funcionário/importação como adesão do titular.
+- Novo desafio de6 dígitos,5min, uso único, hash HMAC dedicado, clienteUUID+telefone exato+sessão+versão do texto+geração de consentimento. Máximo5 erros, reenvio mínimo60s e3 desafios/h por telefone; completar limitação3/h por titular e6/h por origem confiável antes de instalação. Público somente ativo e verificado. Códigos não aparecem no banco em claro, URL, logs ou DTO. Fixture entrega o código apenas à função do teste; não existe endpoint/transporte de OTP ativo.
+- Reinscrever exige novo aceite e novo código posterior à revogação. Código antigo, desafio pendente anterior, mudança de telefone, alias ou edição do cadastro não retiram supressão. Novo consentimento não ressuscita campanha cancelada/incerta. Novo telefone começa sem autorização. Identidades e aliases ambíguos permanecem sem marketing até resolver titularidade.
+- GET do descadastro só apresenta confirmação; POST com token individual+CSRF revoga e cancela marketing pendente/reservado em todas as campanhas do destino. Não exige login, não mostra telefone nem muda mensagens transacionais. Link antigo continua podendo revogar depois de reinscrição. Cópias de corpo/destino não vão para painel/status, que mostram agregados.
+- Rotação HMAC: UUID estável de supressão, índices versionados e leitura das versões antiga/nova; canônico mínimo cifrado com chave de dados separada para reindexação. Não retirar chave/índice antigo antes de auditar100% de cobertura. Caso não seja possível reindexar, preservar consulta antiga e bloquear expedição dos casos não resolvidos, sem perder descadastros. Implementação criptográfica/rotação ainda não foi criada/testada nesta prova.
+- Retenção operacional: texto/destino por envio até30dias após terminal, depois remover cópias pessoais preservando dedup e estado; evidência de preferência24meses após revogação/substituição; hash OTP apagar em24h após terminar/expirar, metadados mínimos7dias. Supressões mínimas e hashes dos links expedidos sem expiração automática. Acesso restrito; backups pessoais com ciclo máximo30dias e restauração que reaplique revogações posteriores antes de worker. Isso é contrato, não rotina de limpeza instalada nem alteração do backup existente.
+- Validade da campanha = menor de primeira ativação+24h e fim da regra às23:59:59.999999 America/Sao_Paulo, persistido UTC. Não prorrogar por pausa/retry/janela. Marketing todos os dias09:00 inclusive até19:00 exclusivo; sem janela útil antes de vencer, cancelar. Horário da promoção continua sendo de atendimento.
+- Público máximo1000 destinos únicos; acima disso, `publico_excedido`, não truncar lista e só permitir ativação sem aviso com motivo claro. Materialização100 por transação; expedição até25 tentativas/ciclo60s,1 HTTP simultâneo global, mínimo2s entre inícios, máximo100 inícios/h móvel global incluindo retries. Lease120s com renovação15s; contadores compartilhados. São limites internos, não garantias/cotas da Evolution. Lotes/lease/limite global ainda precisam de implementação própria.
+- Frontend mantém prévia/409/novo clique/303 anteriores. Contrato novo da preferência e DTOs estão documentados (endpoints ainda não montados). Prévia passa a informar política1, expiração UTC, janela/fuso e limite de público; qualquer mudança de política também invalida o token. Confirmar programa fila sujeita à validade, não garante entrega; ativar sem aviso precisa mostrar motivo. Não ligar templates a rotas inexistentes.
+
+### Fronteira concorrente verificada
+
+Fixture usa mutex transacional de marketing (PostgreSQL advisory184556/7301; linha de controle SQLite), tomado pela revalidação antes de marcar enviando e por pausa/revogação. Reserva breve termina antes de disputar o mutex; não manter transação durante transporte.
+
+| Ordem verificada em ambos os bancos | Resultado observado |
+| --- | --- |
+| Revogação ganha o mutex antes do início do envio | Cancela pendente/reservado; zero chamadas ao transporte. |
+| Pausa ganha o mutex antes do início do envio | Cancela pendente/reservado, oferta inativa; zero chamadas ao transporte. |
+| Worker marca enviando antes da revogação | Revogação conclui sem esperar HTTP simulado; tentativa já iniciada permanece registrável, resultado incerto e sem repetição. |
+| Worker marca enviando antes da pausa | Pausa conclui sem esperar HTTP simulado; tentativa já iniciada permanece incerta e sem repetição. |
+
+Em PostgreSQL, cada segunda operação foi comprovadamente bloqueada por lock não concedido do seu backend, observado em `pg_locks`, antes de liberar a primeira por barreira. Não é teste dependente apenas de sleep. Em SQLite, transações reais de escrita e barreiras controlam a ordem; não há alegação de observação pg_locks nesse banco. A janela entre commit de enviando e HTTP existe: não prometer impedir a última tentativa após essa fronteira.
+
+Também verificados resultado explicitamente incerto e worker morto depois de marcar enviando: recuperação mantém incerto, não chama transporte de novo e não desfaz a promoção. Pausa/revogação não convertem incerto para pendente. Testes de códigos confirmam que contadores persistem mesmo quando a verificação falha.
+
+### Arquivos e comandos executados
+
+Somente acréscimos nos dois documentos (`docs/PROMOCOES_AVISOS_WHATSAPP.md` e esta coordenação) e novos arquivos de prova:
+
+- `tests/promotional_alert_lifecycle_support.py`: preferências/desafios/gate exclusivamente de fixture, usando a fila real existente e as políticas puras de prazo/janela/limite.
+- `tests/test_promotions_alert_lifecycle.py`:21 cenários compartilhados, transporte AsyncMock, SQLite exclusivo temporário e bloqueio de rede.
+- `tests/run_promotions_alert_lifecycle_postgresql.py`: mesmos21 casos em schema próprio de PostgreSQL novo, reaproveitando runner seguro existente, sem aceitar URL/banco em uso.
+
+SQLite:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alert_lifecycle.py -q
+```
+
+- Rodada inicial: **21 testes em27.848s — OK**.
+- Revisão da prova: explicitei a persistência do estado pendente_verificacao ao solicitar código para preferência não ativa e acrescentei a asserção correspondente.
+- Rodada final: **21 testes em27.957s — OK**.
+
+PostgreSQL (resultados próprios, separados do histórico):
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alert_lifecycle_postgresql.py
+```
+
+- Rodada inicial: **21 testes em58.954s — OK**.
+- Rodada final, após a mesma revisão: **21 testes em59.548s — OK**.
+- Python3.11.15, PostgreSQL15.18 na imagem local já disponível. Cada rodada criou seu próprio container PostgreSQL com tmpfs, porta aleatória apenas127.0.0.1, credenciais fictícias e schema isolado por caso. HTTP externo/WhatsApp bloqueados. Nenhum pull, Compose ou reinício do Docker Desktop. Runner confirmou remoção de cada container e seus dados ao concluir.
+
+Nenhuma falha em qualquer rodada; reexecuções por revisão da fixture, não por corrigir servidor/banco real. A rodada final PostgreSQL em paralelo com SQLite emitiu diagnósticos de debug asyncio de0.125s/0.109s, sem falha ou timeout dos cenários. São21 cenários exercitados em cada banco, não84 cenários distintos. Durações acima são do unittest e não incluem todo o ciclo de criação/remoção do container.
+
+**Histórico preservado separado:** a prova anterior26 SQLite/33.780s e os testes anteriores das fases1/2/3/8003/clique único não foram reexecutados nem somados a estes totais. Nenhuma suíte Python completa foi executada nesta entrega.
+
+### Bloqueio operacional e próximos passos
+
+Expedição real continua desativada. A prova parte de expedicao=False e https_validado=False; somente as fixtures simulam habilitação para exercitar os casos. Não houve verificação de URL pública HTTPS, OTP real ou disparo real. A8003 possui endereço LAN e não satisfaz o gate por estar acessível localmente.
+
+Antes de habilitar qualquer transporte real: implementar endpoints de preferências/posse/descadastro com autorização/CSRF, provar HTTPS público/certificado/POST funcional e ausência de token nos logs de proxy/aplicação/erros/analytics (inclusive scanner GET), registrar evidência ligada à configuração e obter autorização operacional. Testar rotação, retenção/purga, limites compartilhados/lotes/leases e integração com o CRUD real sob a mesma ordem de locks; a prova atual não implementa esses componentes. Preço/garantia/estoque e relatórios continuam intactos. Sem atualizar imagem ou reiniciar8003 nesta etapa.
+
+Nenhuma alteração em app/templates/routers/services/models/main, schema/banco em uso, migrações persistentes, .env, PostgreSQL/Evolution existentes ou robôs. Sem stage, commit, push ou deploy. Coordenação e pareceres do Frontend/Revisor preservados por acréscimo.
+
+## Frontend - contrato de avisos validado no painel em ambiente descartável - 29/11/2026
+
+Revisei o contrato em `docs/PROMOCOES_AVISOS_WHATSAPP.md` e o parecer do Revisor. O painel e a parcial renderizam a prévia quando recebem `alerta_previa` e o resultado quando recebem `alerta_resultado`. A confirmação usa um formulário HTML com o POST original, `csrf_token`, os campos da operação, `alerta_acao=confirmar`, `alerta_token` e `alerta_confirmacao=1`. Para solicitar a primeira prévia, o painel mantém o POST existente, usando a regra do contrato para a ausência de `alerta_acao`. Isso preserva o fluxo atual enquanto o Backend não entrega esse contexto.
+
+| Cenário fictício | Evidência no Chromium a 375 e 1.440 px |
+| --- | --- |
+| Salvar serviço avulso de um dia | O texto completo do formatter da prova Backend apareceu com as mesmas quebras de linha e caracteres especiais. A tela mostrou 1 cliente elegível, a observação sobre o link individual de descadastro e **Ativar e programar avisos**. O resultado simulado exibiu 1 planejado e depois 1 aceito pela API. |
+| Ativar combo de vários dias, com faixa de 14h a 16h | A mensagem incluiu os serviços juntos, datas, dias da semana, horário com fuso, profissional, instruções de agendamento, condições da garantia e o marcador de descadastro. A primeira confirmação encontrou 409. A prévia reapareceu com o texto atualizado, 10 elegíveis em lugar de 12 e outro token. O foco foi ao aviso. A fixture permaneceu sem ativação e sem outro POST até nova confirmação por Enter. |
+| Prévia expirada | O 409 de expiração reapresentou a mensagem e o público, com token novo. A nova confirmação preservou os campos de criação, inclusive a descrição multilinha e os valores repetidos de seleção. |
+| Público vazio e expedição desligada | Tanto 0 elegíveis quanto 4 elegíveis com expedição desligada exibiram **Ativar sem aviso**, com o motivo correspondente. O resultado mostrou ativação sem aviso. Cancelar a prévia de público vazio voltou pelo GET indicado, sem confirmação. |
+| Resultado agregado | Os quatro estados ficaram visíveis tanto com trabalho ainda em fila quanto no resultado final simulado. No combo, o desfecho mostrou 7 **Aceito pela API**, 1 **Falha**, 1 **Resultado incerto** e 1 **Cancelado**, totalizando 10 planejados. O HTML ficou sem nomes, telefones, listas de destinatários ou links individuais. |
+| Ponte ausente | A ação anterior retornou 303 pelo formulário existente e manteve o aviso genérico de conclusão. |
+
+Chromium headless 149.0.7827.55, templates reais, Tailwind local e aplicação de teste no loopback. As rotas da fixture simularam as respostas do contrato, conferiram CSRF, campos e tokens fictícios e contaram os POSTs. A rodada não executou a validação, a persistência, o worker, a seleção real de público ou os endpoints da aplicação. Sem rolagem horizontal nas larguras medidas. Sem polling nesta etapa. Não acessei a porta 8003, não usei banco ativo e não enviei WhatsApp.
+
+Para a montagem futura, o 409 de expiração também precisa devolver `alerta_previa` com token renovado, os dados originais e o destino de retorno validado, tal como ocorre no de prévia desatualizada. Em `alternar`, o Backend deve devolver no contexto a chave, versão e estado ativo da operação original. A interface mostra os totais fornecidos na renderização do painel. A atualização em tempo real fica para quando a rota de status estiver montada e autorizada.
+
+### Complemento após a publicação da política de expedição
+
+A seção mais recente do contrato acrescentou janela, prazo e limite à prévia. A parcial agora exibe esses dados quando recebidos em `janela_envio`, `expira_em` e `limite_publico`, em área própria. O horário de envio fica separado do horário do atendimento na mensagem, e o prazo aparece identificado em UTC. A política que vincula a confirmação continua sob responsabilidade do token do Backend.
+
+Reexecutei os fluxos em 375 e 1.440 px. Nas 14 combinações finais, também conferi janela de 09:00 a 19:00 em America/Sao_Paulo, prazo fictício em UTC e limite de 1.000. Com 1.001 elegíveis, a prévia manteve a contagem integral, indicou o motivo e ofereceu **Ativar sem aviso**. Os casos de 409 e os quatro resultados agregados passaram novamente. Ambiente descartável com HTTP simulado, sem envio nem acesso à porta 8003.
+
+
+## Revisor - chat separado | Fechamento do desenho e das provas de avisos promocionais | 29/11/2026
+
+**Aprovado no escopo de desenho, provas e interface simulada.** A entrega Backend fixou opt-in separado, comprovação do número, revogação/reinscrição, retenção, prazo e janela de envio. A evidência registrada é de 21 casos em SQLite e 21 em PostgreSQL, incluindo os dois sentidos da concorrência de pausa/revogação e resultado incerto sem repetição. O Frontend montou prévia, motivo de ativação sem aviso, 409 com nova confirmação e contagem agregada; conferi formulários e parcial e as evidências Chromium da fixture. O painel não exibe lista de clientes nem confunde aceitação pela API com entrega. Revisão estática e git diff --check, sem repetir as baterias.
+
+**Próxima integração.** O router real de Promoções ainda não produz alerta_previa/alerta_resultado. Ainda faltam a estrutura opcional, os endpoints reais de preferência, comprovação e descadastro, a integração transacional da ativação e o worker/materializador. Antes de expedição, validar HTTPS público do descadastro, supressão e retenção/rotação, limites compartilhados e ausência de tokens nos logs. O máximo de mil destinos não garante que todos caberão no tempo restante: com o teto de cem tentativas por hora e a validade da regra, a prévia deve distinguir público elegível de expedição programada e explicar que pendentes podem expirar. Sem presumir entrega ou prolongar a validade para esgotar a fila.
+
+Backend deve implementar em partes e liberar endpoints validados com transporte simulado. Frontend deve validar a ponte real após liberação e manter os fluxos atuais com a ponte desligada. A porta 8003 e os envios reais permanecem fora da revisão. Registro unicamente por acréscimo.
+
+
+## Frontend - preparação para validar as rotas reais de avisos - 29/11/2026
+
+Li o parecer de fechamento. O router em `app/routers/admin_promocoes.py` ainda não retorna `alerta_previa` nem `alerta_resultado`, e a rota de status ainda não foi publicada. Reservo apenas a parcial `app/templates/admin/alerta_promocao.html` e, após a liberação, os pontos de integração no painel. Vou distinguir a contagem de elegíveis da prévia do total de avisos programados após confirmação e informar que pendentes podem expirar.
+
+**Para o Backend.** Quando o router estiver liberado, registrar o contrato efetivo, a forma de montá-lo com banco descartável e transporte injetado, e como gerar mudança de público/termos e avançar os estados do envio sem WhatsApp real. Confirmar a flag, os campos para o total efetivamente programado, janela e prazo e a consulta de status. Até a liberação, o teste de regressão do modo desligado pode usar o router existente. O fluxo ligado do teste visual permanece simulado. A porta 8003 fica fora das verificações.
+
+
+## Backend — reserva da implementação local dos avisos em três etapas — 29/11/2026
+
+Parecer final de desenho/interface/provas lido. Branch preparacao/ambiente-seguro e status conferidos; há mudanças anteriores e templates reservados pelo Frontend. Autorização atual permite implementar localmente as três etapas, sem instalação persistente/publicação. Reservo novos models/serviços/routers opcionais de ofertas WhatsApp, rascunho `migrar_avisos_promocionais.py`, templates novos mínimos de preferências/descadastro, testes/runner descartáveis e documentação por acréscimo. Na etapa2 será necessária mudança direcionada em `app/routers/admin_promocoes.py`, preservando a ponte ausente/303; templates administrativos existentes continuam com o Frontend. Não alterarei main/lifespan, entrada/override/imagem8003, .env ou configuração da Evolution.
+
+Ordem:1 consentimento/posse/descadastro com estrutura isolada e testes reais de endpoints;2 prévia/nonce/primeira ativação na mesma transação, com público elegível separado de programados e risco de expiração;3 materializador/worker simulado/status com limites compartilhados. Publicarei contratos e baterias SQLite/PostgreSQL de cada etapa. Nenhum transporte real será conectado: a emissão exige simulacao explícita e injeção nos testes, mantendo a expedição real bloqueada até avaliação pública HTTPS separada.
+
+## Frontend - avisos programados e regressão do modo desligado - 29/11/2026
+
+A prévia identifica o **público elegível** e mantém a janela e o prazo de campanha fornecidos pelo servidor. A confirmação informa que avisos pendentes podem expirar. O resultado usa `quantidades.planejados` para **Avisos programados**, inclusive zero na ativação sem aviso. Os estados de aceitação pela API, falha, resultado incerto e cancelamento mantêm seus contadores.
+
+| Verificação no Chromium headless 149.0.7827.55 | Resultado em 375 e 1.440 px |
+| --- | --- |
+| Fluxo ligado, em fixture HTTP | 14 combinações passaram, incluindo serviço avulso, combo, público vazio, expedição desligada, público acima do limite, expiração da prévia e mudança de público/texto. Janela e prazo apareceram na prévia. O 409 atualizou o token, mostrou o novo público e aguardou outra confirmação. O resultado mostrou o total programado, com zero quando a operação ficou sem aviso. |
+| Modo desligado, router real de Promoções em SQLite em memória | Admin no celular e super_admin no desktop salvaram uma oferta fictícia, pausaram e reativaram. Os seis POSTs devolveram 303, enviaram CSRF, não enviaram campos `alerta_*` e não fizeram consulta de status. Conferi as versões e estados persistidos no banco descartável. |
+
+A fixture do fluxo ligado simulou as respostas, sem montar o worker ou o transporte. O teste desligado montou apenas o router real atual em loopback, sem o lifespan principal, banco em uso ou WhatsApp. Tailwind local, sem rolagem horizontal nas larguras testadas. Ainda aguardo a liberação da implementação das etapas 2 e 3 para testar prévia, confirmação e status pelas rotas reais com transporte simulado. Porta 8003, publicação e envio real ficaram fora da execução.
+
+
+## Backend — avisos etapa1: endpoints reais liberados para Frontend descartável — 29/11/2026
+
+Contrato real em `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md`, etapa1. Consentimento/posse/descadastro opcionais implementados sem montar main/8003. GET de preferências entrega contexto+CSRF, POST verificar-posse usa telefone do próprio cliente e transporte simulado, POST confirmar-posse confirma contadores inclusive em erro, POST preferências revoga. Descadastro público GET somente leitura e POST CSRF/capacidade revoga, sem expor telefone e sem invalidar links antigos na reinscrição. Preferências separadas do login/preço; sem opt-in legado. Middleware ASGI redige token do scope externo do access logger, mas HTTPS/proxy públicos continuam não validados.
+
+Arquivos novos: model BaseOfertas10 tabelas, rascunho de migração explícita, política e serviço/router opcionais, duas páginas mínimas novas. Não editei templates administrativos reservados ao Frontend. Construtor exige chaves independentes em memória e simulação explícita; nenhuma configuração de ambiente foi alterada. Telefones cifrados/HMAC versionado; rotação/reindexação preserva supressão e token nos testes. Nenhum transporte Evolution ou loop real conectado.
+
+Comandos: `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_integration.py -q` e `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alerts_integration_postgresql.py`. SQLite inicial11 em54.097s OK. PostgreSQL inicial11 em32.479s falhou com11 erros no setup por comparação de CHECK IN refletido como ANY/ARRAY; nenhum caso funcional passou nessa rodada. Ajustei os CHECKs novos para expressão OR equivalente, mantendo validação estrita, e repeti: **11 SQLite em54.534s;11 PostgreSQL em49.148s;ambos OK**. Somente bancos temporários exclusivos, PostgreSQL15.18/loopback/tmpfs e mocks de WhatsApp; container removido após cada rodada. Resultados anteriores de desenho e de fases de preços continuam separados.
+
+Frontend pode integrar esses DTOs em fixture montada; não chamar na8003, onde não estão instalados. Ainda faltam etapa2(painel/primeira ativação) e etapa3(fila/status), que seguem nesta autorização local. Sem banco em uso/migração persistente/env/8003/Evolution/stage/commit/push/deploy.
+
+
+## Backend — avisos etapa2: ponte real do painel liberada para Frontend descartável — 29/11/2026
+
+Contrato em `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md`, etapa2. O router real agora produz alerta_previa/alerta_resultado apenas quando CentralAvisos é montado explicitamente; sem ponte mantém URLs/CSRF/303. Não editei templates administrativos do Frontend. A prévia diferencia total_elegiveis/total_programados e inclui a advertência de expiração no campo motivo já renderizado pela parcial atual; também publica aviso_expiracao e política/janela/validade/limite em campos dedicados para o Frontend melhorar o layout. Não prometer entrega nem prolongar prazo para esgotar fila.
+
+Criação ativa e primeira ativação de rascunho conhecido exigem prévia/aceite. Campos originais preservados em409 de termos/público/catálogo ou expiração, com token novo e novo clique. Confirmação revalida sob mutex e locks, salva promoção+campanha+intenções na mesma transação; falha reverte tudo, sem HTTP. Recibo por nonce impede promoção/campanha duplicada no POST concorrente. Legado/desconhecido não dispara retroativamente. Pausa/alteração/exclusão cancelam pendentes e não modificam preço garantido ou relatórios.
+
+Comandos: `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_activation.py -q` e `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alerts_integration_postgresql.py --etapa 2`. Inicial SQLite21 em106.448s OK incluiu11 casos da etapa1 importados; ajustada descoberta para10 próprios. Depois dos locks, parêntese omitido na consulta multilinha causou10 erros de importação SQLite8.417s/PostgreSQL9.375s; corrigido e verificado AST. **Finais10 SQLite em54.849s;10 PostgreSQL em52.656s;ambos OK**. Contêineres PostgreSQL novos/tmpfs/loopback removidos após cada rodada. Nenhum envio real; resultados da etapa1 e provas anteriores separados.
+
+Frontend pode validar os POSTs reais em app descartável montado com CentralAvisos, inclusive rascunho -> alternar, reenvio idempotente,409 e resultado sem aviso. Nenhum endpoint novo disponível em8003. Etapa3 fila/status segue nesta autorização, sem montagem automática/env/produção/migração persistente/stage/commit/push/deploy.
+
+
+## Backend — avisos etapa3 e fechamento local: contratos reais liberados ao Frontend — 29/11/2026
+
+**Três etapas implementadas e testadas localmente; expedição real desativada.** Contrato de referência: `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md`. Revisão final anterior lida; esta implementação substitui as fixtures como fonte dos novos endpoints, mas não instala recurso na8003. Entradas/pareceres do Frontend/Revisor preservados por acréscimo.
+
+### Estado final dos contratos
+
+1. Preferência/posse/descadastro: endpoints opcionais reais com sessão do próprio cliente/CSRF; código6 dígitos5min/5erros; rate limit persistido; consentimento sem comprovação fica fora do público. Descadastro GET somente leitura e POST funcional/capacidade/CSRF; reinscrição exige novo aceite e código. Hashes dos links antigos permanecem válidos. Telefones e cópias de conteúdo cifrados; índices HMAC versionados; reindexação testada sem perder supressões. Não exige mudar o login/agendamento existente.
+2. Painel: CentralAvisos habilita ponte explícita por app.state; mantém POSTs/CSRF/303 e comportamento anterior ausente. Prévia/409 com token novo e campos originais; novo clique sempre obrigatório. Primeiro aceite grava promoção+campanha+intenções atomicamente, sem HTTP. Recibo por nonce evita duplicidade concorrente. Rascunhos conhecidos podem ter primeira ativação; legado/desconhecido permanece sem disparo retroativo. Pausar/alterar/remover cancela pendentes, não retira garantias de preço.
+3. Fila/status: novo ExpedidorOfertas apenas explícito/simulado, sem loop/lifespan e sem import/uso da Evolution. Materializador retomável100 por lote; payload cifrado e link individual gerado uma vez; UNIQUE campanha/destino. Lease global120s, timeout15s, até25 tentativas/ciclo60s, mínimo2s entre inícios,100/h compartilhados. Hora09:00–19:00 America/Sao_Paulo e prazo de até24h limitado pela regra, sem extensão para esgotar fila. Resultado incerto/interrupção após início não repete. Falha de transporte não desfaz promoção.401/403 do transporte pausa marketing.
+
+**Frontend: público elegível e programação são distintos.** alerta_previa inclui total_elegiveis/total_programados e aviso_expiracao; motivo também mostra esses totais e que pendentes podem expirar, sendo visível na parcial atual sem alterar seus arquivos. Com off/motivo impeditivo há N elegíveis e0 programados. Com1001, não truncar, mostrar limite e ativar sem aviso. Programados são intenções, não promessa de envio/recebimento. Novos campos de política/expira_em/janela/limite continuam publicados. Conflito de versão de rascunho agora atualiza metadados da operação na nova prévia409, sem salvar até novo aceite.
+
+GET real opcional `/admin/promocoes/avisos/{campanha_id}/status`: admin/super_admin,200 JSON/no-store;401 não autenticado,403 recepção/outros,404 desconhecido/UUID inválido,503 genérico. Retorna estado agregado/codigo_motivo/total_elegiveis/total_programados/quantidades/status_url/expira_em, sem telefone/lista/texto individual. Planejados é soma dos estados, incluindo intenções ainda não materializadas. Aceito pela API não é entregue/lido. Sem polling ou botão de disparo adicionado pelo Backend; Frontend pode integrar consulta na área visível conforme contrato.
+
+### Histórico, retenção e preservação
+
+Schema opcional final tem11 tabelas em BaseOfertas: inclui evidência cifrada de adesão/posse/revogação, para preservar histórico na reinscrição. Checkpoint da etapa1 tinha10 e continua histórico. Manutenção explícita remove payloads terminais após30dias sem apagar dedup/estado, hash OTP24h após expiração, desafios/contadores após7dias e cópias pessoais de evidências revogadas/substituídas após24meses. Mantém supressão mínima e hashes dos links. Nada disso foi agendado no banco em uso. Não foi alterado o rascunho antigo de envios/UUID nem a fila de lembretes/aniversário; a fila promocional é isolada para evitar instalar/ativar incidentalmente aqueles componentes.
+
+Arquivos novos: `app/models/ofertas_whatsapp.py`; `app/services/ofertas_whatsapp_politica.py`, `ofertas_whatsapp_service.py`, `ofertas_whatsapp_campanhas.py`, `ofertas_whatsapp_worker.py`; `app/routers/ofertas_whatsapp.py`; duas páginas mínimas em `app/templates/cliente/preferencias_ofertas.html`/`descadastro_ofertas.html`; `migrar_avisos_promocionais.py`; três baterias reais e runner PostgreSQL; documento de implementação. Arquivo existente alterado: `app/routers/admin_promocoes.py`, com guardas para ponte opcional. Não editei os templates administrativos reservados ao Frontend, JS, models antigos, caixa/relatórios/agenda, main, entrada/override8003, env ou dependências.
+
+### Testes próprios da implementação (histórico de preços/provas separado)
+
+Checkpoint etapa3:
+
+- `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_worker.py -q`: **16 em102.837s — OK**.
+- `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alerts_integration_postgresql.py --etapa 3`: **16 em106.574s — OK**, container próprio removido.
+
+Depois acrescentei o histórico cifrado/retencão24meses, atualização de versão na prévia e público excedido sem truncamento. Estado final do código de aplicação:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p 'test_promotions_alerts_*.py' -q
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alerts_integration_postgresql.py --etapa todas
+```
+
+**41 SQLite em273.094s — OK;41 PostgreSQL em264.877s — OK.** Cobrem conjuntamente APIs reais de consentimento/posse/descadastro/CSRF/perfis/limites, rotação/HMAC, histórico, prévia/termos/catálogo/público/expiração/versão, aceite e rollback atômico, duplo clique concorrente, rascunho/reativação, off/legado, destinatários cifrados/materialização retomável, manutenção de prazo/retencão, lease, limite100/h, timeout/incerto/recuperação e quatro ordens das corridas de pausa/revogação. PostgreSQL observou contenção real em pg_locks antes de liberar a primeira operação. Nenhuma falha nessas rodadas finais.
+
+Acrescentei somente um teste de combo completo depois dessas rodadas (sem mudar código de aplicação), para validar percentual/serviços/dias/datas/faixa/profissional até o transporte simulado:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_worker.py -k combo_real -q
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alerts_integration_postgresql.py --etapa 3 --somente test_combo_real_com_restricoes_ate_transporte_simulado
+```
+
+**1 SQLite em12.989s — OK;1 PostgreSQL em11.459s — OK.** No conjunto são42 cenários novos por banco, executados como41+1 (não uma única rodada42). Os comandos de todas as etapas agora selecionam42; não foram declarados reexecutados como42. O teste de combo também exercita o espaçamento entre dois envios simulados com relógio fictício. Contêiner próprio removido.
+
+Regressão do painel existente com ponte ausente:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_admin.py -q
+```
+
+**21 em86.274s — OK**, incluindo permissões, CSRF, identidade/versão, IDs reutilizados, GET somente leitura, CRUD/rollback e preservação de snapshots/preços passados. Não é a suíte Python completa do repositório. Falhas intermediárias e suas reexecuções das etapas1/2 estão registradas nos checkpoints anteriores; não foram omitidas nem somadas a estes totais. Avisos de depreciação Pydantic/TemplateResponse e debug asyncio não foram tratados como falhas nem corrigidos fora do escopo.
+
+Isolamento: SQLite temporário exclusivo; PostgreSQL15.18 novo em tmpfs, porta aleatória127.0.0.1 e schema por caso, credenciais fictícias, sem pull. Runners confirmaram limpeza dos containers/dados em todas as rodadas, inclusive falhas anteriores. Mocks de WhatsApp/HTTP e sockets externos bloqueados. Aplicações ASGI de teste sem lifespan, sem navegar Agenda ou conectar dados reais. Nenhum teste HTTPS público; domínio .example é fixture.
+
+### Liberação e pendências antes de qualquer instalação/emissão real
+
+Frontend está liberado para montar os três contratos reais em ambiente descartável; validar layout/fluxo de preferência+OTP, prévia/novo clique409 e status com estes endpoints, mantendo ponte ausente nos ambientes atuais. Páginas novas são mínimas/funcionais; não substituem seu acabamento. Revisor pode revisar a implementação e as evidências, não só o desenho.
+
+Expedição real e verificação real de posse continuam desativadas por construção: os métodos dependem de simulacao explícita e transporte injetado; expedicao_real_habilitada é sempreFalse. Não montar/ativar na8003. Antes disso faltam revisão independente e integração do Frontend, validação pública HTTPS/certificado/POST funcional de descadastro e ausência de tokens nos logs de proxy/aplicação/erros/analytics, revisão de chaves/backup/restauração e autorização operacional separada. Roteamento ASGI redigido não substitui essa prova pública.
+
+Também registrar para a revisão: alteração/exclusão de cliente pelos escritores antigos é detectada na consulta/revalidação antes de enviar e a manutenção cancela remanescentes; não foram adicionados hooks de cancelamento síncrono nesses escritores nesta tarefa. Rotação de chave de dados e operação de backup não foram automatizadas nem aplicadas no banco em uso. Esses pontos devem ser fechados antes de expedição real, sem alegar instalação de rotinas que não existem.
+
+Tudo permanece local. Sem alteração ou consulta à8003/banco em uso/Evolution/robôs, migração persistente, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Verificação da implementação local de avisos | 29/11/2026
+
+**Backend aprovado no recorte reexecutado.** O código entrega preferência, comprovação, descadastro, primeira ativação transacional, status e expedidor simulado. O GET de descadastro não modifica o banco e o POST exige CSRF. O adaptador declara `expedicao_real_habilitada=False` e o ciclo disponível exige modo simulado. Não há montagem em main ou na entrada da 8003. Reexecutei três testes em ambiente descartável, aprovados em 59,696 s: descadastro, modo desligado do painel e expedição real desligada. Os 41+1 casos de SQLite e PostgreSQL são evidência do Backend, sem reexecução integral nesta revisão. `git diff --check` passou.
+
+**Frontend ainda precisa validar a ponte com rotas reais.** O último registro do Frontend cobre fixtures, prévia, 409, total programado, expiração e regressão do modo desligado. A renderização atual já consome os contextos que o Backend passou a produzir; falta evidência de navegação integrada pelo navegador com endpoints reais em fixture. Também falta integrar preferências/OTP e status, respeitando os limites publicados. Não foi executado navegador pelo Revisor.
+
+**Limites.** Manter o recurso local e a 8003 intacta. Antes de envio real, permanecem pendentes a prova de descadastro público HTTPS com ausência do token nos logs, os ajustes operacionais de chaves/backup e autorização separada. Backend apoia o contrato e corrige apenas lacunas confirmadas na ponte. Registro somente por acréscimo, sem ativação, disparo real, stage, commit, push ou deploy.
+
+
+## Frontend - reserva da validação integrada de avisos no navegador - 29/11/2026
+
+Li a liberação das três etapas e `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md`. Reservo a parcial `app/templates/admin/alerta_promocao.html` e `app/static/js/promocoes_avisos_status.js` para conectar o resultado agregado à consulta real da campanha, somente quando o Backend fornecer o status no painel. Os POSTs do painel e o fluxo sem a ponte ficam como estão. Validação com SQLite exclusivo, horários fictícios e transporte injetado, sem tocar na porta 8003.
+
+**Encontrado no fluxo de preferências.** O HTML atual permite solicitar o código. O POST abre uma resposta JSON e a página não oferece campo para confirmar o código. O GET HTML de preferências também usa uma política CSP que impede scripts e consultas de mesma origem. A confirmação pode ser exercitada pelo navegador contra o endpoint real, com o código capturado pelo transporte simulado. Essa evidência será identificada como teste do endpoint. Para concluir a interface do cliente numa etapa separada, alinhar com o Backend uma resposta HTML para os POSTs ou permitir uma ponte de mesma origem apenas nas preferências. A CSP e o fluxo sem JavaScript do descadastro público permanecem independentes.
+
+
+## Backend — reserva de apoio à montagem descartável do Frontend — 29/11/2026
+
+Parecer do Revisor e solicitação de montagem do Frontend lidos. Branch preparacao/ambiente-seguro/status/AGENTS.md conferidos. Reservo somente `tests/frontend_avisos_fixture.py`, `tests/test_frontend_avisos_montagem.py`, `docs/AVISOS_FRONTEND_FIXTURE.md` e acréscimos nesta coordenação. Templates/JS do Frontend e código da aplicação ficam preservados até existir lacuna reproduzida na integração.
+
+Prepararei uma montagem reutilizável das rotas reais de preferências, painel e status com SQLite temporário próprio, CentralAvisos/worker reais e transporte inteiramente em memória. Controles de fixture servirão somente para selecionar perfis fictícios, consultar código/mensagem simulados, mudar catálogo/público, avançar relógio e executar ciclo/maintenance. Execução opcional apenas127.0.0.1/porta livre, com bloqueio de saídas externas, sem main/lifespan/Agenda/Evolution ou configuração real. Nenhuma mudança na8003, banco em uso, .env ou expedição real; sem stage/commit/push/deploy.
+
+### Achado reproduzido no primeiro aceite de uma prévia estável
+
+No navegador, Salvar promoção enviava `ativa=0&ativa=1` para uma oferta marcada como ativa. O Backend assina os campos recebidos, mas o formulário de confirmação reproduz somente o estado efetivo, `ativa=1`. A primeira confirmação sem nenhuma mudança retornou 409. Reservo também `app/templates/admin/promocoes.html` para enviar um único valor no modo ligado: a caixa marcada envia `ativa=1`; desmarcada usa o padrão inativo já aceito pelo router. O modo desligado mantém os campos anteriores. Vou repetir também a gravação de um rascunho e a primeira ativação pela lista.
+
+## Frontend - rotas reais de avisos validadas no navegador - 29/11/2026
+
+Validei as rotas reais do painel e de `ofertas_whatsapp`, com `CentralAvisos` e `ExpedidorOfertas` montados explicitamente em dois bancos SQLite em memória, um por largura. O painel passou a consultar o status real a cada cinco segundos enquanto o resultado em fila está na área visível de uma aba ativa. A confirmação do painel continua por formulário HTML. Corrigi o 409 indevido da prévia estável. Com a ponte ativa, a caixa de oferta marcada envia apenas `ativa=1`. Desmarcada, usa o estado inativo padrão do router. O modo desligado preserva os campos anteriores.
+
+| Cenário | Resultado no Chromium a 375 e 1.440 px |
+| --- | --- |
+| Preferência e pedido de código | O GET real mostrou consentimento desmarcado e telefone mascarado. O primeiro GET não criou titular. Quatro pedidos por largura chegaram ao transporte simulado e devolveram desafio pendente, sem expor o código na resposta. |
+| Confirmação de código | O endpoint real recebeu pelo navegador um código inválido e depois o código capturado apenas pelo transporte simulado. O inválido ficou fora do público. Após cada confirmação válida, o GET mostrou a preferência ativa. O formulário para digitar o código foi criado apenas pelo harness, pois a página atual ainda não o oferece. |
+| Prévia e 409 | Admin em 375 px testou avulso de um dia. Super_admin em 1.440 px testou combo de vários dias. Ambos exibiram mensagem, faixa restrita de atendimento, janela e prazo de envio, quatro elegíveis e quatro programados. Alterar o nome de um serviço no catálogo descartável gerou 409 real, novo token e texto atualizado, com foco no aviso. Nenhuma oferta, campanha, intenção ou chamada de transporte aconteceu até a nova confirmação. O segundo clique retornou 303 e persistiu uma oferta, uma campanha e quatro intenções. |
+| Prévia estável e rascunho | Sem mudança de termos, a primeira confirmação após a prévia retornou 303. Desmarcar a caixa salvou um rascunho inativo. A primeira ativação do rascunho pela lista exibiu prévia e concluiu com 303. |
+| Status agregado | O painel consultou o GET real de status e refletiu, sem recarregar, uma aceitação pela API, uma falha, um resultado incerto e um pendente após o ciclo simulado. O GET respondeu com `no-store` e sem telefone ou texto individual. Por mais de cinco segundos com o resultado fora da área visível, não houve consulta de status. O total programado permaneceu quatro. |
+| Descadastro | Abri em loopback o caminho individual gerado pelo materializador. O GET manteve o público e os estados. O POST de confirmação revogou a preferência e cancelou o pendente. O painel exibiu **Concluída com ocorrências**, com um em cada grupo de aceitação pela API, falha, incerto e cancelado. Um ciclo simulado adicional não repetiu tentativas. |
+| Ponte desligada | A criação voltou com o POST existente e 303, com o aviso genérico do painel e sem nova campanha ou consulta de status. O formulário não exibiu controles da ponte. |
+
+Chromium headless 149.0.7827.55, templates e JavaScript reais, larguras simuladas, Tailwind local e sessões fictícias. O relógio e o transporte foram injetados. O segundo POST de código foi dirigido por um formulário temporário no navegador e validado pelo router real. Na página atual, a solicitação ainda termina em JSON. Falta a interação de digitação do código na própria interface, conforme a pendência registrada na reserva. Não foram reexecutadas as suítes PostgreSQL nem testados dispositivo físico, outros navegadores, HTTPS público ou logs de proxy. Não usei porta 8003, instalação persistente, WhatsApp real, stage, commit, push ou deploy.
+
+
+## Backend — montagem descartável pronta para o Frontend; rotas reais verificadas — 29/11/2026
+
+**Apoio implementado somente em testes/documentação.** Parecer final do Revisor e pedido do Frontend de montagem/controles lidos. Branch preparacao/ambiente-seguro conferida. Nenhuma lacuna de código de produto foi reproduzida nos percursos desta entrega; portanto não alterei routers/serviços/models/templates/JS da aplicação. Não confundir essa evidência HTTP/ASGI com a navegação Chromium que ainda cabe ao Frontend.
+
+Arquivos novos reservados e entregues: `tests/frontend_avisos_fixture.py`, `tests/test_frontend_avisos_montagem.py`, `docs/AVISOS_FRONTEND_FIXTURE.md`. Este arquivo atualizado somente por acréscimo, preservando registros do Frontend/Revisor.
+
+### Para o Frontend montar agora
+
+Executar da raiz C:/projetos/barbearia-automatica-git:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/frontend_avisos_fixture.py
+```
+
+A saída informa http://127.0.0.1:<porta-livre>/__fixture . Não usar8003. Porta padrão0 é livre; opcional --porta8767 (como dois argumentos: `--porta 8767`).8003/8081/5432 recusadas; bind ocupado falha sem encerrar outro serviço. Parar somente no terminal da fixture com Ctrl+C. Contexto fecha engine/remove seu SQLite/diretório temporário; não usa Docker, Compose, main ou lifespan real. Também há factory ASGI `ambiente_avisos_frontend()` para o harness próprio do Frontend. Ela não aceita URL/engine/banco externos.
+
+Amostra exclusivamente fictícia: dois clientes sem consentimento inicial, dois profissionais, corte80/barba40, relógio2030-01-02 12:00UTC/09:00America/Sao_Paulo. Chaves/sessões novas em memória a cada execução; nenhum .env lido/editado. A troca de perfil é POST protegido por CSRF da fixture (admin/super_admin/recepcao/cliente_1/cliente_2/anonimo), sem login/senha reais.
+
+Rotas reais montadas: painel de Promoções, preferências/OTP/descadastro e status. CentralAvisos/ExpedidorOfertas reais; enviar_codigo/enviar_oferta injetados em caixa de mensagens em memória. A caixa sintética mostra o código para o próprio teste/Frontend, preservando o DTO real de OTP sem código. Não há atalho de consentimento pré-aprovado. GET /__fixture com Accept application/json fornece controles/caixa/campanhas agregadas e status_url; é diagnóstico exclusivo desta fixture, não endpoint da aplicação para expor destinatários.
+
+Controles POST /__fixture/controle (fixture_csrf/acao/valor): catalogo altera só preço do corte sintético; publico revoga cliente1/2 pelo serviço real; avancar avança0–172800 segundos do relógio fictício; materializar/ciclo/manter avançam a fila real com transporte simulado; modo escolhe aceito_api/rejeitado/incerto/nao_enviado; ponte0/1 desliga/liga apenas esta montagem e seu modo simulado. Guia detalha os campos, como gerar409 real, expirar prévia/OTP/campanha, consultar status e seguir o link da mensagem sintética. Nenhum controle aceita credencial, telefone externo ou destino de integração.
+
+Somente assets do checkout; CSP da fixture bloqueia CDNs/requisições externas do navegador. Preferências/descadastro preservam a CSP estrita do produto. Frontend deve usar assets locais/harness para avaliar aparência e não declarar responsividade sem esse CSS. Counter/lista de notificações são stubs vazios, sem chamar o serviço real; Agenda/login completo/outros módulos não são parte da montagem. Não fazer fallback para8003.
+
+### Evidências executadas
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_frontend_avisos_montagem.py -q
+```
+
+**8 testes em91.929s — OK**, primeira rodada, sem falhas/reexecuções. Rotas e templates de produto, sessões criadas pelos controles da fixture e transporte em memória. Casos: montagem/CSRF/ausência de import de main; OTP -> preferência ativa -> painel -> intenção -> ciclo -> status aceito_api; alteração de catálogo409 sem gravar até novo clique; expiração de prévia e revogação de público409; resultado incerto sem repetir; link de mensagem simulada com GET sem efeito e POST cancelando uma segunda campanha pendente; ponte ausente preservando303/sem campanha; bloqueio de DNS/conexão externa e recusa de porta reservada. Todos os cleanups confirmaram remoção do arquivo SQLite e do diretório temporário próprio.
+
+Smoke de servidor real exclusivamente em loopback:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/frontend_avisos_fixture.py --verificar
+```
+
+**Exit0**, processo total5.123s informado pelo executor (não é duração de teste unittest). Porta livre selecionada nesta rodada:54822; essa instância já foi encerrada e o endereço não está liberado como serviço permanente. HTTP real confirmou controles, seleção de perfil, painel200, preferências200/nao_autorizado e descadastro200, sem qualquer envio. Servidor encerrado normalmente e banco/diretório removidos. Reexecutar sem --verificar cria outra instância/porta para o navegador do Frontend.
+
+Não foi executado Chromium nesta tarefa; tampouco PostgreSQL ou suíte completa. Os42 cenários anteriores por banco, os21 testes antigos do painel e a reexecução independente do Revisor permanecem históricos e separados; não foram declarados reexecutados. Avisos já existentes de TemplateResponse/debug asyncio não foram tratados como falhas nem corrigidos fora do escopo.
+
+### Encaminhamento
+
+Frontend pode montar esta fixture ou importar a factory no seu harness, integrar preferências/OTP/status e navegar pelos POSTs reais da prévia/aceite. Se surgir lacuna, registrar rota, perfil, ação, HTTP esperado/obtido e estado antes/depois, com dados fictícios; Backend fará somente o ajuste mínimo confirmado. Ainda não houve pedido novo reproduzido que justificasse alterar o produto. A fixture não é uma liberação de HTTPS público nem comprova logs do proxy.
+
+Porta8003, PostgreSQL/banco em uso, Evolution, robôs e expedição real intactos. Sem migração persistente, envio real, edição de .env, stage, commit, push ou deploy. Nenhum processo de fixture ficou ativo após as verificações desta entrega.
+
+## Frontend - reserva do resumo de público na prévia de avisos - 29/11/2026
+
+O usuário pediu o total de clientes cadastrados, quantos receberão o aviso e a explicação das exclusões, sem dados individuais. Reservei apenas `app/templates/admin/alerta_promocao.html` e acréscimos nesta coordenação. A prévia atual recebe `total_elegiveis` e `total_programados`, mas `CentralAvisos._previa` ainda não retorna o total de cadastros nem o resumo de exclusões. Vou mostrar quantos avisos serão programados, pois a fila pode expirar ou a entrega pode falhar.
+
+**Solicitação ao Backend.** Fornecer na mesma `alerta_previa`, inclusive após 409, o total agregado de cadastros e as contagens por telefone inválido, telefone duplicado, falta de autorização/posse para o telefone atual e descadastro/supressão. Sugestão de contrato para alinhar: `total_clientes_cadastrados` e `exclusoes` com `telefone_invalido`, `duplicidade`, `sem_autorizacao` e `descadastro`. Confirmar se os motivos são exclusivos e a precedência para casos sobrepostos. A contagem de elegíveis continua por destino único e as regras existentes de envio devem prevalecer. Enviar somente agregados à interface. Se disponível, separar também o texto do motivo impeditivo dos totais em `motivo_sem_envio`, preservando `motivo` para compatibilidade. Aguardo o contrato efetivo para ligar os dados. Nenhuma edição em Python ou uso da porta 8003.
+
+
+## Backend — reserva: base integral de clientes nos avisos — 29/11/2026
+
+Solicitação do usuário: base de candidatos é todo o cadastro, sem segmentação por profissional/serviço/histórico; inválidos/duplicados/descadastro e autorização de antigos devem ficar explícitos. Branch/status/AGENTS.md conferidos. O público atual já não filtra agendamentos ou catálogo, mas consulta preferências ativas. Reservo `app/services/ofertas_whatsapp_service.py`, a inclusão aditiva de resumo na prévia em `ofertas_whatsapp_campanhas.py`, a atualização pontual do mock de público excedido em `tests/test_promotions_alerts_activation.py`, novos testes/runner de público e acréscimos documentais. Templates e JavaScript do Frontend ficam preservados.
+
+Impacto: manter o contrato de publico() e os campos atuais; calcular a partir de Cliente, normalizar/deduplicar por telefone canônico, respeitar supressão do destino e consentimento/posse do titular para esse mesmo telefone. A prévia poderá receber apenas contagens agregadas da base, sem destinatários individuais. Validar somente em SQLite/PostgreSQL descartáveis, sem consulta a cadastros reais, alteração na8003, env, migração persistente, WhatsApp real ou publicação.
+
+
+## Backend — entrega: base integral de clientes, contrato da prévia e adesão de clientes antigos — 30/11/2026
+
+**Estado:** Entregue e validado em SQLite e PostgreSQL descartáveis (transporte WhatsApp simulado). **Liberado para o Frontend** consumir o contrato fechado em `alerta_previa`.
+
+### O que foi entregue no Backend
+
+- `app/services/ofertas_whatsapp_service.py`: `calcular_publico(db, *, bloquear=False)` lê **toda a tabela `Cliente`** (sem segmentação por profissional, serviço, combo, produto ou histórico de agendamentos), normaliza telefones via `telefone_canonico`, consulta índices/destinos/preferências em lotes de 400 itens sem truncamento e retorna `destinatarios` + `contagens` agregadas. `publico()` permanece preservado retornando somente `destinatarios`.
+- `app/services/ofertas_whatsapp_campanhas.py`: `CentralAvisos._previa` agora entrega somente agregados (zero PII) em `alerta_previa` — tanto na primeira prévia (`200`) quanto em todos os conflitos (`409 previa_desatualizada` e `409 previa_expirada`):
+  - `total_clientes_cadastrados` (int)
+  - `total_elegiveis` (int)
+  - `total_programados` (int)
+  - `vai_enviar` (bool)
+  - `exclusoes`: `{"telefone_invalido": int, "duplicidade": int, "sem_autorizacao": int, "descadastro": int}`
+  - `base_clientes`: `{"total_clientes", "cadastros_telefone_invalido", "cadastros_telefone_valido", "telefones_unicos_validos", "cadastros_duplicados", "destinos_descadastrados", "destinos_sem_autorizacao", "destinos_elegiveis"}` (mantido integralmente para compatibilidade com a parcial atual `app/templates/admin/alerta_promocao.html`)
+  - `motivo_sem_envio`: texto limpo do motivo impeditivo (`None` quando `vai_enviar=True`)
+  - `motivo`: preservado com o texto completo (`motivo + totais + aviso`) para compatibilidade retroativa
+  - Todos os demais campos existentes (`codigo_motivo`, `aviso_expiracao`, `janela_envio`, `expira_em`, `limite_publico`, `politica_versao`, `validade_segundos`, `token`, etc.) preservados.
+  - O resumo `contagens` e a lista `publico` compõem a assinatura HMAC da prévia (sem PII no token), garantindo `409 previa_desatualizada` quando a base de clientes, exclusões ou elegíveis muda entre prévia e confirmação.
+- `tests/test_promotions_alerts_publico.py` e `tests/run_promotions_alerts_publico_postgresql.py`: 8 testes cobrindo base integral sem segmentação, lotes >400, telefones inválidos, deduplicação determinística (inclusive 2 cadastros duplicados ambos autorizados gerando 1 único destino pelo menor `preferencia_id`, 1 autorizado + 1 sem opt-in, 2 sem opt-in, revogação de alias e descadastro via link público bloqueando duplicados), troca de telefone sem herança de consentimento, adesão de cliente antigo somente após aceite + OTP, contrato da prévia em `200` e `409` (`previa_desatualizada` e `previa_expirada`), `motivo_sem_envio` e ausência de PII.
+- `tests/test_promotions_alerts_activation.py` e `tests/test_frontend_avisos_montagem.py`: atualizados o mock completo de `contagens` em público excedido e as asserções HTML alinhadas à exibição de `motivo_sem_envio` + cards `data-alerta-total-*` na parcial atual, mantendo verificação de compatibilidade de `alerta_previa['motivo']`.
+- `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md`: documentados o contrato fechado da `alerta_previa`, a precedência das exclusões com tabela de casos sobrepostos e o fluxo completo de autorização de clientes antigos.
+- **Templates HTML e JS do Frontend não foram editados pelo Backend.**
+
+### Precedência exata e mutuamente exclusiva das exclusões
+
+1. **Telefone inválido** (`exclusoes.telefone_invalido` / `base_clientes.cadastros_telefone_invalido`): por cadastro (`Cliente`), quando `telefone_canonico(c.telefone)` é `None`.
+2. **Duplicidade** (`exclusoes.duplicidade` / `base_clientes.cadastros_duplicados`): por cadastro (`Cliente`), contabiliza os `N - 1` cadastros excedentes que normalizam para o mesmo telefone canônico válido (independentemente de o número único resultante ser elegível, descadastrado ou sem autorização).
+3. **Descadastro / supressão** (`exclusoes.descadastro` / `base_clientes.destinos_descadastrados`): por número canônico único, quando `DestinoOferta.suprimido == True` (vence qualquer autorização ou novo duplicado no mesmo número).
+4. **Sem autorização / posse ativa** (`exclusoes.sem_autorizacao` / `base_clientes.destinos_sem_autorizacao`): por número canônico único não suprimido sem nenhum `Cliente.id` atualmente nesse número com `PreferenciaOferta(estado='ativo', verificado_em IS NOT NULL)` para esse mesmo destino (inclui clientes antigos, `pendente_verificacao` e números trocados).
+5. **Elegíveis** (`total_elegiveis` / `base_clientes.destinos_elegiveis`): números canônicos únicos não suprimidos com pelo menos um titular ativo e verificado (seleção determinística pela menor `PreferenciaOferta.id`; no máximo 1 destino por número).
+
+**Equação fechada garantida:** `total_clientes_cadastrados == total_elegiveis + exclusoes.telefone_invalido + exclusoes.duplicidade + exclusoes.descadastro + exclusoes.sem_autorizacao`.
+
+### Como os clientes antigos vão autorizar o recebimento antes de habilitar o envio real
+
+- **Não há migração automática** de cadastros legados para opt-in; todos os clientes antigos começam em `exclusoes.sem_autorizacao` e nunca entram em envios automáticos.
+- Para entrar nos elegíveis, o cliente antigo acessa a área autenticada do cliente (`/cliente/preferencias/ofertas`), regulariza o telefone se estiver inválido/desatualizado, marca explicitamente o aceite **desmarcado por padrão** (`ofertas_aceite=1`, `TEXTO_VERSAO='1'`), solicita e confirma o código único de 6 dígitos (OTP, 5 min, 5 tentativas, limites de taxa e evidência cifrada) comprovando a posse do número atual.
+- Antes de habilitar envio real (`expedicao_real_habilitada` permanece `False`), recomenda-se: (1) usar a prévia com expedição desligada para acompanhar e sanear `telefone_invalido` e `duplicidade` no atendimento; (2) divulgar a página `/cliente/preferencias/ofertas` na área do cliente e presencialmente na barbearia (QR Code/balcão/atendimento) para coleta orgânica de opt-in verificado; (3) concluir os pré-requisitos operacionais (HTTPS público + logs sanitizados do descadastro, política de chaves/backup/restauração e invalidação em escritores externos de cadastro).
+
+### Evidências reais executadas (ambientes descartáveis, transporte simulado)
+
+Nota de ambiente: no Windows com `ProactorEventLoop`, a execução precisou rodar fora da restrição de socket loopback do sandbox apenas para o self-pipe interno do asyncio; toda saída de rede externa permaneceu bloqueada pelos testes e pela fixture.
+
+1. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p "test_promotions_alerts_publico.py" -v`
+   - **8 testes em 104.356s — OK** (SQLite temporário)
+2. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p "test_promotions_alerts_activation.py" -v`
+   - **12 testes em 1485.562s — OK** (SQLite temporário; inclui pausa de ociosidade/suspensão do host de ~1264s registrada no loop asyncio)
+3. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p "test_frontend_avisos_montagem.py" -v`
+   - **8 testes em 158.057s — OK** (SQLite temporário, cleanups confirmados)
+4. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_promotions_alerts_publico_postgresql.py`
+   - **8 testes em 167.985s — OK** (PostgreSQL 15.18 descartável em container tmpfs/loopback, container e dados removidos)
+5. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_promotions_alerts_integration_postgresql.py --etapa 2`
+   - **12 testes em 173.386s — OK** (PostgreSQL 15.18 descartável em container tmpfs/loopback, container e dados removidos)
+
+Não foram reexecutadas a etapa 1 isolada, a etapa 3 (worker) nem a suíte completa do repositório nesta rodada. Porta 8003, banco em uso, `.env`, Evolution, robôs e templates do Frontend preservados; sem `git add`, `commit`, `push`, migração persistente ou envio real.
+
+
+## Revisor - chat separado | Base integral e recorrência dos avisos | 30/11/2026
+
+**Base integral coerente com o esclarecimento do usuário.** O contrato em docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md parte de todos os cadastros, sem segmentação comercial, e distingue cadastrados, destinos elegíveis e programados. A precedência inválido → duplicado → descadastrado → sem autorização → elegível evita contar duas vezes, preserva supressão e apresenta a adesão explícita de clientes antigos sem opt-in automático. O template app/templates/admin/alerta_promocao.html já consome essas contagens; a última entrada Frontend que localizei para esse ajuste ainda é uma reserva, portanto falta o registro da conferência integrada correspondente. Testes da última entrega são evidência Backend. Fiz revisão estática e git diff --check, sem reexecução.
+
+**Recorrência, relâmpago e reativação ainda fora da entrega.** O documento original e app/services/ofertas_whatsapp_campanhas.py continuam com primeira ativação, e app/services/ofertas_whatsapp_politica.py abre a janela às 09h. Isso não atende segunda-feira às 08h, aviso pontual na hora definida nem novo aviso ao reativar. Backend deve registrar contrato de ocorrência semanal/pontual e de reativação, incluindo fuso, validade, pausa, cancelamento, deduplicação e regra para coincidência de uma reativação com uma ocorrência agendada. Frontend deve distinguir horário de aviso do horário do desconto, mostrar próximo aviso e validar as contagens com o contrato real em descartáveis. Expedição real continua desativada, sem mudança na 8003 ou publicação.
+
+
+## Frontend - validação da base integral e preparação da recorrência - 30/11/2026
+
+Recebi o contrato fechado de `base_clientes`, `total_elegiveis`, `total_programados` e `motivo_sem_envio`. A parcial `app/templates/admin/alerta_promocao.html` usa os agregados do servidor, diferencia a unidade das exclusões e não mostra campos individuais. Vou validar em navegador com os POSTs reais, incluindo a atualização das contagens após 409.
+
+Incorporei o pedido de separar **Quando avisar** de **Quando o desconto vale** e mostrar **Próximo aviso** quando houver recorrência configurada. Para integrar, aguardo os campos, estados, fuso e regra de formato publicados pelo Backend, especialmente a distinção entre o horário de uma ocorrência e a janela/validade do desconto. Não calcularei a próxima ocorrência na interface. Nenhuma mudança em Python, acesso à porta 8003 ou envio real.
+
+
+## Frontend — entrega: prévia com base cadastrada, programados e exclusões explicadas — 30/11/2026
+
+**Estado:** Entregue e validado em Jinja2 e nas suítes ASGI descartáveis em SQLite. `app/templates/admin/alerta_promocao.html` — **Liberado** para revisão independente do Revisor.
+
+### O que foi entregue no Frontend
+
+- `app/templates/admin/alerta_promocao.html` (único arquivo de produto editado; nenhum arquivo Python, JS ou `admin/promocoes.html` alterado):
+  - **Contrato consumido com prioridade + fallback seguro:** consome `alerta_previa.total_clientes_cadastrados` (fallback para `base_clientes.total_clientes`), `alerta_previa.total_elegiveis` (fallback `base_clientes.destinos_elegiveis`), `alerta_previa.total_programados`, `alerta_previa.exclusoes` (`telefone_invalido`, `duplicidade`, `descadastro`, `sem_autorizacao`, com fallback para `base_clientes.*`), `alerta_previa.motivo_sem_envio` (fallback para `alerta_previa.motivo` quando `not vai_enviar`) e `alerta_previa.aviso_expiracao`. Valores `0` são preservados explicitamente (com checagem `is integer and is not boolean`).
+  - **Totais separados e claros:**
+    1. **Total de clientes cadastrados** (`data-alerta-total-cadastrados`) — indicando base completa cadastrada sem filtro por serviço, profissional ou histórico;
+    2. **Público elegível** (`data-alerta-total-elegiveis`) — números únicos válidos, autorizados e não descadastrados;
+    3. **Receberão o aviso (programados)** (`data-alerta-total-programados`) — destacando os avisos que entram na fila ao confirmar (sujeitos a prazo e falha de entrega, sem prometer recebimento garantido), ou `0` com destaque visual âmbar e exibição limpa de `motivo_sem_envio` (`data-alerta-motivo`) quando `vai_enviar` é `False`.
+  - **Exclusões da base explicadas sem PII:** seção `#promocoes-alerta-exclusoes-titulo` com total agregado excluído (`data-alerta-total-excluidos`) e os 4 motivos apresentados na ordem exata de precedência mutuamente exclusiva do Backend (`telefone_invalido` → `duplicidade` → `descadastro` → `sem_autorizacao`), cada um com `data-alerta-exclusao="<chave>"`, singular/plural correto e explicação em português brasileiro (incluindo cadastros antigos sem opt-in verificado e números alterados). Declaração explícita de que cada cadastro/número entra em apenas um motivo e de que nenhum nome, telefone ou dado individual é exibido.
+  - **Preservação e segurança:** preservados todos os IDs de foco (`#promocoes-alerta-titulo`, `#promocoes-alerta-revisao`, `#promocoes-alerta-resultado-titulo`), seletores `data-alerta-*`, macro `resultado_alerta`, fluxo `409` (`previa_desatualizada` / `previa_expirada`), escape HTML automático do Jinja2 (sem `|safe`) e compatibilidade integral com `app/templates/admin/promocoes.html` e `app/static/js/promocoes_avisos_status.js`.
+
+### Evidências reais executadas (ambientes descartáveis, sem porta 8003, banco real ou WhatsApp real)
+
+1. `node --check app/static/js/promocoes_avisos_status.js` — **Exit 0**.
+2. Compilação e renderização Jinja2 em memória (`.\.venv\compat311\Scripts\python.exe -X utf8 -B`) cobrindo **8 cenários fictícios — 8/8 OK**:
+   - Envio normal (`vai_enviar=True`) com os 4 tipos de exclusão e soma fechada (`10 = 3 + 7`), conferindo singular/plural, atributos `data-alerta-*`, aviso de expiração e ausência de `data-alerta-motivo`;
+   - 0 elegíveis / todos excluídos (`motivo_sem_envio`);
+   - Expedição desligada (`total_elegiveis=2`, `total_programados=0`, `A expedição está desligada.`);
+   - Público excedido (`total_elegiveis=1001`, `total_programados=0`, `O público excede...`);
+   - `409 previa_desatualizada` e `409 previa_expirada` (`#promocoes-alerta-revisao`, `role="alert"`);
+   - Fallbacks legados (somente `base_clientes` + `motivo`, e contexto mínimo sem `base_clientes`/`exclusoes`);
+   - Escape XSS (`<script>alert("xss")</script>` escapado em todos os campos textuais) e base vazia (`total_clientes_cadastrados=0` renderizado);
+   - Compilação dos templates `admin/promocoes.html` e `admin/alerta_promocao.html`.
+3. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p "test_frontend_avisos_montagem.py" -v` — **8 testes em 142.962s — OK** (SQLite temporário isolado, cleanups confirmados).
+4. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p "test_promotions_alerts_publico.py" -v` — **8 testes em 169.936s — OK** (SQLite temporário isolado).
+5. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p "test_promotions_alerts_activation.py" -v` — **12 testes em 200.301s — OK** (SQLite temporário isolado).
+   - Total de **28 testes ASGI descartáveis aprovados** (8 + 8 + 12). Nota de ambiente: no Windows com `ProactorEventLoop`, a execução das suítes asyncio precisou rodar fora da restrição de socket loopback do sandbox apenas para o self-pipe interno do asyncio; toda saída de rede externa permaneceu bloqueada pelos testes e pela fixture.
+6. `git diff --check` — **Exit 0**.
+
+### Limitações registradas
+
+- A tentativa de auditoria DOM/responsividade em Chromium headless (`ms-playwright\chromium-1228\chrome-win64\chrome.exe --headless=new --dump-dom`) travou no Windows por falha do `network_service` / sandbox do executável e precisou ser cancelada; não houve captura/medição em navegador vivo nesta rodada. Layout responsivo (`sm:grid-cols-3`, `sm:grid-cols-2`, `min-w-0`, `break-words`), contraste e preservação dos IDs de foco (`#promocoes-alerta-revisao` / `#promocoes-alerta-titulo`) foram verificados por revisão estática e renderização Jinja2/ASGI.
+- Não foram reexecutadas as baterias PostgreSQL nem alterados arquivos Python, `.env`, banco em uso, porta 8003, WhatsApp real, stage, commit, push ou deploy.
+
+
+## Backend — reserva: contrato V2 de recorrência/pontual/reativação — 30/11/2026
+
+Parecer “Base integral e recorrência dos avisos” lido. A entrega da base integral já está registrada nesta coordenação; seus testes não serão declarados reexecutados aqui. Branch preparacao/ambiente-seguro/status/AGENTS.md conferidos. Escopo atual é fechar contrato e validar prova descartável, sem ligar recorrência na aplicação. Reservo `docs/AVISOS_RECORRENCIA_CONTRATO.md`, módulo puro não montado `app/services/ofertas_whatsapp_ocorrencias.py`, suporte/casos/runner de teste de recorrência e acréscimos nesta coordenação. Não alterarei a política/worker V1 em uso local, routers/templates/JS compartilhados, schema/migração existente ou entrada8003.
+
+Contrato cobrirá segunda08:00, pontual com data/hora própria, reativação válida, hora do aviso separada do desconto, pausa/cancelamento, ocorrência lógica compartilhada quando houver coincidência e consumo único por telefone antes do envio. Testes usarão SQLite/PostgreSQL novos e transporte simulado, incluindo concorrência e resultado incerto. Expedição real permanece desligada; nenhuma consulta/mudança na8003/banco em uso, envio real, stage, commit, push ou deploy.
+
+
+## Revisor Independente (subagente) — auditoria: base integral, prévia de avisos e adesão de clientes antigos — 30/11/2026
+
+**Veredito:** **Aprovado com ressalvas** (nenhum bloqueador Alta/Média; apenas 2 achados de gravidade Baixa e limitação já registrada de navegador headless no Windows). Parecer emitido pelo agente `revisor-barbearia` em modo estritamente somente leitura e registrado por acréscimo pelo coordenador, preservando integralmente as entradas anteriores (inclusive a reserva V2 acima).
+
+### 1. Achados (gravidade Baixa — não bloqueantes)
+
+1. **Typo visível na mensagem de público excedido**
+   - **Gravidade:** Baixa | **Responsável:** Backend | **Classificação:** Preexistente
+   - **Local:** `app/services/ofertas_whatsapp_campanhas.py:21`
+   - **Evidência:** `MOTIVOS['publico_excedido'] = 'O público excede1000 destinos; nenhum subconjunto foi selecionado.'` (falta espaço entre `excede` e `1000`).
+   - **Consequência:** Com `app/templates/admin/alerta_promocao.html:63` exibindo `motivo_sem_envio` em destaque (`data-alerta-motivo`), o texto aparece colado (`excede1000`) para o operador quando o público elegível supera 1000. *(Observação fora da prévia: há typos similares preexistentes em `app/services/ofertas_whatsapp_service.py:31` `menos32` e `app/routers/ofertas_whatsapp.py:71` `por5 minutos`.)*
+   - **Correção mínima recomendada:** Inserir espaço em `app/services/ofertas_whatsapp_campanhas.py:21` (`'O público excede 1000 destinos; nenhum subconjunto foi selecionado.'`).
+
+2. **`aria-labelledby` em elemento `<div>` genérico sem papel semântico**
+   - **Gravidade:** Baixa | **Responsável:** Frontend | **Classificação:** Novo
+   - **Local:** `app/templates/admin/alerta_promocao.html:69`
+   - **Evidência:** `<div class="space-y-2.5" aria-labelledby="promocoes-alerta-exclusoes-titulo">`.
+   - **Consequência:** Segundo a especificação ARIA, `aria-labelledby` em `<div>` genérico (sem `role` ou tag de landmark) pode ser ignorado por tecnologias assistivas; não quebra layout nem navegação porque o `<h3>` interno (linha 71) já estrutura o cabeçalho.
+   - **Correção mínima recomendada:** Trocar o contêiner da linha 69/100 por `<section ...>` (ou remover o `aria-labelledby` redundante).
+
+*(Nota de cobertura não bloqueante: `tests/test_promotions_alerts_publico.py` cobre de 7 a 430 clientes, sem caso dedicado de tabela `Cliente` vazia `total_clientes == 0` no Backend; a revisão estática de `ofertas_whatsapp_service.py:211-221` confirma retorno seguro com tudo zerado e o Frontend testou `total_clientes_cadastrados=0` na renderização Jinja2.)*
+
+### 2. Conferência independente (revisão estática direta no código-fonte)
+
+- **Base integral e ausência de segmentação (`app/services/ofertas_whatsapp_service.py:202-264`):** `calcular_publico` lê toda a tabela `Cliente` (`select(Cliente).order_by(Cliente.id)`), sem filtro por profissional, serviço, combo, produto, histórico de agendamentos ou `parabens_enviado`; consultas em lotes de 400 sem truncamento e sem escrita colateral; `publico()` preserva o contrato anterior.
+- **Matemática, precedência e casos de borda:** as 4 exclusões + elegíveis são mutuamente exclusivas na ordem `telefone_invalido` → `duplicidade` → `descadastro` → `sem_autorizacao` → `elegível`, com equação fechada `total_clientes == destinos_elegiveis + cadastros_telefone_invalido + cadastros_duplicados + destinos_descadastrados + destinos_sem_autorizacao` válida algebricamente em todos os casos (incluindo base vazia, 2 duplicados autorizados com seleção determinística pelo menor `PreferenciaOferta.id` + `UNIQUE(campanha_id, destino_id)`, supressão avaliada antes de preferências ativas, troca de telefone sem herança/transferência, `pendente_verificacao` e cliente antigo sem registro). `contagens` e `publico` compõem a assinatura HMAC da prévia (`ofertas_whatsapp_campanhas.py:87-88`), garantindo `409 previa_desatualizada` em qualquer alteração da base ou das exclusões.
+- **Contrato Backend ↔ Frontend (`200` e `409`):** todos os campos consumidos em `alerta_promocao.html` coincidem com `CentralAvisos._previa` na prévia `200` e nos três caminhos de `409` em `/salvar` e `/{id}/alternar`. Valores `0` são tratados com `is integer and is not boolean`; separação clara entre **Total de clientes cadastrados**, **Público elegível** e **Receberão o aviso (programados)** (sem prometer entrega garantida); ordem das 4 exclusões alinhada ao Backend; IDs de foco e seletores `data-alerta-*` preservados; nenhum uso de `|safe`.
+- **Privacidade (zero PII), segurança e isolamento:** zero nomes, telefones, IDs de cliente ou links individuais em `alerta_previa`, no HTML da prévia ou no payload do token assinado. `require_promotions_access` (`admin`/`super_admin`), CSRF em todos os POSTs e status `401`/`403` preservados. `expedicao_real_habilitada` permanece `False`, `app/main.py` não registra nem importa o módulo, `BaseOfertas` permanece isolada e o modo desativado preserva `303`.
+- **Documentação de clientes antigos e registros:** `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md:111-210` e `docs/COORDENACAO_AGENTES.md:4108-4215` documentam ausência de migração automática, o fluxo completo de opt-in/OTP pelo próprio cliente (`/cliente/preferencias/ofertas`) e os pré-requisitos operacionais antes de habilitar envio real.
+
+### 3. Separação entre revisão estática independente e evidências executadas
+
+- **Revisor Independente (`revisor-barbearia`, somente leitura):** revisão estática direta de 20 arquivos de código, templates, testes e documentação; **nenhum teste foi executado pelo Revisor**.
+- **Evidências executadas pelos agentes executores (ambientes descartáveis, transporte simulado):**
+  - **Backend (`docs/COORDENACAO_AGENTES.md:4147-4162`):** 8 + 12 + 8 testes SQLite temporário e 8 + 12 testes PostgreSQL 15.18 descartável — todos OK (etapa 1 isolada, etapa 3/worker e suíte global não reexecutadas).
+  - **Frontend (`docs/COORDENACAO_AGENTES.md:4194-4215`):** `node --check`, 8 cenários Jinja2 em memória (8/8 OK), 28 testes ASGI SQLite (`8 + 8 + 12` — OK) e `git diff --check` (exit 0). Ressalva operacional: Chromium headless travou no Windows (`network_service`/sandbox) e foi cancelado; baterias PostgreSQL não foram reexecutadas após a edição do template.
+
+## Frontend - prévia da base integral verificada em Chromium com rotas reais - 30/11/2026
+
+Usei a factory `ambiente_avisos_frontend` com SQLite temporário e transporte em memória. Abri o painel real como admin a 375 px e como super_admin a 1.440 px, com Tailwind compilado localmente. A amostra teve oito cadastros fictícios e nenhum agendamento usado na seleção.
+
+| Cenário | Resultado nas duas larguras |
+| --- | --- |
+| Prévia inicial de serviço avulso e de combo | 8 cadastrados, 4 elegíveis e 4 avisos a programar. A seção mostrou 1 cadastro com telefone inválido, 1 cadastro duplicado, 1 número sem autorização e 1 número descadastrado. Nenhum nome ou telefone dos clientes fictícios apareceu na prévia. |
+| HTTP 409 por descadastro entre prévia e confirmação | Total cadastrado continuou 8, elegíveis e programados passaram de 4 para 3 e descadastros de 1 para 2. Novo token, foco no aviso e espera de outro clique. Após a confirmação, o resultado trouxe 3 avisos programados e a caixa simulada estava vazia. |
+| Janela fechada antes da expiração | A prévia manteve 8 cadastrados e 3 elegíveis, mostrou 0 avisos a programar e o motivo da falta de janela. O botão foi **Ativar sem aviso**. |
+
+A rodada não apresentou rolagem horizontal nas larguras medidas. Os quatro consentimentos fictícios foram preparados pelos métodos de verificação da fixture antes de abrir o painel. O navegador exerceu as rotas reais de prévia e confirmação da oferta e o controle descartável de descadastro. Nenhum ciclo de envio foi executado. As instâncias de teste foram encerradas; sem banco em uso, porta 8003, publicação ou WhatsApp real. Recorrência ainda aguarda contrato publicado no momento deste registro.
+
+
+## Backend — contrato V2 fechado: semanal às 08h, pontual e reativação — 30/11/2026
+
+Parecer “Base integral e recorrência dos avisos” atendido. Branch `preparacao/ambiente-seguro` conferida; alterações prévias de Backend/Frontend/Revisor preservadas. Reserva desta tarefa liberada. Documento de contrato: `docs/AVISOS_RECORRENCIA_CONTRATO.md`.
+
+### Decisões para implementação e Frontend
+
+- **Semanal:** segunda-feira às 08h em `America/Sao_Paulo`, apenas em semanas com alguma data elegível do desconto. Primeira ativação aguarda o calendário semanal. Não promete entrega de toda a base às 08h.
+- **Relâmpago/pontual:** data/hora do aviso próprias, com fuso e precisão de minuto, na janela V2 08h–19h (fim exclusivo). Não é o início/fim do desconto. Na futura configuração administrativa, exigir horário futuro.
+- **Reativação:** transição efetiva inativa→ativa, com recibo idempotente e sequência de ativação. Promoção válida avisa na abertura da janela; repetir POST/estado ativo não gera outro aviso. Modo `desativado` não avisa. Configurações antigas sem agenda devem permanecer no modo de disparo único, sem conversão automática para semanal.
+- **Pausa:** cancelar pendentes/reservados não iniciados e suspender futuras ocorrências na mesma transação; próximo aviso nulo. Preservar histórico/configuração. Uma requisição já iniciada não pode ser recolhida.
+- **Coincidência:** identidade por plano + minuto UTC canônico, independentemente da origem. Reativação na abertura de um aviso agendado ou nos 15 minutos seguintes (limite superior exclusivo) agrega origens ao mesmo slot. Domingo às 20h, com abertura segunda às 08h, também coincide. Fora da tolerância, a reativação é um aviso deliberado distinto; não foi adotado bloqueio geral de um aviso por dia.
+- **Consumo:** restrição única slot/destino canônico estável, gravada junto com `enviando` antes do transporte. Aceito, em curso ou incerto impedem repetição na mesma ocorrência, inclusive em outra sequência. Cancelado antes do início pode ser substituído em nova revisão. Repetição comprovadamente segura limitada a três tentativas, sem reiniciar orçamento na reativação.
+- **Expiração:** menor entre aviso + 24h e o último término elegível do desconto (inclui dia da semana/hora final). Materialização atrasada tolera menos de 15 minutos; não recuperar ocorrências perdidas em avalanche. A fila já criada continua até seu prazo próprio.
+- **Base:** mantém todo o cadastro como origem, números válidos/únicos, opt-in com prova de posse e supressão por descadastro. Público congelado por ocorrência/revisão, rechecado antes da tentativa. Clientes antigos não ganham autorização automaticamente. Resultados da entrega da base integral não foram reexecutados nesta rodada.
+
+### Contrato publicado, com integração ainda pendente
+
+Documento define campos aditivos propostos: `politica_versao=2`, `avisos_agenda`, `proximo_aviso_em`, `estado_agenda`, `ocorrencia` e `validade_desconto`. Preserva agregados/contagens/exclusões, CSRF/perfis administrativos, token de prévia de 600s e 409 com novo aceite. Separar visualmente **Quando avisar**, **Próximo aviso** e **Quando o desconto vale**. Servidor calcula a próxima ocorrência; a interface não deve inferi-la pelo relógio.
+
+**Atenção Frontend/Revisor:** contrato liberado para revisão e preparação; não há endpoint V2 operacional nesta entrega. Não enviar esses campos à V1 nem habilitar os controles contra o painel atual, que ainda não os interpreta. Na integração, `proximo_aviso_em` deve considerar também intenções/ocorrências já enfileiradas, não só o próximo semanal/pontual da função pura. `total_programados` é o que a confirmação efetivamente grava, não o público estimado de toda a recorrência futura.
+
+Arquivos criados nesta tarefa:
+
+- `app/services/ofertas_whatsapp_ocorrencias.py`: cálculo puro e não montado, sem banco/env/transporte.
+- `tests/promotion_recurrence_support.py`: prova transacional em tabelas `recorrencia_*_fixture`, exclusivas de testes, usando o registro genérico `EnvioWhatsApp`.
+- `tests/test_promotions_alerts_recurrence.py` e `tests/run_promotions_alerts_recurrence_postgresql.py`: cenários e runner descartável.
+- `docs/AVISOS_RECORRENCIA_CONTRATO.md` e este acréscimo.
+
+Nenhuma alteração em política/worker V1, routers, templates/JS, models, migração, dependências, entrada/override da 8003 ou arquivos sensíveis. A unicidade V1 de `CampanhaOferta.promocao_chave` não comporta semanas distintas. Próxima implementação deve revisar tabelas V2 aditivas de plano/slot/ocorrência/intenção/consumo e garantir uma única política ativa por promoção, sem remover a proteção existente. As tabelas de fixture não são migração proposta para instalação.
+
+### Testes SQLite — desta tarefa
+
+Comando:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_recurrence.py -q
+```
+
+1. Primeira execução: **17 testes em 21.862s — 1 falha**. Asserção comparava UTC aware com a leitura naive do campo antigo `EnvioWhatsApp.expira_em` pelo SQLite. Correção apenas no teste: normalização `_utc_banco`, já usada pelo serviço; nenhum model alterado.
+2. Reexecução com dois casos adicionais de primeira ativação/compatibilidade: **19 testes em 23.060s — OK**. SQLite temporário exclusivo com FK habilitada e cleanup.
+
+### Testes PostgreSQL — desta tarefa, separados dos resultados anteriores
+
+Comando:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alerts_recurrence_postgresql.py
+```
+
+1. Primeira execução: **17 testes em 60.279s — OK**.
+2. Reexecução com dois casos adicionais: **19 testes em 50.814s — OK**. PostgreSQL 15.18 em container novo tmpfs/loopback, esquema próprio; runner confirmou remoção do container e dos dados.
+
+**38 execuções de cenário aprovadas na rodada final (19 por banco).** Cobertura: semanal 08h separado do desconto 14h; semanas distintas; pontual e prazo; pausa de reservado/futuras; reativação/recibo; coincidência após fechamento; disputa cron/reativação nas duas ordens; aceito/incerto sem repetição; cancelado antes do envio; promoção vencida; janela/fuso inválidos; rollback antes do consumo; três repetições seguras; congelamento de público; atraso sem avalanche; primeira ativação semanal e disparo único. Nos dois cenários concorrentes PostgreSQL, o teste observou bloqueio real via `pg_locks`, além de conferir uma única chamada ao mock.
+
+Transporte exclusivamente `AsyncMock`, relógio e contatos fictícios. A prova não valida integração de rotas/painel, adapter real de consentimento, todos os limites/leases do worker nem descadastro HTTPS público. Permanecem necessários na próxima integração. Suítes antigas da base integral/ASGI, demais fases e suíte global não reexecutadas; seus registros anteriores permanecem separados. AST dos quatro novos arquivos Python: 4/4 OK; ajuste final no módulo puro somente nos espaços da mensagem de validação.
+
+Porta 8003, banco em uso, Evolution, robôs e `.env` intactos. Sem envio real, instalação persistente, stage, commit, push ou deploy. Expedição real continua bloqueada até validação pública do descadastro HTTPS e autorização específica.
+
+
+## Revisor - chat separado | Validação da base integral e da prova de recorrência V2 | 30/11/2026
+
+**Base integral aprovada.** A evidência Frontend valida rotas reais em Chromium com 8 cadastrados, 4 elegíveis/programados e as quatro exclusões; após descadastro, 409 com novo token, 3 elegíveis, e nova confirmação explícita. A contagem não expõe clientes individuais. Não repeti o navegador.
+
+**Prova V2 conferida.** Reexecutei 19 testes SQLite descartáveis com transporte simulado: 19 aprovados em 22,849 s. Os 19 PostgreSQL aprovados são evidência do Backend, sem reexecução. `git diff --check` passou. As rotas e o painel atuais ainda não usam o cálculo V2; os horários da regra, a interface e o expedidor instalável continuam em integração futura.
+
+**Achado médio · Backend · previsão pontual após o fim da oferta.** Em `app/services/ofertas_whatsapp_ocorrencias.py:73`, o ramo pontual compara a expiração com agora, enquanto semanal e reativação verificam também o instante programado. Se agora são 14h, o desconto termina hoje às 16h e o aviso pontual está marcado para 17h, o cálculo ainda pode divulgar 17h como próximo aviso, embora nessa hora a ocorrência já esteja expirada e não possa ser executada. Evidência estática, sem cenário adicional executado. Exigir expiração posterior a max(agora, instante do aviso), rejeitar configuração administrativa inviável e testar antes/no/depois do último término elegível. Frontend deve consumir a próxima ocorrência do servidor e apresentar a recusa, sem reproduzir o calendário no cliente.
+
+8003, expedição real e GitHub permanecem fora do escopo. Registro somente por acréscimo.
+
+
+## Frontend - reserva da interface de recorrência V2 - 30/11/2026
+
+Li `docs/AVISOS_RECORRENCIA_CONTRATO.md` e o parecer sobre a previsão pontual. A API V2 ainda não está montada. Reservo somente os componentes da prévia/resultado no painel e o recurso de exibição de instantes em fuso local. A preparação visual vai consumir exclusivamente os campos publicados para política 2, sem enviar campos V2 aos POSTs atuais. Os passos de publicação, uso da 8003 e expedição real ficam fora.
+
+**Para o Backend na liberação da rota.** Informar onde `avisos_agenda`, `proximo_aviso_em`, `validade_desconto`, `ocorrencia` e `estado_agenda` serão retornados na prévia, lista e resultado. Confirmar também o payload de recusa para uma hora inviável e como repetir a configuração preservando os campos. A interface vai renderizar o instante e os motivos fornecidos pelo servidor, convertendo apenas a apresentação para o fuso da agenda. Preciso da montagem descartável para exercitar semanal às 08h, pontual, pausa, reativação e recusa com transporte simulado.
+
+
+## Backend — reserva: limite de validade da previsão pontual V2 — 30/11/2026
+
+Parecer do Revisor de 30/11/2026 e pedido do usuário conferidos. Branch `preparacao/ambiente-seguro` e status verificados. Reservo `app/services/ofertas_whatsapp_ocorrencias.py`, `tests/test_promotions_alerts_recurrence.py`, `docs/AVISOS_RECORRENCIA_CONTRATO.md` e acréscimos nesta coordenação. Alteração restrita ao ramo pontual: só prever aviso cuja expiração seja estritamente posterior a `max(agora, aviso_em)`. Serão adicionados casos antes/no/depois do término, com bancos novos e transporte simulado.
+
+V2 continua sem montagem nas rotas reais. A integração futura deverá devolver `proximo_aviso_em` do servidor e recusar explicitamente a configuração inviável, sem recalcular calendário no Frontend. Não serão alterados routers/templates/JS, política/worker V1, models/migrações ou instância 8003. Registros e arquivos dos demais agentes preservados.
+
+## Frontend - horários da recorrência V2 preparados e validados com respostas fictícias - 30/11/2026
+
+Preparei `app/templates/admin/agenda_do_aviso.html`, a renderização condicional na prévia/resultado em `app/templates/admin/alerta_promocao.html` e a formatação de instantes em `app/static/js/promocoes_horarios_avisos.js`. A seção só aparece em contexto com `politica_versao=2`, `avisos_agenda` e `validade_desconto`. Não foram adicionados controles de configuração, campos submetidos, consultas ou rotas V2. A V1 continua com seus controles atuais.
+
+| Resposta fictícia | Evidência em 375 e 1.440 px |
+| --- | --- |
+| Semanal às 08h | **Quando avisar** exibiu segunda-feira às 08:00. **Próximo aviso** exibiu o instante do servidor, convertido de 11:00 UTC para 08:00 em America/Sao_Paulo. **Quando o desconto vale** exibiu a faixa própria, das 14:00 às 16:00, e os dias e datas da regra. |
+| Relâmpago | A data/horário da programação pontual apareceu separada da validade da oferta. O aviso das 13:10 no fuso publicado manteve seu `datetime` UTC original. |
+| Pausa | Com próximo aviso nulo, o resultado mostrou **Programação pausada** e manteve visíveis a configuração do aviso e a validade do desconto. |
+| Reativação | Preservou a ocorrência de terça às 08:00 informada pelo servidor, mesmo com modalidade semanal de segunda às 08:00, e marcou **Aviso de reativação**. |
+| Horário inviável | Sem próxima ocorrência, a prévia mostrou a ausência e a mensagem de recusa recebida. No HTTP 400 simulado, o painel exibiu e focou a mensagem de erro e manteve o valor do formulário. |
+| V1 | O painel renderizou sem a seção de programação e sem carregar seu script. |
+
+Chromium headless 149.0.7827.55, templates e JS reais com Tailwind local, resposta HTTP de fixture e fuso do navegador fixado em America/Los_Angeles para conferir que a formatação respeita o fuso do servidor. Sem rolagem horizontal nas larguras medidas. Esse ensaio valida a apresentação. Pausa, reativação, rejeição e próximos horários ainda não foram exercitados por uma rota V2 operacional. A emissão continua simulada ou ausente.
+
+Para a integração, confirmar se o horário inviável chega no erro do painel ou junto de uma prévia de ativação sem aviso, e como o Backend diferencia uma ativação que somente agenda uma ocorrência futura de uma ativação sem nenhum aviso. O painel aguarda a liberação antes de alterar as ações. Sem acesso à porta 8003, disparo real ou publicação.
+
+
+## Backend — entrega: previsão pontual rejeita fim/depois da validade — 30/11/2026
+
+Achado médio do Revisor corrigido na branch `preparacao/ambiente-seguro`. Reserva liberada. Alteração de produto restrita a uma comparação em `app/services/ofertas_whatsapp_ocorrencias.py`, função `proximo_agendado`: no ramo pontual, exigir `expira_ocorrencia(regra, alvo) > max(agora, alvo)`. Assim, uma consulta às 14h não anuncia aviso às 16h/17h se o último término elegível do desconto é às 16h. Igualdade é recusada; o cálculo respeita hora final e último dia da semana elegível.
+
+Arquivos alterados nesta rodada: módulo puro acima, `tests/test_promotions_alerts_recurrence.py` (três casos reutilizados pelo runner PostgreSQL), `docs/AVISOS_RECORRENCIA_CONTRATO.md` (contrato/resposta e evidências) e este acréscimo. Suporte/runner, routers, templates, JS, política/worker V1, models, migrações e dependências preservados.
+
+### Testes SQLite — executados nesta correção
+
+Reprodução antes da correção:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_recurrence.py -k pontual_termino -q
+```
+
+**3 testes em 4.547s — 2 falhas esperadas**, confirmando previsão indevida no limite e depois do fim; o caso antes do término passou.
+
+Após a correção:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_recurrence.py -q
+```
+
+**22 testes em 23.624s — OK**, em SQLite temporário, chaves estrangeiras habilitadas e `AsyncMock` no transporte. Inclui os 19 casos anteriores e os três novos:
+
+- Aviso às **15h59**, antes do término às 16h: próxima ocorrência retornada; uma chamada simulada aceita e expiração às 16h.
+- Aviso às **16h**, no término: próxima ocorrência nula; nenhum slot, ocorrência, consumo ou envio criado; zero chamadas ao transporte.
+- Aviso às **17h**, depois do término: mesmos bloqueios, sem fila/tentativa.
+
+A previsão é consultada às 14h. Os testes usam data final na terça-feira, mas apenas segunda elegível, demonstrando que o limite é o último término elegível de segunda, não o dia civil final informado. Nenhum dado real utilizado.
+
+### PostgreSQL — tentativa desta correção, separada do histórico
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_promotions_alerts_recurrence_postgresql.py
+```
+
+**Não executou testes.** Runner encerrou com erro de infraestrutura ao inspecionar a imagem: pipe local `dockerDesktopLinuxEngine` inexistente/daemon indisponível. A falha ocorreu antes de criar o container descartável. Verificação somente leitura do contexto `desktop-linux`/versão do daemon confirmou a indisponibilidade. Não iniciei/reiniciei infraestrutura compartilhada ou qualquer instância em uso.
+
+Os **19 PostgreSQL em 50.814s** da entrega anterior continuam identificados como resultado histórico, sem reexecução nesta rodada e sem os três novos casos. Pendência: reexecutar o mesmo runner, agora com 22 casos, quando o Docker estiver disponível. Não confundir impedimento de infraestrutura com falha de teste.
+
+### Contrato para a próxima integração V2 às rotas reais
+
+V2 permanece sem montagem nas rotas reais. `docs/AVISOS_RECORRENCIA_CONTRATO.md` define a exigência de devolver `proximo_aviso_em` calculado no servidor, considerando também intenções pendentes, sem repetir calendário no Frontend. Para tentativa de configurar aviso no/depois do fim, a integração deverá responder **422** com `detail.codigo=horario_aviso_inviavel`, `detail.campo=avisos_agenda.pontual_em`, `detail.mensagem="O aviso deve ocorrer antes do término da validade do desconto."` e `detail.proximo_aviso_em=null`, sem gravar a configuração/fila inviável e mantendo o formulário corrigível. Data passada exige mensagem própria. Mudança de termos entre prévia/aceite continua com o 409 existente e revalidação antes da gravação.
+
+Esse HTTP é contrato futuro, não endpoint implementado/testado nesta entrega. O ramo de previsão retorna `None` para horário inviável; a futura camada administrativa deve transformar a configuração inválida em erro explícito. Nenhuma resposta V1 foi alterada.
+
+Revisão estática: AST dos dois Python, UTF-8/espaços finais e `git diff --check` aprovados. Suíte global, demais suítes e integração HTTP V2 não executadas. Conteúdo anterior da coordenação preservado por acréscimo. Porta 8003, banco em uso, Evolution, robôs e `.env` intactos; sem envio real, migração persistente, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Reconferência do limite pontual V2 | 30/11/2026
+
+**Achado médio encerrado no cálculo.** O ramo pontual em `app/services/ofertas_whatsapp_ocorrencias.py:73` exige expiração posterior a agora e ao horário programado. Reexecutei três testes em SQLite descartável com transporte simulado: três aprovados em 3,752 s. Aviso às 15h59 é elegível; às 16h e às 17h não gera próxima ocorrência nem tentativa quando o último término do desconto é às 16h. Os 22 SQLite da suíte Backend são evidência da entrega. A execução PostgreSQL do conjunto atualizado continua pendente por indisponibilidade do Docker no registro Backend. Os 19 PostgreSQL anteriores não cobrem os três novos casos. `git diff --check` passou.
+
+**Frontend preparado, integração ainda pendente.** A seção condicional V2 apresenta separadamente programação, próxima ocorrência e validade, com o horário do servidor. Chromium com respostas fictícias é evidência da entrega Frontend, sem reexecução nesta rodada. A simulação de erro usou 400; o contrato Backend definitivo para horário inviável é 422 com detail.codigo=horario_aviso_inviavel. Falta ligar a validação e os controles ao router, integrar persistência/expedidor e validar navegador com os endpoints reais em fixture. Promoção em vigor com ocorrência futura não equivale a ativação sem aviso; o painel deve distinguir os dois estados. Porta 8003, banco em uso, expedição real e GitHub permanecem fora do escopo. Registro somente por acréscimo.
+
+
+## Frontend - reserva para ligação dos controles de avisos V2 - 30/11/2026
+
+Li o 422 definitivo em `docs/AVISOS_RECORRENCIA_CONTRATO.md` e a reconferência. O router atual ainda não recebe os campos V2. Reservo os templates de Promoções e, se a rota real exigir, o JavaScript dos controles administrativos. A V1 fica com os formulários e comportamentos existentes.
+
+**Para o Backend liberar.** Informar paths, métodos, formato da agenda no POST, token de confirmação, sinal de habilitação, resposta em sucesso/409 e montagem descartável das rotas. Vou usar o `detail` de 422 (`horario_aviso_inviavel`, campo `avisos_agenda.pontual_em`, mensagem e próximo aviso nulo) para devolver foco ao campo e conservar os dados. Para distinguir ativação apenas com ocorrência futura de ativação sem aviso, confirmar o campo/estado que representa essa diferença após salvar. Não enviar campos ainda não aceitos nem usar a porta 8003.
+
+
+## Backend — reserva: integração V2 de recorrência nas rotas, persistência, worker e fixture — 30/11/2026
+
+Branch `preparacao/ambiente-seguro` e `git status` conferidos; parecer do Revisor, `docs/AVISOS_RECORRENCIA_CONTRATO.md`, reservas do Frontend e templates/JS (`agenda_do_aviso.html`, `alerta_promocao.html`, `promocoes.html`, `promocoes_horarios_avisos.js`, `promocoes_avisos_status.js`) lidos sem edição.
+
+Reservo exclusivamente arquivos de Backend, testes e documentação técnica:
+- `app/models/ofertas_whatsapp.py` e `migrar_avisos_promocionais.py` (tabelas V2 aditivas em `BaseOfertas`, preservando integralmente V1 e `CampanhaOferta.promocao_chave`);
+- `app/services/ofertas_whatsapp_v2.py` (novo), `app/services/ofertas_whatsapp_campanhas.py`, `app/services/ofertas_whatsapp_service.py` e `app/services/ofertas_whatsapp_worker.py` (integração opt-in `politica_versao=2`, mantendo V1 intacta por padrão);
+- `app/routers/admin_promocoes.py` e `app/routers/ofertas_whatsapp.py` (validação 422 `horario_aviso_inviavel`, campos de agenda, prévia/resultado/status/lista V2);
+- `tests/frontend_avisos_fixture.py`, `tests/test_promotions_alerts_v2_routes.py` e `tests/run_promotions_alerts_v2_postgresql.py`;
+- `docs/AVISOS_RECORRENCIA_CONTRATO.md`, `API_DOCUMENTATION.md` e acréscimos em `docs/COORDENACAO_AGENTES.md`.
+
+Não serão alterados templates HTML nem arquivos JS/CSS do Frontend, `app/main.py`, `.env`, porta 8003 ou banco em uso. Expedição real permanece desligada.
+
+
+## Backend — entrega: integração V2 de recorrência nas rotas, persistência, worker e fixture — 30/11/2026
+
+Reserva liberada na branch `preparacao/ambiente-seguro`. A recorrência V2 foi integrada de forma **opt-in** (`CentralAvisos(..., politica_versao=2)` e `tests/frontend_avisos_fixture.py --politica 2`), preservando 100% a V1 quando `politica_versao=1` (padrão) e sem tocar em `app/main.py`, porta 8003, templates HTML ou JS/CSS do Frontend. Expedição real permanece desligada (`expedicao_real_habilitada == False`).
+
+### O que mudou e arquivos alterados/criados
+
+- `app/models/ofertas_whatsapp.py`: adicionadas 7 tabelas V2 aditivas em `BaseOfertas`, preservando integralmente `CampanhaOferta` e sua unicidade V1 (`promocao_chave`): `PlanoAvisoOferta` (`ofertas_planos_aviso`), `SlotAvisoOferta` (`ofertas_slots_aviso`, `UNIQUE(plano_id, aviso_em)`), `OcorrenciaAvisoOferta` (`ofertas_ocorrencias_aviso`, `UNIQUE(slot_id, ativacao_seq)`), `ReciboOperacaoAvisoOferta` (`ofertas_recibos_operacao`), `IntencaoEnvioOferta` (`ofertas_intencoes_envio`, `UNIQUE(ocorrencia_id, destino_id)`), `ConsumoSlotOferta` (`ofertas_consumos_slot`, `PRIMARY KEY(slot_id, destino_id)` com `DestinoOferta.id` persistente) e `TentativaIntencaoOferta` (`ofertas_tentativas_v2`). `migrar_avisos_promocionais.py` cria, valida e reverte automaticamente todas as tabelas de `BaseOfertas`.
+- `app/services/ofertas_whatsapp_v2.py` (novo): parser e validação HTTP 422 da agenda, cálculo no servidor de `proximo_aviso_em` (combinando ocorrências pendentes/reativação e `proximo_agendado`), prévia V2 com token exclusivo (`salt='avisos-recorrencia-v2'`, 600s, 409 em mudança/expiração), gravação transacional de primeira ativação, pausa (cancelando pendentes/reservados e suspendendo futuras), reativação com recibo idempotente, coincidência < 15 min e consumo único por `(slot_id, destino_id)`, status V2 e resumos para a lista do painel.
+- `app/services/ofertas_whatsapp_campanhas.py`: suporte opt-in `politica_versao=2` em `CentralAvisos` (padrão `1`), delegação V2, `resumos_promocoes`, `valores_agenda_edicao`, cancelamento unificado V1/V2 em `cancelar_promocao`, e correção do typo Baixo `excede1000` → `excede 1000`.
+- `app/services/ofertas_whatsapp_service.py`: `ErroOfertas` agora aceita `detail` estruturado opcional; `revogar_destino` cancela também `IntencaoEnvioOferta` V2 pendentes/reservadas no descadastro/revogação.
+- `app/services/ofertas_whatsapp_worker.py`: suporte V2 em `ExpedidorOfertas` (`programar_ocorrencias_devidas`, `materializar`, `iniciar`, `finalizar`, `recuperar`, `manter`), janela V2 08h–19h, limite global 100/h compartilhado, consumo único `ConsumoSlotOferta` gravado na mesma transação do `enviando`, sem repetição de aceito/incerto e no máximo 3 retentativas seguras.
+- `app/routers/admin_promocoes.py`: expõe `politica_versao`, `promocoes_avisos_v2`, `avisos_agenda_editar`, `valores['avisos_agenda.modalidade']`/`valores['avisos_agenda.pontual_em']` na edição; responde HTTP 422 estruturado (`detail` em JSON quando `Accept: application/json`, ou HTML 422 preservando todos os campos do formulário + `erro` + `erro_detalhe`).
+- `tests/frontend_avisos_fixture.py`: suporte opt-in `--politica 2` / `politica_versao=2` e `--agora`, além dos controles `definir_agora`, `programar` (cron V2 simulado) e `avancar` (até 604800s), preservando padrão V1.
+- `tests/test_promotions_alerts_v2_routes.py` e `tests/run_promotions_alerts_v2_postgresql.py` (novos): cobertura completa V2 em SQLite descartável e runner PostgreSQL descartável.
+- `docs/AVISOS_RECORRENCIA_CONTRATO.md` e `API_DOCUMENTATION.md`: contrato HTTP V2 completo documentado.
+
+### Contrato HTTP V2 liberado para o Frontend
+
+- **Sinal de habilitação V2:** `politica_versao == 2` no contexto de `GET /admin/promocoes`, `alerta_previa`, `alerta_resultado`, `promocoes_avisos_v2[p.id]` e `GET /admin/promocoes/avisos/{id}/status`. Na V1 continua `politica_versao == 1` (ou `None` sem ponte).
+- **Paths/métodos preservados:** `GET /admin/promocoes`, `POST /admin/promocoes/salvar`, `POST /admin/promocoes/{id}/alternar`, `POST /admin/promocoes/remover/{id}` e `GET /admin/promocoes/avisos/{campanha_id}/status` (aceita UUID de plano, ocorrência V2 ou campanha V1).
+- **Campos de agenda no `POST /admin/promocoes/salvar`:**
+  - `avisos_agenda.modalidade` (alias `avisos_modalidade`): `semanal`, `pontual`, `primeira_ativacao` ou `desativado` (ausente = `primeira_ativacao`, sem converter legado para semanal; desconhecida = 422 `modalidade_aviso_invalida`).
+  - `avisos_agenda.pontual_em` (alias `avisos_pontual_em`): obrigatório somente em `pontual`; aceita `YYYY-MM-DDTHH:MM` (`datetime-local` em `America/Sao_Paulo`) ou ISO 8601 com fuso.
+  - **Importante no form de confirmação da prévia (`promocoes.html`):** reenviar `avisos_agenda.modalidade` e `avisos_agenda.pontual_em` como inputs ocultos junto com `alerta_acao=confirmar`, `alerta_token` e `alerta_confirmacao=1`.
+- **Lista e edição (`GET /admin/promocoes`):** `promocoes_avisos_v2[p.id]` traz `plano_id`, `status_url`, `avisos_agenda`, `proximo_aviso_em`, `estado_agenda`, `ocorrencia`, `validade_desconto`, `pontual_em_local`; em `?editar=<id>`, `valores` traz `avisos_agenda.modalidade` e `avisos_agenda.pontual_em` (`YYYY-MM-DDTHH:MM` local).
+- **HTTP 422 estruturado:**
+  - JSON (`Accept: application/json`): `{"detail": {"codigo": "horario_aviso_inviavel", "campo": "avisos_agenda.pontual_em", "mensagem": "O aviso deve ocorrer antes do término da validade do desconto.", "proximo_aviso_em": null}}` (e códigos distintos para `horario_aviso_passado`, `horario_aviso_fora_da_janela`, `horario_aviso_obrigatorio`, `horario_aviso_invalido`, `pontual_em_nao_permitido`, `modalidade_aviso_invalida`).
+  - HTML: status 422 renderizando o painel com todos os campos do formulário preservados, `erro = detail["mensagem"]` e `erro_detalhe = detail`. Nada é gravado nem enfileirado.
+- **Diferenciação “aviso agendado para depois” vs. “ativado sem aviso”:**
+  - Na prévia: agendado para depois tem `vai_enviar=False`, `vai_agendar=True`, `estado_programacao="agendado_para_depois"`, `estado_agenda="ativa"`, `proximo_aviso_em != None`, `total_programados=0` (já compatível com `alerta_promocao.html` e botão `"Ativar e agendar aviso"`). Ativado sem aviso tem `vai_enviar=False`, `vai_agendar=False`, `estado_programacao="sem_aviso"`, `proximo_aviso_em=None`, `motivo_sem_envio != None`. Prévia de reativação inclui `reativacao=True`, `compartilha_ocorrencia` e `destinos_ja_consumidos`.
+  - No resultado e `/status`: `estado` mantém os 4 valores compatíveis com `promocoes_avisos_status.js` (`em_fila`, `sem_aviso`, `concluida`, `concluida_com_ocorrencias`), e `estado_programacao` diferencia explicitamente `agendado_para_depois`, `em_fila`, `pausada`, `desativada`, `encerrada`, `sem_aviso`, `concluida`, `concluida_com_ocorrencias`.
+- **Fixture V2 descartável para o Frontend:** `.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/frontend_avisos_fixture.py --politica 2 --porta 0` (com controles `definir_agora`, `avancar`, `programar`, `materializar`, `ciclo`, `manter`, `modo`, `catalogo`, `publico`, `ponte`).
+
+### Validações executadas (SQLite descartável + transporte simulado)
+
+Todos executados com `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B`, bancos SQLite temporários exclusivos com FKs habilitadas e transporte WhatsApp exclusivamente simulado (zero envio real):
+
+1. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_v2_routes.py -v` → **10 testes em 301.767s — OK** (semanal às 08h com disparo na segunda, relâmpago válido, HTTP 422 `horario_aviso_inviavel` em JSON e HTML no/depois do último término elegível sem gravar, 422 passado/janela/formato/modalidade, pausa cancelando pendentes e suspendendo futuras, reativação com recibo idempotente/replay bloqueado/coincidência 15 min/consumo único, incerto sem duplicar, 409 catálogo/expiração/token V1 recusado, permissões/CSRF/desativado/legado sem conversão semanal, fixture V2 + limpeza).
+2. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_recurrence.py -q` → **22 testes em 80.704s — OK**.
+3. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_publico.py -q` → **8 testes em 165.712s — OK**.
+4. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_activation.py -q` → **12 testes em 209.962s — OK**.
+5. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_alerts_worker.py -q` → **18 testes em 268.481s — OK**.
+6. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_frontend_avisos_montagem.py -q` → **8 testes em 138.721s — OK**.
+7. Smokes HTTP loopback da fixture:
+   - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/frontend_avisos_fixture.py --politica 2 --verificar` → **OK** (limpeza confirmada).
+   - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/frontend_avisos_fixture.py --verificar` → **OK** (limpeza confirmada).
+8. Estáticos: `py_compile` nos 9 arquivos Python modificados/criados e `git diff --check` → **OK**.
+
+### Tentativas PostgreSQL descartável (separadas do SQLite)
+
+- `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_promotions_alerts_recurrence_postgresql.py` → **não executou testes** (`RuntimeError: Comando Docker da validação falhou: failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running`).
+- `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_promotions_alerts_v2_postgresql.py` → **não executou testes** (mesma indisponibilidade do daemon Docker Desktop).
+- Nenhum container/banco PostgreSQL foi criado e nenhuma infraestrutura compartilhada foi iniciada/reiniciada. A execução das duas baterias PostgreSQL (22 casos de recorrência + 9 casos das rotas V2) permanece pendente para quando o Docker Desktop estiver ativo.
+
+### Limites e preservação
+
+- Porta 8003, `app/main.py`, banco em uso, `.env`, templates HTML e JS/CSS do Frontend intactos; sem `git add`/`commit`/`push`/deploy nem WhatsApp real.
+- Contrato HTTP V2 e fixture `--politica 2` liberados para o Frontend; entrega Backend **pronto para revisão**.
+
+
+## Frontend — reserva: ligação dos controles V2, tratamento HTTP 422 e validação no navegador — 30/11/2026
+
+Contrato HTTP V2 liberado em `docs/AVISOS_RECORRENCIA_CONTRATO.md` e entrega do Backend lidos; branch `preparacao/ambiente-seguro` e `git status` conferidos. Reservo exclusivamente os arquivos de Frontend:
+- `app/templates/admin/promocoes.html`
+- `app/templates/admin/alerta_promocao.html`
+- `app/templates/admin/agenda_do_aviso.html`
+- `app/static/js/promocoes_horarios_avisos.js`
+- `app/static/js/promocoes_avisos_status.js`
+- acréscimos neste `docs/COORDENACAO_AGENTES.md`
+
+Escopo da rodada:
+1. Ligar os controles V2 (`avisos_agenda.modalidade` e `avisos_agenda.pontual_em`) e inputs ocultos na confirmação da prévia somente quando `politica_versao == 2`, preservando 100% do comportamento V1/ponte desligada.
+2. Exibir na listagem de promoções V2 (`promocoes_avisos_v2[p.id]`) **Quando avisar**, **Próximo aviso** (formatado no fuso do servidor) e **Estado da programação**.
+3. Tratar HTTP 422 (`horario_aviso_inviavel` e demais códigos estruturados de `erro_detalhe`) preservando todos os campos do formulário, exibindo erro escapado e associado ao campo (`aria-invalid` / `aria-describedby`) e devolvendo foco ao campo indicado.
+4. Diferenciar claramente **Aviso agendado para depois** (`vai_agendar` / `estado_programacao == 'agendado_para_depois'`) de **Ativado sem aviso** (`estado_programacao == 'sem_aviso'`), além de exibir detalhes de reativação (`compartilha_ocorrencia`, `destinos_ja_consumidos`) e corrigir o achado Baixo (`<section>` nas exclusões de `alerta_promocao.html`).
+5. Validar com `node --check`, testes ASGI/Jinja2 existentes e navegador real contra a fixture descartável V2 (`tests/frontend_avisos_fixture.py --politica 2`), sem porta 8003, sem disparo real e sem alterar arquivos Python.
+
+
+## Frontend — entrega: ligação dos controles V2, tratamento HTTP 422 e validação no navegador — 30/11/2026
+
+Reserva liberada na branch `preparacao/ambiente-seguro`. Os controles de recorrência V2 foram ligados às rotas reais liberadas pelo Backend, preservando 100% do comportamento da V1 e do modo sem ponte quando `politica_versao != 2`. Nenhum arquivo Python, `app/main.py`, `.env`, banco em uso ou porta 8003 foi alterado; expedição real permanece desligada.
+
+### O que mudou e arquivos alterados/criados
+
+- `app/templates/admin/promocoes.html`:
+  - Renderização condicional (somente com `politica_versao == 2`) do bloco `[data-promocao-avisos-agenda]` com `avisos_agenda.modalidade` (`primeira_ativacao` padrão, `semanal`, `pontual`, `desativado`) e `avisos_agenda.pontual_em` (`<input type="datetime-local">`). O campo `pontual_em` fica visível e habilitado somente na modalidade `pontual` (ou durante erro 422 no campo), preservando o valor digitado ao alternar de modalidade e evitando envio indevido (`pontual_em_nao_permitido`) quando desabilitado.
+  - No formulário de confirmação da prévia (`alerta_acao=confirmar`, `acao == '/admin/promocoes/salvar'`), incluídos os inputs ocultos de `avisos_agenda.modalidade` e `avisos_agenda.pontual_em` (e aliases, somente se presentes em `valores`) para corresponder ao `campos_digest` assinado pelo Backend.
+  - Tratamento de HTTP 422 com `erro` e `erro_detalhe`: preserva todos os campos do formulário (incluindo `detalhes` aberto em erro pontual), exibe erro escapado em `#promocoes-erro` (`data-erro-codigo`, `data-erro-campo`) e junto ao campo com `aria-invalid="true"` + `aria-describedby`, devolvendo foco ao campo indicado (`#promocao-avisos-pontual-em` ou `#promocao-avisos-modalidade`, com fallback para `#promocoes-erro`).
+  - Na listagem de promoções V2 (`promocoes_avisos_v2[p.id]`), exibe **Quando avisar**, **Próximo aviso** (formatado no fuso do servidor via `promocoes_horarios_avisos.js`) e **Estado da programação** (`Ativa`, `Pausada`, `Desativada`, `Encerrada`), carregando `promocoes_horarios_avisos.js` somente quando `politica_versao == 2` e houver instantes.
+- `app/templates/admin/alerta_promocao.html`:
+  - Diferenciação visual e textual explícita entre **Aviso agendado para depois** (`vai_agendar` / `estado_programacao == 'agendado_para_depois'`, botão `"Ativar e agendar aviso"`, destaque em azul-celeste com o próximo horário do servidor) e **Ativado sem aviso** (`estado_programacao == 'sem_aviso'` / `'desativada'`, botão `"Ativar sem aviso"`, destaque âmbar com `motivo_sem_envio`).
+  - Bloco `[data-alerta-reativacao]` na prévia de reativação V2, exibindo quando `compartilha_ocorrencia` for verdadeiro e quantos `destinos_ja_consumidos` (se > 0) não receberão duplicidade; nota explícita quando `simulacao` for verdadeiro.
+  - Em `resultado_alerta`, diferenciação por `estado_programacao` (`agendado_para_depois`, `pausada`, `desativada`, `encerrada`, `sem_aviso`, `em_fila`, `concluida`, `concluida_com_ocorrencias`) — incluindo `"Programação pausada"` mesmo com histórico de cancelados.
+  - Achado Baixo anterior corrigido: `<div ... aria-labelledby="promocoes-alerta-exclusoes-titulo">` trocado por `<section ... aria-labelledby="promocoes-alerta-exclusoes-titulo">`.
+- `app/templates/admin/agenda_do_aviso.html`: extraída macro reutilizável `quando_avisar_texto(agenda)` e adicionado atributo `data-alerta-proximo-aviso` no `<dd>` de **Próximo aviso**.
+- `app/static/js/promocoes_horarios_avisos.js`: encapsulado em IIFE mantendo formatação segura via `Intl.DateTimeFormat` e `textContent` no fuso informado pelo servidor.
+- `app/static/js/promocoes_avisos_status.js`: suporte aditivo ao polling V2 (`politica_versao === 2`) mapeando `estado_programacao` e atualizando `[data-alerta-proximo-aviso]` com `<time>` criado via DOM seguro (`createElement` + `textContent`, zero `innerHTML`), preservando integralmente o comportamento V1 e rejeição de payloads inválidos.
+- `tests/test_promocoes_avisos_v2_frontend.cjs` (novo): testes unitários Node para `promocoes_horarios_avisos.js` e `promocoes_avisos_status.js` (V2 e V1).
+
+### Validações executadas (ambiente descartável, zero envio real)
+
+#### 1. Navegador real contra fixture descartável V2 e V1 (`tests/frontend_avisos_fixture.py`)
+- Navegador: **HeadlessChrome/149.0.7827.55** conectado via CDP em loopback contra `tests/frontend_avisos_fixture.py --politica 2 --porta 0 --agora 2030-01-02T09:00:00-03:00` e `--politica 1 --porta 0`, com fuso do navegador forçado em `America/Los_Angeles` e checagem de ausência de overflow horizontal em **375 px** e **1.440 px**, CDNs externos bloqueados e `expedicao_real_habilitada == False` (somente caixa sintética em memória):
+  1. **Semanal às 08h**: controles V2 presentes (`primeira_ativacao` padrão, `pontual_em` oculto/desabilitado) → criação ativa semanal (desconto segunda 14h–16h) → prévia HTTP 200 exibindo `"Aviso agendado para depois"`, botão `"Ativar e agendar aviso"`, `<section aria-labelledby="promocoes-alerta-exclusoes-titulo">`, `07/01/2030, 08:00` convertido no fuso do servidor apesar do navegador em Los Angeles, inputs ocultos de agenda → confirmação → resultado `"Aviso agendado para depois"` e listagem V2 com `Ativa` e `07/01/2030, 08:00` → avanço para segunda 08h + `programar` + `ciclo` → 1 envio simulado e listagem atualizada para `14/01/2030, 08:00`.
+  2. **Relâmpago + HTTP 422 `horario_aviso_inviavel`**: alternância `pontual` → `semanal` → `pontual` preservou o valor digitado (`2030-01-08T16:00`); submissão com aviso no término da validade (16h == `hora_fim` 16h) retornou **HTTP 422**, preservou todos os campos do formulário, manteve `pontual_em` visível/habilitado e `<details>` aberto, exibiu `"O aviso deve ocorrer antes do término da validade do desconto."` em `#promocoes-erro` e `#promocao-avisos-pontual-erro`, aplicou `aria-invalid="true"` + `aria-describedby` e devolveu foco para `#promocao-avisos-pontual-em`, sem gravar a promoção; correção para `15:59` gerou prévia `"Aviso agendado para depois"`, confirmação, conferência em `?editar=<id>` (`pontual` + `2030-01-08T15:59` carregados) e 1 envio simulado na hora.
+  3. **Ativado sem aviso** (`modalidade=desativado`): prévia com `"Ativado sem aviso"`, motivo `"Os avisos estão desativados para esta promoção."`, botão `"Ativar sem aviso"`; resultado `"Ativado sem aviso"` (`estado_programacao=desativada`), claramente distinto de `"Aviso agendado para depois"`.
+  4. **Pausa**: pausar promoção semanal ativa exibiu `"Programação pausada"` no resultado e `Pausada` / `Programação pausada.` (próximo aviso nulo) na listagem.
+  5. **Reativação e coincidência (< 15 min)**: reativar promoção pausada abriu prévia de reativação (`[data-alerta-reativacao]`, `"Aviso de reativação."`, botão `"Ativar e programar avisos"`), confirmou em fila (`pendentes=1`), concluiu no ciclo simulado (`aceitos_api=1`) apontando próxima segunda `14/01/2030, 08:00`. Na segunda 14/01 (envio às 08:00 → pausa às 08:02 → reativação às 08:05), a prévia exibiu `[data-alerta-compartilha-ocorrencia]` e `"1 destino já consumido ou com resultado incerto não receberá novo envio nesta ocorrência."`, agendando a próxima segunda (`21/01/2030, 08:00`).
+  6. **Ponte desligada (`ponte=0`) e V1 (`--politica 1`)**: zero controles V2, zero `[data-promocao-aviso-v2]` e sem carregar `promocoes_horarios_avisos.js`; sem overflow horizontal em 375 px e 1.440 px.
+  - Observação de ambiente: no sandbox restrito sem loopback TCP, o acesso a `127.0.0.1` retorna `EACCES` (Node) / bloqueia `socket._fallback_socketpair` (Python); as execuções ASGI e do navegador contra loopback rodaram fora do sandbox em ambiente local descartável sem alterar rede externa nem serviços ativos.
+
+#### 2. Sintaxe JS, testes Node e compilação Jinja2
+- `node --check app/static/js/promocoes_horarios_avisos.js` e `node --check app/static/js/promocoes_avisos_status.js` → **OK**.
+- `node --test tests/test_promocoes_avisos_v2_frontend.cjs` → **3 testes em 257 ms — OK**.
+- Compilação Jinja2 (`admin/promocoes.html`, `admin/alerta_promocao.html`, `admin/agenda_do_aviso.html`) → **OK**.
+
+#### 3. Suítes ASGI SQLite descartável (compatibilidade com Backend, transporte simulado)
+Todas executadas com `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B`:
+- `-m unittest discover -s tests -p test_promotions_alerts_v2_routes.py -v` → **10 testes em 382.144s — OK**.
+- `-m unittest discover -s tests -p test_frontend_avisos_montagem.py -q` → **8 testes em 269.371s — OK**.
+- `-m unittest discover -s tests -p test_promotions_alerts_publico.py -q` → **8 testes em 296.364s — OK**.
+- `-m unittest discover -s tests -p test_promotions_alerts_activation.py -q` → **12 testes em 329.069s — OK**.
+
+#### 4. Revisão estática e limites
+- `git diff --check`: verificado abaixo (zero problemas de espaços/finais de linha).
+- Limites: validação de layout no navegador executada com CDNs externos bloqueados (CSS utilitário de CDN não baixado em ambiente offline, checando estrutura DOM, semântica, acessibilidade, foco, fusos e largura/overflow); testes PostgreSQL continuam sob pendência de Docker Desktop já registrada pelo Backend; nenhum `git add`, `commit`, `push`, deploy, alteração de arquivos Python ou acesso à porta 8003 foi realizado.
+- Entrega Frontend **pronto para revisão**.
+
+
+## Revisor Independente (subagente) — parecer: integração V2 de recorrência (Backend + Frontend) — 30/11/2026
+
+**Veredito:**
+- **Geral da rodada:** **Pendente de correção** (1 defeito de gravidade **Alta** e 3 defeitos de gravidade **Média** comprovados no código real do **Backend**).
+- **Recorte Backend:** **Pendente de correção** (corrigir `[A1]`–`[A4]` abaixo antes de fechar).
+- **Recorte Frontend:** **Aprovado no recorte** (controles V2, HTTP 422 com preservação de campos/foco/ARIA, diferenciação de estados, escape HTML sem `|safe` e sem `innerHTML`, modo V1/desligado intacto e validação em navegador real aprovados; apenas melhoria Baixa `[B2]`).
+- **PostgreSQL descartável (V2 e recorrência):** **Não executado / Pendente de infraestrutura** (Docker Desktop indisponível; PostgreSQL NÃO está validado nesta rodada).
+
+Parecer emitido pelo agente `revisor-barbearia` em modo estritamente somente leitura e registrado por acréscimo pelo coordenador, preservando integralmente o histórico anterior.
+
+### 1. Defeitos comprovados (revisão estática direta no código-fonte)
+
+1. **`[A1]` Gravidade: Alta | Responsável: Backend | Novo defeito** — `app/services/ofertas_whatsapp_v2.py:813-833` (linha `814`), `app/models/ofertas_whatsapp.py:184`, `app/services/ofertas_whatsapp_worker.py:143`.
+   - **Evidência:** em `antes_operacao_v2` (`:695-699`), promoção legada ativa sem `PlanoAvisoOferta` e sem `CampanhaOferta` recebe `seq_atual = 1`, mas em `registrar_operacao_v2` (`:814`) `seq_inicial` omite `obj.ativa` e grava `ativacao_seq = 0`.
+   - **Consequência:** editar uma promoção legada ativa cria `PlanoAvisoOferta(ativa=True, ativacao_seq=0)`, fazendo `programar_ocorrencias_devidas()` violar `CheckConstraint('ativacao_seq >= 1', name='ck_ofertas_ocorrencia_seq')` e reverter o lote do cron; pausá-la também gera `ativacao_seq=0`, tratando a próxima ativação como primeira ativação em vez de reativação.
+   - **Correção mínima:** gravar `op['seq_atual'] = seq_atual` em `antes_operacao_v2` (antes de alterar `obj.ativa`) e usar `seq_inicial = op.get('seq_atual', 0)` na linha `814`; cobrir em teste de regressão.
+
+2. **`[A2]` Gravidade: Média | Responsável: Backend | Novo defeito** — `app/services/ofertas_whatsapp_v2.py:705-724`.
+   - **Evidência:** `deve_validar = obj is None or pontual_alterado or (eh_primeira and not ja_existe_slot)`.
+   - **Consequência:** editar a validade (`data_fim`, `hora_fim`, `dias_semana`) de promoção `pontual` sem slot criado mantendo `avisos_agenda.pontual_em` igual pula `validar_agenda_pontual` e grava silenciosamente (HTTP 303 em vez de HTTP 422 `horario_aviso_inviavel`) uma configuração pontual no fim ou após o término do desconto.
+   - **Correção mínima:** para `modalidade == 'pontual'` sem slot criado e fora de pausa, validar sempre contra o término elegível (`exigir_futuro=(obj is None or pontual_alterado or eh_primeira)`); cobrir em teste de regressão.
+
+3. **`[A3]` Gravidade: Média | Responsável: Backend | Novo defeito** — `app/services/ofertas_whatsapp_v2.py:1066-1094` (`status_v2`).
+   - **Evidência:** `elif estado_agenda == 'ativa' and proximo_aviso_em:` antecede `elif estado == 'concluida':` e `elif estado == 'concluida_com_ocorrencias':`.
+   - **Consequência:** após concluir uma ocorrência semanal (inclusive com falhas/incertos), `status_v2` retorna `estado_programacao='agendado_para_depois'` e `detalhe` afirmando `"0 avisos programados agora"`, contradizendo os contadores exibidos e ocultando `concluida_com_ocorrencias`.
+   - **Correção mínima:** restringir a linha `1072` para `elif estado == 'sem_aviso' and estado_agenda == 'ativa' and proximo_aviso_em:`, preservando `proximo_aviso_em` da próxima segunda.
+
+4. **`[A4]` Gravidade: Média | Responsável: Backend | Novo defeito** — `app/services/ofertas_whatsapp_v2.py:700-734` e `845-866`.
+   - **Evidência:** `exige_previa = eh_primeira or eh_reativacao` só atua em `inativa -> ativa`.
+   - **Consequência:** editar promoção já ativa mudando `modalidade` de `desativado`/`primeira_ativacao` para `semanal`/`pontual`, ou alterando `pontual_em` para novo horário futuro, grava direto com HTTP 303 sem exibir prévia nem exigir confirmação com token assinado.
+   - **Correção mínima:** exigir prévia/confirmação com recibo idempotente quando uma promoção ativa (`SERVICO`/`COMBO`) altera a agenda para habilitar/alterar novos envios (`semanal`/`pontual` ou novo `pontual_em`), mantendo salvamento direto para pausa ou mudança para `desativado`.
+
+### 2. Limitações conhecidas e melhorias Baixas
+
+- **Limitações conhecidas:** (1) `run_promotions_alerts_recurrence_postgresql.py` (22 casos) e `run_promotions_alerts_v2_postgresql.py` (9 casos) **não foram executados** por indisponibilidade do Docker Desktop; (2) validação em HeadlessChrome/149 rodou offline com CDNs externos bloqueados; (3) expedição real segue desligada (`expedicao_real_habilitada == False`), `app/main.py` intacto e porta `8003` não tocada.
+- **Melhorias futuras (Baixa):** `[B1]` remover fallback de injeção de campos no helper `campos_confirmacao` em `tests/test_promotions_alerts_v2_routes.py:102-105` para não mascarar regressões de template; `[B2]` ocultar `<fieldset data-promocao-avisos-agenda>` em `app/templates/admin/promocoes.html` quando `tipo_alvo == 'PRODUTO'` e adicionar linha explicativa quando reativação for `desativado`.
+
+### 3. Separação de evidências
+
+- **Revisão estática independente (`revisor-barbearia`, somente leitura):** leitura direta de 21 arquivos (models, migração, serviços, routers, templates, JS, testes e docs); **nenhum teste executado pelo Revisor**.
+- **Evidências executadas pelos agentes executores:** Backend (78 testes SQLite descartáveis + 2 smokes fixture + `py_compile`/`git diff --check`; 0 testes PostgreSQL executados por Docker indisponível) e Frontend (HeadlessChrome/149 via CDP contra fixture V2 e V1 em 375 px e 1.440 px + 3 testes Node + Jinja2 + 38 testes ASGI SQLite + `git diff --check`).
+
+
+## Backend — correções dos achados [A1]–[A4] e [B1] da revisão V2 — 30/11/2026
+
+Todos os 4 defeitos apontados pelo `revisor-barbearia` (1 Alta e 3 Médias) e o ajuste de teste `[B1]` foram corrigidos na branch `preparacao/ambiente-seguro`, sem alterar templates HTML, JS/CSS do Frontend, `app/main.py`, `.env` ou porta 8003. Expedição real permanece desligada.
+
+### Correções aplicadas
+
+1. **`[A1]` (Alta) — `app/services/ofertas_whatsapp_v2.py` (`antes_operacao_v2` e `registrar_operacao_v2`):**
+   - `antes_operacao_v2` agora preserva `op['seq_atual'] = seq_atual` antes que `salvar_promocao`/`definir_estado` modifiquem `obj.ativa`; `registrar_operacao_v2` inicializa `PlanoAvisoOferta(ativacao_seq=op.get('seq_atual', 0))`.
+   - Promoção legada ativa sem `CampanhaOferta` e sem `PlanoAvisoOferta` agora recebe `ativacao_seq = 1` ao ser editada (evitando violação de `ck_ofertas_ocorrencia_seq` no `programar_ocorrencias_devidas()`) e ao ser pausada (classificando corretamente a ativação seguinte como reativação).
+2. **`[A2]` (Média) — `app/services/ofertas_whatsapp_v2.py` (`antes_operacao_v2`):**
+   - Para `agenda.modalidade == 'pontual'`, quando `not ja_existe_slot` e a operação não é pausa (`not (estava_ativa and not regra.ativa)`), `validar_agenda_pontual` agora é sempre executada contra o término elegível (`exigir_futuro=(obj is None or pontual_alterado or eh_primeira)`). Encurtar `hora_fim`, `data_fim` ou `dias_semana` mantendo `pontual_em` igual agora retorna HTTP 422 `horario_aviso_inviavel` sem gravar.
+3. **`[A3]` (Média) — `app/services/ofertas_whatsapp_v2.py` (`status_v2`):**
+   - Condição de `agendado_para_depois` restringida para `elif estado == 'sem_aviso' and estado_agenda == 'ativa' and proximo_aviso_em:`. Ocorrências semanais concluídas preservam `estado_programacao == 'concluida'` ou `'concluida_com_ocorrencias'` e `detalhe` coerente com os contadores reais, mantendo `proximo_aviso_em` apontando para a próxima segunda elegível.
+4. **`[A4]` (Média) — `app/services/ofertas_whatsapp_v2.py` (`previa_v2`, `antes_operacao_v2` e `registrar_operacao_v2`):**
+   - Editar promoção já ativa (`estava_ativa=True`, `regra.ativa=True`, `SERVICO`/`COMBO`) alterando a agenda para `semanal`/`pontual` ou trocando `pontual_em` (`eh_reagendamento`) agora exige prévia (`200`), confirmação com token assinado (`409` em divergência/expiração) e grava `ReciboOperacaoAvisoOferta` idempotente, cancelando pendentes da agenda anterior sem incrementar `ativacao_seq`. Pausa e mudança para `desativado` continuam salvando diretamente com `303`.
+5. **`[B1]` (Baixa) — `tests/test_promotions_alerts_v2_routes.py`:**
+   - Removido o fallback em `campos_confirmacao` que injetava `avisos_agenda.modalidade`/`avisos_agenda.pontual_em` caso ausentes no HTML; os testes agora verificam diretamente os inputs ocultos emitidos por `promocoes.html`.
+   - Adicionados 4 testes de regressão em `V2RoutesCases` (reutilizados pelo runner PostgreSQL): `test_regressao_a1_legada_ativa_edicao_e_pausa_preservam_ativacao_seq`, `test_regressao_a2_editar_validade_pontual_sem_alterar_horario_retorna_422`, `test_regressao_a3_status_semanal_concluida_e_com_ocorrencias` e `test_regressao_a4_reagendar_promocao_ativa_exige_previa_e_recibo`.
+
+### Validações executadas após as correções
+
+- **SQLite descartável (44/44 OK, transporte simulado, `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B`):**
+  - `-m unittest discover -s tests -p test_promotions_alerts_v2_routes.py -v` → **14 testes em 438.782s — OK** (inclui os 4 novos testes de regressão `[A1]`–`[A4]` e validação sem fallback `[B1]`).
+  - `-m unittest discover -s tests -p test_promotions_alerts_recurrence.py -q` → **22 testes em 56.601s — OK**.
+  - `-m unittest discover -s tests -p test_frontend_avisos_montagem.py -q` → **8 testes em 191.551s — OK**.
+- **Estáticos:** `py_compile` (`app/services/ofertas_whatsapp_v2.py`, `tests/test_promotions_alerts_v2_routes.py`) e `git diff --check` → **OK**.
+- **PostgreSQL descartável (impedimento de infraestrutura mantido):** consulta somente leitura `docker --context desktop-linux version --format "{{.Server.Version}}"` retornou `open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`. Nenhuma infraestrutura foi iniciada; `run_promotions_alerts_recurrence_postgresql.py` (22 casos) e `run_promotions_alerts_v2_postgresql.py` (agora 13 casos em `V2RoutesCases`) seguem pendentes de Docker Desktop ativo.
+
+Arquivos alterados nesta rodada: `app/services/ofertas_whatsapp_v2.py`, `tests/test_promotions_alerts_v2_routes.py` e este acréscimo em `docs/COORDENACAO_AGENTES.md`. Entrega Backend **pronto para reconferência**.
+
+
+## Revisor Independente (subagente) — reconferência final: integração V2 de recorrência (Backend + Frontend) — 30/11/2026
+
+**Veredito atualizado:**
+- **Geral da rodada:** **Aprovado com ressalvas** (código **Backend** e **Frontend** aprovados no recorte após fechamento integral de `[A1]`–`[A4]` e `[B1]`; **única ressalva aberta é de infraestrutura**: os dois runners PostgreSQL descartáveis continuam pendentes enquanto o daemon do Docker Desktop estiver indisponível — **PostgreSQL NÃO está validado nesta rodada**).
+- **Recorte Backend:** **Aprovado no recorte (SQLite descartável + revisão estática)** — todos os 4 defeitos comprovados (`[A1]` Alta, `[A2]`–`[A4]` Médias) e `[B1]` (Baixa) corrigidos e verificados diretamente em disco.
+- **Recorte Frontend:** **Aprovado no recorte** (mantido do parecer anterior; confirmado que o fluxo `[A4]` de reagendamento em promoção ativa é compatível com os inputs ocultos, botão e card `"Aviso agendado para depois"` de `promocoes.html` e `alerta_promocao.html`).
+
+Parecer emitido pelo agente `revisor-barbearia` em modo estritamente somente leitura e registrado por acréscimo pelo coordenador, preservando integralmente o histórico anterior.
+
+### 1. Reconferência dos achados anteriores
+
+| Achado | Gravidade | Status | Evidência verificada diretamente no código-fonte |
+| --- | --- | --- | --- |
+| `[A1]` | Alta | **Resolvido** | `app/services/ofertas_whatsapp_v2.py:714-718,736,858-867,920-921`: `op['seq_atual']` salvo antes de alterar `obj.ativa`; `seq_inicial = op.get('seq_atual', 0)` (com guarda `ativacao_seq >= 1` no reagendamento). Promoção legada ativa sem `CampanhaOferta` mantém `ativacao_seq = 1` em edição e pausa. Regressão em `tests/test_promotions_alerts_v2_routes.py:597-664`. |
+| `[A2]` | Média | **Resolvido** | `app/services/ofertas_whatsapp_v2.py:739-762`: `pontual` sem slot criado e fora de pausa sempre valida contra o término elegível, retornando HTTP 422 `horario_aviso_inviavel` (JSON/HTML) sem gravar ao encurtar validade mantendo `pontual_em`; pausa continua permitida (303). Regressão em `:665-709`. |
+| `[A3]` | Média | **Resolvido** | `app/services/ofertas_whatsapp_v2.py:1142-1170`: `agendado_para_depois` restrito a `estado == 'sem_aviso' and estado_agenda == 'ativa' and proximo_aviso_em`. Ocorrências semanais concluídas preservam `concluida`/`concluida_com_ocorrencias` com `detalhe` coerente e `proximo_aviso_em` da próxima segunda. Regressão em `:710-738`. |
+| `[A4]` | Média | **Resolvido** | `app/services/ofertas_whatsapp_v2.py:406-425,554,719-733,764,843-847,913-942`: `eh_reagendamento` exige prévia (`200`), token V2 assinado (`409` em divergência/expiração) e recibo idempotente ao alterar agenda de promoção ativa para `semanal`/`pontual` ou novo `pontual_em`; pausa e `desativado` mantêm `303`. Regressão em `:739-804` (inclui duplo clique concorrente). |
+| `[B1]` | Baixa | **Resolvido** | `tests/test_promotions_alerts_v2_routes.py:96-102`: fallback removido de `campos_confirmacao`; testes validam diretamente os hidden inputs de `promocoes.html`. |
+
+### 2. Novos achados, limitações e separação de evidências
+
+- **Novos achados:** nenhum defeito Alta ou Média. Mantém-se `[B2]` (Baixa, melhoria futura) e observação cosmética Baixa: no reagendamento de promoção já ativa (`eh_reagendamento=True`), o botão em `promocoes.html:49` exibe `"Ativar e agendar aviso"` (opcionalmente ajustável no futuro para `"Confirmar e agendar aviso"`).
+- **Limitação conhecida pendente (infraestrutura):** `tests/run_promotions_alerts_recurrence_postgresql.py` (**22 casos**) e `tests/run_promotions_alerts_v2_postgresql.py` (**13 casos**) **não foram executados** por indisponibilidade do daemon Docker Desktop (`//./pipe/dockerDesktopLinuxEngine`). Não declarar PostgreSQL validado até executar ambos os runners com Docker ativo.
+- **Isolamento preservado:** `app/main.py`, porta `8003`, `.env`, banco em uso e expedição real (`expedicao_real_habilitada == False`) permanecem intactos; zero disparo real de WhatsApp; sem `git add`, `commit`, `push` ou deploy.
+- **Separação de evidências:**
+  - *Revisão estática independente (`revisor-barbearia`, somente leitura):* reconferência direta em disco de `app/services/ofertas_whatsapp_v2.py`, `tests/test_promotions_alerts_v2_routes.py` e `docs/COORDENACAO_AGENTES.md`; nenhum teste executado pelo Revisor.
+  - *Backend (pós-correção, SQLite descartável + transporte simulado):* `test_promotions_alerts_v2_routes.py` (14 testes em 438.782s — OK), `test_promotions_alerts_recurrence.py` (22 testes em 56.601s — OK), `test_frontend_avisos_montagem.py` (8 testes em 191.551s — OK), `py_compile` e `git diff --check` (OK); 0 testes PostgreSQL executados.
+  - *Frontend (etapa anterior, templates/JS inalterados depois):* HeadlessChrome/149 via CDP contra fixture V2 e V1 (`America/Los_Angeles` → `America/Sao_Paulo`, 375 px e 1.440 px, CDNs bloqueados, zero disparo real), `node --check`, `node --test tests/test_promocoes_avisos_v2_frontend.cjs` (3/3 OK), Jinja2 e suítes ASGI SQLite anteriores.
+
+
+## Backend — reserva: fluxo HTML completo de Preferências/OTP e flag opt-in na área do cliente — 30/11/2026
+
+Branch `preparacao/ambiente-seguro` e arquivos alvo lidos (`app/routers/ofertas_whatsapp.py`, `app/routers/cliente_publico.py`, `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md` e templates do cliente em modo somente leitura). Verificação somente leitura do Docker Desktop fora do sandbox confirmou indisponibilidade contínua do daemon `dockerDesktopLinuxEngine`.
+
+Reservo exclusivamente arquivos de Backend, testes e documentação técnica:
+- `app/routers/ofertas_whatsapp.py` (negociação HTML vs JSON em `verificar-posse`, `confirmar-posse` e `revogar`, `desafio_id` pendente validado na sessão, allowlist de `?msg=`, CSP `style-src 'self'` para preferências preservando CSP estrita em `/ofertas/descadastro/{valor}`, e correção do typo `por5` → `por 5`);
+- `app/routers/cliente_publico.py` (flag opt-in `exibir_preferencias_ofertas` no contexto das telas do cliente com `base_cliente.html`);
+- `tests/test_promotions_alerts_preferencias_html.py` (novo, cobertura HTML + JSON);
+- `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md` e acréscimos em `docs/COORDENACAO_AGENTES.md`.
+
+Não serão alterados templates HTML, JS/CSS do Frontend, `app/main.py`, `.env`, porta `8003`, banco em uso ou Evolution.
+
+
+## Backend — entrega: fluxo HTML completo de Preferências/OTP e flag opt-in na área do cliente — 30/11/2026
+
+Reserva liberada na branch `preparacao/ambiente-seguro`. O fluxo HTML completo de preferências de ofertas e confirmação OTP foi implementado em `app/routers/ofertas_whatsapp.py` mantendo **100% de retrocompatibilidade** com todos os clientes e testes JSON, junto à flag opt-in `exibir_preferencias_ofertas` em `app/routers/cliente_publico.py`. Nenhum template HTML, JS/CSS do Frontend, `app/main.py`, `.env`, porta `8003`, banco em uso ou Evolution foi tocado.
+
+### O que mudou e arquivos alterados/criados
+
+- `app/routers/ofertas_whatsapp.py`:
+  - Helper `_prefere_html(request)` com negociação por qualidade `q` do cabeçalho `Accept`: responde HTML quando `text/html` é preferido (navegadores), e mantém `JSONResponse` idêntico quando `Accept` é `*/*`, ausente ou prioriza `application/json`.
+  - `GET /cliente/preferencias/ofertas`: valida `request.session['ofertas_desafio_id']` no banco (somente leitura: pertence ao cliente/preferência/geração/sessão atual, `estado == 'pendente'` e `expira_em > agora`; se inválido/expirado, limpa da sessão e retorna `None`, **nunca expondo o código OTP**); inclui `desafio_id` e `desafio_expira_em` no contexto (HTML e JSON); trata `?msg=` por allowlist fechada (`codigo_enviado`, `autorizado`, `revogado`) mapeada para `msg_codigo` + `msg_sucesso` (nunca ecoa texto arbitrário).
+  - `POST /cliente/preferencias/ofertas/verificar-posse`: corrigido typo `'por5 minutos.'` → `'por 5 minutos.'`. No fluxo HTML: em sucesso (`202` + envio aceito), salva apenas o UUID em `request.session['ofertas_desafio_id']` e redireciona `303 /cliente/preferencias/ofertas?msg=codigo_enviado`; em erro (`400`/`409`/`422`/`429` com `Retry-After`/`503`), renderiza `cliente/preferencias_ofertas.html` com status HTTP correspondente, `erro` e `codigo_erro`.
+  - `POST /cliente/preferencias/ofertas/confirmar-posse`: no fluxo HTML, aceita `desafio_id` do form (com fallback para `ofertas_desafio_id` da sessão) e faz `.strip()` em `codigo`. Em sucesso (`200` / `ativo`), limpa `ofertas_desafio_id` e redireciona `303 /cliente/preferencias/ofertas?msg=autorizado`. Em erro (`400`/`409`), valida posse/sessão do desafio (evitando oracle de desafios alheios): se pendente e não expirado mantém `desafio_id` com `codigo_erro='codigo_incorreto'` e tentativas restantes; se expirado (`desafio_expirado`), bloqueado (`tentativas_esgotadas`) ou inválido (`desafio_invalido`), limpa `ofertas_desafio_id` e re-renderiza com status HTTP correspondente.
+  - `POST /cliente/preferencias/ofertas` (`acao=revogar`): limpa `ofertas_desafio_id` e redireciona `303 /cliente/preferencias/ofertas?msg=revogado` no fluxo HTML (preservando `303 /cliente/preferencias/ofertas` no fluxo não-HTML).
+  - **CSP exata liberada ao Frontend:**
+    - Preferências HTML (`/cliente/preferencias/ofertas` e POSTs HTML de OTP/revogação): `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` + `Cache-Control: no-store` + `Referrer-Policy: no-referrer` (permite CSS estático local em `/static/...`, mantendo scripts bloqueados).
+    - Descadastro público (`/ofertas/descadastro/{valor}`) e respostas JSON: CSP estrita original preservada integralmente (`default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`).
+- `app/routers/cliente_publico.py`: adicionado `"exibir_preferencias_ofertas": getattr(request.app.state, "promocoes_avisos", None) is not None` no contexto de `cliente/agendar.html`, `cliente/meus_agendamentos.html` e `cliente/editar_agendamento.html` (`False` por padrão quando desligado).
+- `tests/test_promotions_alerts_preferencias_html.py` (novo): 4 cenários cobrindo fluxo HTML completo, erros (`400`, `429` + `Retry-After`, expirado, 5 tentativas bloqueadas, `503` transporte, allowlist anti-XSS de `?msg=`), retrocompatibilidade JSON, CSP estrita do descadastro e flag `exibir_preferencias_ofertas`.
+- `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md`: contrato HTML/JSON, CSP e flag opt-in documentados.
+
+### Validações executadas
+
+- **SQLite descartável (38/38 OK, transporte simulado, `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B`):**
+  - `-m unittest discover -s tests -p test_promotions_alerts_preferencias_html.py -v` → **4 testes em 37.073s — OK**.
+  - `-m unittest discover -s tests -p test_promotions_alerts_integration.py -q` → **12 testes em 86.690s — OK**.
+  - `-m unittest discover -s tests -p test_frontend_avisos_montagem.py -q` → **8 testes em 65.593s — OK**.
+  - `-m unittest discover -s tests -p test_promotions_alerts_v2_routes.py -q` → **14 testes em 301.501s — OK**.
+- **Estáticos:** `py_compile` (`app/routers/ofertas_whatsapp.py`, `app/routers/cliente_publico.py`, `tests/test_promotions_alerts_preferencias_html.py`) e `git diff --check` → **OK**.
+- **PostgreSQL descartável (Parte 2):** verificação somente leitura fora do sandbox (`docker --context desktop-linux version --format "{{.Server.Version}}"`) retornou `failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; check if the path is correct and if the daemon is running`. Docker Desktop segue desligado; nenhuma infraestrutura foi iniciada e `run_promotions_alerts_recurrence_postgresql.py` (22 casos) + `run_promotions_alerts_v2_postgresql.py` (13 casos) permanecem pendentes até o Docker Desktop estar ativo.
+
+Contrato HTML/CSP/flag liberado ao Frontend; entrega Backend **pronto para revisão**.
+
+
+## Frontend — reserva: interface HTML de Preferências/OTP do cliente, CSS local e link opt-in — 30/11/2026
+
+Contrato HTML/CSP/flag liberado pelo Backend em `docs/AVISOS_PROMOCIONAIS_IMPLEMENTACAO.md`, `app/routers/ofertas_whatsapp.py`, `app/routers/cliente_publico.py` e `tests/test_promotions_alerts_preferencias_html.py` lidos. Reservo exclusivamente os arquivos de Frontend:
+- `app/static/css/ofertas_cliente.css` (novo — CSS estático local sem inline/JS/CDN, respeitando `default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`)
+- `app/templates/cliente/preferencias_ofertas.html` (interface completa de estado, alertas, solicitação/reenvio e confirmação de código 6 dígitos, revogação e link Voltar, sem `|safe` e sem JS)
+- `app/templates/cliente/base_cliente.html` (link discreto opt-in `/cliente/preferencias/ofertas` condicionado a `exibir_preferencias_ofertas|default(false)`)
+- acréscimos em `docs/COORDENACAO_AGENTES.md`
+
+`app/templates/cliente/descadastro_ofertas.html` permanece intacto (CSP `default-src 'none'`). Nenhum arquivo Python, `.env`, banco real ou porta `8003` será alterado.
+
+
+## Frontend — entrega: interface HTML de Preferências/OTP do cliente, CSS local e link opt-in — 30/11/2026
+
+Reserva liberada na branch `preparacao/ambiente-seguro`. A interface HTML completa de Preferências/OTP do cliente, sua folha CSS estática local compatível com a CSP estrita e o link discreto opt-in na área do cliente foram implementados e validados em ambiente descartável. `app/templates/cliente/descadastro_ofertas.html`, arquivos Python, `app/main.py`, `.env`, banco em uso e porta `8003` permanecem intactos; expedição real continua desligada.
+
+### O que mudou e arquivos alterados/criados
+
+- `app/static/css/ofertas_cliente.css` (novo): folha CSS estática local servida em `/static/css/ofertas_cliente.css`, alinhada ao visual da área do cliente, responsiva (375 px e 1.440 px), sem `@import`/CDNs externos, sem `<style>` inline e sem JS, respeitando integralmente `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`.
+- `app/templates/cliente/preferencias_ofertas.html`:
+  - Carrega exclusivamente `<link rel="stylesheet" href="/static/css/ofertas_cliente.css">` (zero `<style>`, zero atributo `style`, zero `<script>`, zero `|safe`).
+  - Traduz os 5 estados em pt-BR (`nao_autorizado` → **Não autorizado**, `pendente_verificacao` → **Aguardando confirmação**, `ativo` → **Autorizado**, `revogado` → **Descadastrado**, `telefone_invalido` → **Telefone inválido**) com `telefone_mascarado`.
+  - Exibe alertas de sucesso (`msg_sucesso`, `role="status"`, `data-msg-codigo`) e de erro (`erro`, `role="alert"`, `data-erro-codigo`).
+  - Quando `desafio_id` está presente, exibe bloco destacado de confirmação (`POST /cliente/preferencias/ofertas/confirmar-posse`) com `csrf_token`, `<input type="hidden" name="desafio_id" value="{{ desafio_id }}">`, campo numérico de 6 dígitos (`name="codigo"`, `inputmode="numeric"`, `pattern="[0-9]{6}"`, `minlength="6"`, `maxlength="6"`, `autocomplete="one-time-code"`, `required`, `aria-invalid="true"` em `codigo_incorreto`) e botão **Confirmar código** (nunca exibe nem assume código OTP no HTML).
+  - Quando `estado != 'ativo'` e `verificacao_disponivel`, exibe formulário de solicitação/reenvio (`POST /cliente/preferencias/ofertas/verificar-posse`) com checkbox `name="ofertas_aceite" value="1"` desmarcado por padrão, `ofertas_texto_versao`, `csrf_token`, texto integral `texto_aceite` e botão **Solicitar código** (ou **Solicitar novo código** com `desafio_id` ativo); quando indisponível, exibe aviso claro.
+  - Preserva o formulário de revogação (`POST /cliente/preferencias/ofertas`, `acao=revogar`, `csrf_token`, botão **Não receber ofertas**) e link **Voltar** para `/cliente`.
+- `app/templates/cliente/base_cliente.html`: adicionado link discreto e acessível **Avisos de ofertas** (`/cliente/preferencias/ofertas`) no cabeçalho autenticado, estritamente condicionado a `{% if exibir_preferencias_ofertas|default(false) %}` (totalmente oculto quando falso/ausente, preservando layout, IDs e links existentes).
+
+### Validações executadas (ambiente descartável, zero envio real)
+
+#### 1. Navegador real contra fixture descartável V2 (`tests/frontend_avisos_fixture.py --politica 2 --porta 0`)
+- Navegador: **HeadlessChrome/149.0.7827.55** via CDP em **375 px** e **1.440 px**, com `Log.enable` + `Runtime.consoleAPICalled` + `Network.enable` monitorando violações de CSP, CDNs externos bloqueados e `expedicao_real_habilitada == False`:
+  1. Linha de base como `admin` em `/admin/promocoes`: prévia com `total_elegiveis == 0`, `descadastro == 0`.
+  2. Como `cliente_1`, `/cliente/preferencias/ofertas`: estado `"Não autorizado"`, checkbox `ofertas_aceite` desmarcado, `/static/css/ofertas_cliente.css` carregado com **HTTP 200** e aplicado ao DOM, **0 erros de CSP**, 0 `<style>`/`style=`/`<script>`, sem overflow horizontal em 375 px e 1.440 px.
+  3. Marcar aceite e clicar em **Solicitar código**: redirecionou `303` → `?msg=codigo_enviado`, exibiu `msg_sucesso`, estado `"Aguardando confirmação"`, formulário de 6 dígitos com `desafio_id` oculto e botão `"Solicitar novo código"` (sem JSON cru e sem código OTP no HTML).
+  4. Enviar código incorreto: retornou **HTTP 400**, exibiu `role="alert"` (`data-erro-codigo="codigo_incorreto"`, `"restam 4 tentativas"`), marcou `aria-invalid="true"` e manteve o mesmo `desafio_id`.
+  5. Confirmar com o código capturado da caixa simulada `/__fixture`: redirecionou `303` → `?msg=autorizado`, estado **Autorizado** (`ativo`), ocultou formulários de solicitação/confirmação.
+  6. Como `admin` em `/admin/promocoes`: prévia confirmou transição de `total_elegiveis` de `0` para `1`.
+  7. Volta a `cliente_1`, clicar em **Não receber ofertas**: redirecionou `303` → `?msg=revogado`, estado **Descadastrado** (`revogado`); como `admin`, prévia confirmou `exclusoes.descadastro` subiu para `1` e `total_elegiveis` voltou a `0`, encerrando o fluxo com **0 erros de CSP**.
+
+#### 2. Validação Jinja2 (templates isolados)
+- `cliente/meus_agendamentos.html` (herda `base_cliente.html`): `exibir_preferencias_ofertas` ausente e `False` → sem link `/cliente/preferencias/ofertas`; `True` → link **Avisos de ofertas** renderizado.
+- `cliente/preferencias_ofertas.html`: validado nos 5 estados (`nao_autorizado`, `pendente_verificacao`, `ativo`, `revogado`, `telefone_invalido`), em `verificacao_disponivel=False` e com payloads XSS em `erro`, `msg_sucesso`, `telefone_mascarado`, `texto_aceite` e `codigo_erro` (escape HTML integral, zero `<style>`/`<script>`/`style=`).
+
+#### 3. Suítes ASGI SQLite descartável (32/32 OK, transporte simulado)
+Todas executadas com `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B`:
+- `-m unittest discover -s tests -p test_promotions_alerts_preferencias_html.py -v` → **4 testes em 71.029s — OK**.
+- `-m unittest discover -s tests -p test_promotions_alerts_integration.py -q` → **12 testes em 196.393s — OK**.
+- `-m unittest discover -s tests -p test_frontend_avisos_montagem.py -q` → **8 testes em 159.787s — OK**.
+- `-m unittest discover -s tests -p test_frontend_integration.py -q` → **8 testes em 17.832s — OK**.
+
+#### 4. Revisão estática e limites
+- `git diff --check` aprovado (exit 0); `app/templates/cliente/descadastro_ofertas.html` e todos os arquivos Python preservados sem alteração.
+- Limites: validações de navegador e ASGI loopback rodaram em ambiente local descartável fora do sandbox (loopback TCP `127.0.0.1` bloqueado no sandbox restrito); testes PostgreSQL permanecem pendentes de Docker Desktop ativo conforme registrado pelo Backend; sem `git add`, `commit`, `push`, deploy ou acesso à porta `8003`.
+- Entrega Frontend **pronto para revisão**.
+
+
+## Revisor Independente (subagente) — parecer: fluxo HTML de Preferências/OTP do cliente, CSS local e flag opt-in — 30/11/2026
+
+**Veredito:**
+- **Entrega Preferências/OTP HTML + CSS local + flag opt-in (Backend + Frontend):** **Aprovado no recorte** (nenhum defeito de gravidade Alta ou Média encontrado).
+- **Pendência de infraestrutura (mantida separadamente):** os dois runners PostgreSQL descartáveis (`run_promotions_alerts_recurrence_postgresql.py` — 22 casos — e `run_promotions_alerts_v2_postgresql.py` — 13 casos) seguem **não executados** por indisponibilidade do daemon Docker Desktop (`//./pipe/dockerDesktopLinuxEngine`) — **PostgreSQL continua NÃO validado**.
+
+Parecer emitido pelo agente `revisor-barbearia` em modo estritamente somente leitura e registrado por acréscimo pelo coordenador, preservando integralmente o histórico anterior.
+
+### 1. Conferência direta no código-fonte (10 arquivos lidos em disco)
+
+- **Negociação HTML vs JSON (`app/routers/ofertas_whatsapp.py:26-44,147`):** `_prefere_html(request)` preserva `JSONResponse` e status existentes para chamadas API, e usa PRG `303` (`?msg=codigo_enviado`, `?msg=autorizado`, `?msg=revogado`) + re-renderização HTML com status semântico (`400`/`409`/`422`/`429` com `Retry-After`/`503`) para navegador. Typo `'por 5 minutos.'` corrigido.
+- **Segurança de sessão e OTP (`:20-24,79-95,151,183,200-208,232`):** sessão guarda somente o UUID em `ofertas_desafio_id` (nunca o código OTP), validado no banco para cliente/destino/geração/sessão/estado `pendente`/não expirado e limpo em sucesso, revogação, falha 503, expiração, tentativas esgotadas ou desafio inválido. Allowlist fechada `MENSAGENS_PREFERENCIAS` impede eco de `?msg=` arbitrário.
+- **CSP, CSS local, privacidade e escape HTML:** Preferências HTML usa `default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` + `no-store` + `no-referrer`. `preferencias_ofertas.html` tem zero `<style>`, zero `style=`, zero `<script>`, zero CDN externo, zero `|safe`, checkbox desmarcado por padrão e zero OTP no HTML. `ofertas_cliente.css` (346 linhas) tem zero `@import` e zero `url(...)`. Descadastro público (`/ofertas/descadastro/{valor}`) mantém `default-src 'none'` e `descadastro_ofertas.html` intacto.
+- **Flag opt-in (`app/routers/cliente_publico.py:156,282,406` e `app/templates/cliente/base_cliente.html:100-106`):** `exibir_preferencias_ofertas` é `False` por padrão e o link `/cliente/preferencias/ofertas` fica oculto quando falso/ausente, preservando os fluxos existentes.
+- **Isolamento:** `expedicao_real_habilitada == False`, `app/main.py` intacto, porta `8003`, `.env` e banco em uso preservados.
+
+### 2. Melhorias futuras (Baixa — não bloqueantes)
+
+- `[B3]` Backend (`app/routers/ofertas_whatsapp.py:98-103,191`): propagar `401`/redirecionamento em `_render_preferencias_html` se cliente da sessão não existir no banco; adicionar `and row.geracao == d.geracao` na linha `191` para simetria total com `_desafio_pendente`.
+- `[B4]` Frontend (`app/templates/cliente/preferencias_ofertas.html:31,123`): avaliar destino `"Voltar"` para `/cliente/meus-agendamentos` (ou configurável) quando integrado junto a `cliente_publico.py`, pois `/cliente` abre a tela de acesso para clientes já autenticados.
+
+### 3. Separação de evidências
+
+- **Revisão estática independente (`revisor-barbearia`, somente leitura):** conferência direta em disco dos 10 arquivos; nenhum teste executado pelo Revisor.
+- **Backend (SQLite descartável + transporte simulado):** `test_promotions_alerts_preferencias_html.py` (4/4), `test_promotions_alerts_integration.py` (12/12), `test_frontend_avisos_montagem.py` (8/8), `test_promotions_alerts_v2_routes.py` (14/14), `py_compile` e `git diff --check` — todos OK; PostgreSQL não executado (Docker Desktop indisponível).
+- **Frontend (ambiente descartável, zero envio real):** `HeadlessChrome/149` via CDP contra fixture V2 em 375 px e 1.440 px (fluxo ponta a ponta cliente → admin → revogação, `/static/css/ofertas_cliente.css` HTTP 200, **0 erros de CSP**, sem overflow), Jinja2 (5 estados + XSS + flag opt-in) e 32/32 testes ASGI SQLite (`4 + 12 + 8 + 8`) — todos OK.
+
+
+## Backend — reserva: runners PostgreSQL pendentes + preparação candidata Avisos V2 para porta 8003 — 30/11/2026
+
+Docker Desktop ativo confirmado; IDs dos 3 contêineres reais da porta `8003` anotados (`e43e94e42c54` app, `202636af20c7` db, `39593d52fda9` evolution) e serão preservados intactos. Arquivos existentes de preparação (`promocoes_8003_app.py`, `migrar_promocoes_8003.py`, `preparar_promocoes_8003.py`, `compose.promocoes-8003.preparacao.yaml`, `docs/PROMOCOES_ATIVACAO_8003.md`, `tests/test_promotions_8003_preparation.py`, `tests/run_promotions_8003_preparation_postgresql.py`) lidos integralmente.
+
+Reservo exclusivamente arquivos fora de `app/`, testes de preparação e documentação operacional:
+- `migrar_avisos_8003.py` (novo — migração aditiva das tabelas `BaseOfertas` sobre as 22 tabelas atuais da `8003`);
+- `promocoes_8003_app.py` (suporte opt-in `PROMOCOES_8003_AVISOS_V2=1`, mantendo `0` intacto por padrão e `expedicao_real_habilitada == False`);
+- `preparar_promocoes_8003.py` (inclusão de `migrar_avisos_promocionais.py` e `migrar_avisos_8003.py` no contexto/Dockerfile);
+- `compose.promocoes-8003.avisos-v2.yaml` (novo — override candidato com imagem `barbearia-promocoes-8003:avisos-v2-candidata` e `PROMOCOES_8003_AVISOS_V2=1`);
+- `tests/test_promotions_8003_avisos_v2_preparation.py` e `tests/run_promotions_8003_avisos_v2_postgresql.py` (novos);
+- `docs/PROMOCOES_ATIVACAO_8003.md` e acréscimos em `docs/COORDENACAO_AGENTES.md`.
+
+Não serão alterados arquivos em `app/`, `.env`, `local_data/uso-real/compose.yaml`, banco em uso, contêineres da porta `8003` nem Evolution real.
+
+
+## Backend — entrega: runners PostgreSQL descartáveis (22 + 13 + 8) e preparação candidata Avisos V2 para porta 8003 — 30/11/2026
+
+Reserva liberada na branch `preparacao/ambiente-seguro`. Todos os runners PostgreSQL 15.18 descartáveis pendentes foram executados com sucesso e a preparação candidata Avisos V2 para a porta `8003` foi concluída **exclusivamente fora de `app/`**, sem alterar a instância real em execução, `.env`, banco em uso ou Evolution.
+
+### Parte 1 — Runners PostgreSQL 15.18 descartáveis pendentes (transporte simulado, loopback/tmpfs)
+
+1. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_promotions_alerts_recurrence_postgresql.py` → **22 testes em 126.468s — OK** (inclui os 3 casos de limite pontual antes/no/depois do último término elegível; container e dados descartáveis removidos).
+2. `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_promotions_alerts_v2_postgresql.py` → **13 testes em 294.383s — OK** (inclui semanal 08h, relâmpago + 422 `horario_aviso_inviavel`, pausa, reativação/coincidência 15 min/consumo único, 409, permissões e todas as regressões `[A1]`–`[A4]` sem fallback `[B1]`; container e dados descartáveis removidos).
+
+### Parte 2 — Preparação candidata Avisos V2 para porta 8003 (sem tocar em `app/` nem na 8003 real)
+
+- `migrar_avisos_8003.py` (novo): verifica previamente as 22 tabelas via `migrar_promocoes_8003.validar_instalacao(conn)`, checa estado de `BaseOfertas` (`ausente`/`completo`, recusando parcial/divergente), aplica aditivamente `criar_estrutura_avisos(conn, autorizado=True)` dentro de savepoint (18 tabelas: 11 V1 + 7 V2 → 40 total) e valida integralmente ao final. CLI exige `--aplicar-autorizado` e PostgreSQL.
+- `promocoes_8003_app.py`: estendido de forma opt-in com `PROMOCOES_8003_AVISOS_V2` (`0` padrão preserva 100% o comportamento anterior; `1` valida `validar_instalacao_avisos(conn)` no startup e monta `CentralAvisos(..., politica_versao=2, simulacao=False, enviar_codigo=None, enviar_oferta=None)` + `montar_ofertas(app, central)`). `expedicao_real_habilitada` segue sempre `False`, sem worker de disparo.
+  - **Modelo de chaves (`_derivar_chaves_ofertas`):** aceita as 4 variáveis dedicadas (`OFERTAS_CHAVE_INDICE`, `OFERTAS_CHAVE_CIFRA`, `OFERTAS_CHAVE_OTP`, `OFERTAS_CHAVE_ASSINATURA`, recusando configuração parcial) ou, quando ausentes no `app.env`, deriva deterministicamente 4 chaves disjuntas de 32 bytes por **HKDF-SHA256** sobre `SECRET_KEY` (`versao_indice='hkdf_v1'`), preservando leitura entre reinícios e permitindo futura rotação sem perda de supressões antes de habilitar envio real.
+- `preparar_promocoes_8003.py`: `contexto` inclui agora `migrar_avisos_promocionais.py` e `migrar_avisos_8003.py` no manifesto `fontes.sha256.json` e no `Dockerfile` (além de todos os arquivos de `app/`, incluindo `app/static/css/ofertas_cliente.css`).
+- `compose.promocoes-8003.avisos-v2.yaml` (novo): override candidato apontando para `barbearia-promocoes-8003:avisos-v2-candidata` com `PROMOCOES_8003_AVISOS_V2=1`, `PROMOCOES_8003_AUTOMACOES=0`, `OFERTAS_BASE_URL=http://192.168.18.154:8003` e volume externo `barbearia-uso-real_app_logs`. Validado em memória via `docker compose config --quiet` (`COMPOSE_CONFIG_OK`).
+- `tests/test_promotions_8003_avisos_v2_preparation.py` e `tests/run_promotions_8003_avisos_v2_postgresql.py` (novos).
+- `docs/PROMOCOES_ATIVACAO_8003.md`: plano operacional da janela Avisos V2 e rollback documentados.
+
+### Backup READ ONLY, testes de preparação e imagem candidata
+
+- **Backup READ ONLY da 8003 (`preparar_promocoes_8003.py backup`):**
+  `C:\Users\Thiago Silva\AppData\Local\BarbeariaBackups\promocoes-8003\20261130T164652Z-d1f7a38e\banco-8003.dump` — 22 tabelas, SHA256 `ba1ec6d6b3b9129a1ca74161fb0e414c12052cd38640ff7792e8529505e87e08`, ACL privada fora do Git.
+- **SQLite descartável:**
+  - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_8003_avisos_v2_preparation.py -v` → **7 testes em 109.871s — OK**.
+  - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_8003_preparation.py -q` → **9 testes em 65.559s — OK** (regressão do modo `PROMOCOES_8003_AVISOS_V2=0`).
+- **PostgreSQL 15.18 descartável com restauração real do backup READ ONLY:**
+  - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_promotions_8003_avisos_v2_postgresql.py --backup "C:\Users\Thiago Silva\AppData\Local\BarbeariaBackups\promocoes-8003\20261130T164652Z-d1f7a38e\banco-8003.dump"` → **8 testes em 152.171s — OK** (22 tabelas restauradas com SHA256/contagens idênticos ao snapshot, migração aditiva de +18 tabelas = 40 total preservando integralmente as 22 tabelas originais, entrada V2 testada com `/health`, `/admin/promocoes`, 422 `horario_aviso_inviavel`, prévia com expedição desligada, `/cliente/preferencias/ofertas`, revogação persistida, `/ofertas/descadastro/{token}`, zero robôs e zero envio real; `restore_verified=true` no manifesto privado; container descartável removido).
+- **Contexto e build offline (`--pull=false --network=none`):**
+  - Contexto: `C:\Users\Thiago Silva\AppData\Local\BarbeariaPreparacao\promocoes-8003\ae1062b4cf0042729e29f0b462ce5ad2` (**142 fontes**).
+  - Imagem candidata: `barbearia-promocoes-8003:avisos-v2-candidata` (`sha256:3d5f2e0e7944e2d9cc1b38032fc70652d1ac2d7bc9005f26a4c7cb206425049d`, config `0460e20c90f2`). Smoke sem rede confirmou recusa de ativação implícita, ausência de `.env` e presença de `app/static/css/ofertas_cliente.css`.
+- **Integridade da instância real 8003 conferida ao final:**
+  - Os 3 contêineres reais mantiveram exatamente seus IDs e tempos de execução inalterados (`e43e94e42c54` app em `barbearia-promocoes-8003:candidata` `c980d2822db0`, `202636af20c7` db, `39593d52fda9` evolution).
+  - Contagem `READ ONLY` no banco real `barbearia-uso-real-db-1`: **22 tabelas** (intacto).
+  - `docker ps -a --filter label=agenda.validation`: vazio (zero contêineres descartáveis remanescentes).
+- **Estáticos:** `py_compile` e `git diff --check` → **OK**.
+
+### Limitações e estado
+
+- Nenhuma alteração em `app/`, `.env`, `local_data/uso-real/compose.yaml`, banco real da `8003`, contêineres da `8003` ou Evolution; sem `git add`/`commit`/`push`/deploy.
+- Disparo real de avisos permanece bloqueado (`expedicao_real_habilitada == False`) até HTTPS público de descadastro, auditoria de logs de proxy, provisionamento de chaves dedicadas e autorização específica.
+- Entrega Backend **pronto para revisão** pelo `revisor-barbearia` antes de solicitar ao usuário a janela de atualização da `8003`.
+
+
+## Revisor Independente (subagente) — parecer de prontidão: janela Avisos V2 na porta 8003 (envio real desligado) — 30/11/2026
+
+**Veredito:** **Aprovado no recorte — pronto para autorização explícita do usuário.** Nenhum defeito Alta ou Média encontrado. A pendência anterior de PostgreSQL descartável fica **encerrada** com as evidências de `22/22` + `13/13` + `8/8` aprovados em PostgreSQL 15.18 descartável.
+
+Parecer emitido pelo agente `revisor-barbearia` em modo estritamente somente leitura e registrado por acréscimo pelo coordenador, preservando integralmente o histórico anterior.
+
+### 1. Conferência de prontidão (10 arquivos lidos em disco)
+
+- **Migração aditiva (`migrar_avisos_8003.py`):** valida as 22 tabelas prévias via `migrar_promocoes_8003.validar_instalacao` antes de criar `BaseOfertas` (+18 tabelas = 40); recusa estado parcial/divergente ou reaplicação; CLI exige `--aplicar-autorizado` em PostgreSQL; nunca roda em import/startup; preserva os dados das 22 tabelas sem migrar clientes antigos para opt-in.
+- **Entrada e chaves (`promocoes_8003_app.py`):** `PROMOCOES_8003_AVISOS_V2=0` preserva integralmente o comportamento anterior; com `=1`, valida `validar_instalacao_avisos(conn)` no startup antes de servir. `_derivar_chaves_ofertas` recusa configuração parcial das 4 `OFERTAS_CHAVE_*` e deriva 4 chaves disjuntas de 32 bytes via HKDF-SHA256 sobre `SECRET_KEY` (`versao_indice='hkdf_v1'`) enquanto as 4 dedicadas não estiverem no ambiente, sem chaves efêmeras e sem segredos hardcoded. `CentralAvisos` montado com `simulacao=False, enviar_codigo=None, enviar_oferta=None, politica_versao=2` garante `expedicao_real_habilitada == False` e zero worker de disparo; contingência preservada.
+- **Empacotamento e Compose (`preparar_promocoes_8003.py` + `compose.promocoes-8003.avisos-v2.yaml`):** empacota `migrar_avisos_promocionais.py`, `migrar_avisos_8003.py` e `app/static/css/ofertas_cliente.css`, remove defaults literais de segredos via AST `Scrub`, exclui `.env`/banco/logs e preserva DB (`barbearia-uso-real_pg_data`), Evolution, porta `8003`, `PROMOCOES_8003_AUTOMACOES=0` e logs.
+- **Plano da janela (`docs/PROMOCOES_ATIVACAO_8003.md`):** exige parar apenas `app`, novo backup READ ONLY da janela, validação de restauração/migração em PostgreSQL descartável, migração aditiva em contêiner efêmero `--rm --no-deps` e recriação apenas do `app`, com rollback seguro preservando as 18 tabelas aditivas sem `DROP` e alertas sobre rotas existentes que enviam WhatsApp real.
+- **Notas operacionais (Baixa, sem bloqueio):** (1) com envio real desligado, prévias exibem `"A expedição está desligada."` / `"Ativar sem aviso"` e `/cliente/preferencias/ofertas` permite revogação com OTP temporariamente indisponível (zero disparo real); (2) em eventual rollback para `compose.promocoes-8003.preparacao.yaml`, manter `PROMOCOES_CONTEXTO_CANDIDATO` definido, e não rotacionar `SECRET_KEY` em modo `hkdf_v1` sem provisionar as 4 chaves dedicadas e rodar `reindexar(db)`.
+
+### 2. Separação de evidências
+
+- **Revisão estática independente (`revisor-barbearia`, somente leitura):** leitura direta dos 10 arquivos em disco; nenhum comando, build ou teste executado pelo Revisor.
+- **Evidências executadas pelo Backend (ambientes descartáveis + backup READ ONLY, zero escrita na `8003`):**
+  - PostgreSQL 15.18 descartável: `run_promotions_alerts_recurrence_postgresql.py` (**22/22 OK**, 126.468s), `run_promotions_alerts_v2_postgresql.py` (**13/13 OK**, 294.383s), `run_promotions_8003_avisos_v2_postgresql.py` com restauração real do backup de 22 tabelas (**8/8 OK**, 152.171s; SHA256/contagens idênticos antes e depois da migração para 40 tabelas; `restore_verified=true`).
+  - SQLite descartável: `test_promotions_8003_avisos_v2_preparation.py` (**7/7 OK**) e `test_promotions_8003_preparation.py` (**9/9 OK**).
+  - Build offline `--pull=false --network=none`: imagem `barbearia-promocoes-8003:avisos-v2-candidata` (`sha256:3d5f2e0e7944e2d9cc1b38032fc70652d1ac2d7bc9005f26a4c7cb206425049d`, 142 fontes), `docker compose config --quiet`, `py_compile` e `git diff --check` (**OK**).
+  - Integridade final da `8003`: os 3 contêineres reais (`e43e94e42c54`, `202636af20c7`, `39593d52fda9`) e as 22 tabelas reais permaneceram intocados, sem contêineres descartáveis pendentes.
+
+
+## Backend — início da janela autorizada Avisos V2 na porta 8003 — 30/11/2026
+
+Autorização explícita do usuário e parecer aprovado do `revisor-barbearia` confirmados. Iniciando janela controlada de atualização exclusiva do serviço `app` + migração aditiva das 18 tabelas `BaseOfertas` sobre as 22 tabelas da porta `8003`, preservando integralmente `db`, `evolution`, volume PostgreSQL, `.env` e mantendo disparo real (`expedicao_real_habilitada == False`) e robôs (`PROMOCOES_8003_AUTOMACOES=0`) desligados.
+
+
+### Pausa da janela antes da parada do `app` — 30/11/2026
+
+Preflight concluído (`db` `202636af20c7`, `evolution` `39593d52fda9`, `app` `e43e94e42c54`, 22 tabelas em `READ ONLY`; tag de rollback `barbearia-promocoes-8003:anterior-avisos-v2-20261130-c980d2822db0` criada sobre `c980d2822db0`). No Passo 1 (`docker compose stop app`), o prompt de confirmação de comando fora do sandbox expirou após 60s aguardando interação na UI. **Nenhuma ação destrutiva ou parada ocorreu**: `app`, `db`, `evolution` e o banco de 22 tabelas seguem 100% intactos e em operação. Aguardando solicitação de nova tentativa ou execução direta na janela.
+
+
+## Coordenação — Avisos V2 ATIVADOS na porta 8003 (envio real desligado) — 30/11/2026
+
+**Janela controlada concluída sob autorização explícita do usuário e parecer de prontidão do Revisor Independente.** Branch `preparacao/ambiente-seguro`. Painel disponível em `http://192.168.18.154:8003/admin/promocoes` e Preferências do cliente em `http://192.168.18.154:8003/cliente/preferencias/ofertas`, com **envio real de avisos promocionais desligado (`expedicao_real_habilitada == False`)** e robôs pausados (`PROMOCOES_8003_AUTOMACOES=0`).
+
+### Sequência executada e evidências
+
+1. **Parada somente do `app`:** `docker --context desktop-linux compose -p barbearia-uso-real -f local_data/uso-real/compose.yaml stop app` → `barbearia-uso-real-app-1` parado; `db` (`202636af20c7`) e `evolution` (`39593d52fda9`) mantidos ativos.
+2. **Backup fresco READ ONLY da janela (22 tabelas, fora do Git):** `C:\Users\Thiago Silva\AppData\Local\BarbeariaBackups\promocoes-8003\20261201T002838Z-4f90c1d9\banco-8003.dump`, SHA256 `c0a6dca278d2f10e061b69ab6496309aa740fa1f6dfd0c20dd8609f5b1393e56`.
+3. **Validação em PostgreSQL 15.18 descartável do backup da janela:** `tests/run_promotions_8003_avisos_v2_postgresql.py --backup "...\20261201T002838Z-4f90c1d9\banco-8003.dump"` → **8 testes em 104.817s — OK** (22 tabelas restauradas com contagens/SHA256 idênticos antes e depois da migração para 40 tabelas; container descartável removido).
+4. **Migração aditiva:** `migrar_avisos_8003.py --aplicar-autorizado` em contêiner efêmero `--rm --no-deps --pull never` → sucesso (`40` tabelas públicas confirmadas; 22 anteriores preservadas, sem opt-in automático para clientes antigos).
+5. **Recriação somente do `app`:** `up -d --no-build --no-deps --force-recreate app` com `compose.promocoes-8003.avisos-v2.yaml` → novo contêiner `556c4cec0041` em `barbearia-promocoes-8003:avisos-v2-candidata`. Tag de rollback preservada: `barbearia-promocoes-8003:anterior-avisos-v2-20261130-c980d2822db0`.
+6. **Verificação pós-subida (somente endpoints seguros, sem abrir Agenda nem disparar WhatsApp):**
+   - `GET /health` → `200` (`healthy`);
+   - `GET /openapi.json` → rotas `/admin/promocoes`, `/cliente/preferencias/ofertas`, `/ofertas/descadastro/{valor}` e `/admin/promocoes/avisos/{campanha_id}/status` registradas;
+   - `GET /static/css/ofertas_cliente.css` → `200`, SHA256 `44b576c0aa6440a872c85aebf663c1eb7ba4f14240a425a42d9666a6145cfe72` idêntico ao checkout;
+   - `GET /admin/promocoes` anônimo → `303 /login`;
+   - `GET /ofertas/descadastro/verificacao-somente-leitura` → `200`, `Cache-Control: no-store`, CSP `default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
+   - Flags ativas: `PROMOCOES_8003_ATIVAR=1`, `PROMOCOES_8003_AVISOS_V2=1`, `PROMOCOES_8003_AUTOMACOES=0`, `PROMOCOES_8003_CONTINGENCIA=0`, `OFERTAS_BASE_URL=http://192.168.18.154:8003`.
+
+Sem alteração em `.env`, `app/`, banco anterior, volume `barbearia-uso-real_pg_data` ou Evolution; sem `git add`, `commit`, `push` ou deploy Fly.io.
+
+
+## Decisão do usuário e Rollback na porta 8003 — 30/11/2026
+
+**Rollback concluído sob autorização explícita do usuário.** A porta `8003` voltou ao estado anterior com 100% de integridade:
+- `barbearia-uso-real-app-1` (`f6fc371e3c10`) voltou para `barbearia-promocoes-8003:candidata` (`c980d2822db0`), preservando `db` (`202636af20c7`) e `evolution` (`39593d52fda9`).
+- As 18 tabelas aditivas de `BaseOfertas` foram removidas em transação única (`40 → 22` tabelas públicas; 22 tabelas anteriores confirmadas intactas).
+- Verificações: `GET /health` → `200`; `GET /cliente/preferencias/ofertas` → `404` (removido); `GET /admin/promocoes` anônimo → `303 /login`.
+
+**Nova direção confirmada pelo usuário para o alerta de promoções (substitui o modelo de Preferências/OTP do cliente):**
+- **Nenhuma tela nova na área do cliente** (sem tela de preferências, sem aceite de oferta pelo cliente e sem código OTP).
+- **Disparo automático simples no WhatsApp pela manhã**, guiado pelos próprios dias da promoção criada no painel:
+  - Promoção de dia(s) específico(s) da semana (ex.: só segunda, só terça, só quarta) → envia automaticamente no próprio dia da promoção, pela manhã.
+  - Promoção para a semana toda ou mês todo (período contínuo / todos os dias) → envia automaticamente todo dia pela manhã enquanto estiver ativa e válida.
+  - Pausar ou remover a promoção interrompe novos disparos imediatamente.
+- Aguardando apenas o fechamento dos detalhes rápidos com o usuário (horário da manhã e agrupamento quando houver mais de 1 promoção no dia) antes de limpar o código local antigo de Preferências/OTP e implementar o novo fluxo simples.
+
+
+## Backend — reserva: Alerta Diário simples de promoções no WhatsApp (08:00) e limpeza de ganchos da área do cliente — 01/12/2026
+
+Seguindo a nova direção explícita confirmada pelo usuário (zero tela na área do cliente, sem opt-in/OTP, sem prévia burocrática; disparo automático simples às 08:00 America/Sao_Paulo agrupando todas as promoções ativas válidas do dia em 1 mensagem única por telefone), reservo exclusivamente os arquivos Backend abaixo:
+- `app/routers/cliente_publico.py` (remoção da chave `"exibir_preferencias_ofertas"` nas 3 rotas);
+- `app/routers/admin_promocoes.py` (suporte opt-in `app.state.alerta_diario_promocoes` com `notificar_whatsapp`, `exibir_alerta_diario`, `notificar_whatsapp_mapa` e `alerta_hoje_resumo` sem PII, preservando 100% do CRUD e `tests/test_promotions_admin.py`);
+- `app/models/alerta_diario_promocao.py` (novo — `BaseAlertaDiario` isolada de `Base` e de `app/main.py`, com 2 tabelas: `promocao_alerta_config` e `promocao_alertas_diarios`);
+- `migrar_alerta_diario_promocoes.py` (novo — migração aditiva 22 → 24 tabelas + `validar_instalacao_alerta_diario` + `reverter` + CLI `--aplicar-autorizado` exigindo PostgreSQL);
+- `app/services/alerta_diario_promocoes_service.py` (novo — validação por dia, formatação agrupada SERVICO/COMBO/PRODUTO, normalização/deduplicação de telefones, disparo diário com reserva atômica anti-duplicidade e loop opcional);
+- `tests/test_alerta_diario_promocoes.py` e `tests/run_alerta_diario_promocoes_postgresql.py` (novos — SQLite e PostgreSQL 15.18 descartáveis com WhatsApp 100% simulado);
+- acréscimos finais em `docs/COORDENACAO_AGENTES.md`.
+
+Não serão alterados templates HTML, arquivos JS/CSS do Frontend, `app/main.py`, `.env`, porta `8003` ou banco persistente.
+
+
+## Backend — entrega: Alerta Diário simples de promoções no WhatsApp (08:00) + contrato para Frontend — 01/12/2026
+
+Reserva liberada na branch `preparacao/ambiente-seguro`. Implementação enxuta e validada em **SQLite descartável** e **PostgreSQL 15.18 descartável** (WhatsApp 100% simulado), preservando integralmente `app/main.py`, `Base`, `.env`, porta `8003`, banco em uso e os templates/JS/CSS do Frontend.
+
+### 1. Arquivos criados e alterados (exclusivamente Backend)
+
+- **`app/routers/cliente_publico.py`** (alterado): removida a chave `"exibir_preferencias_ofertas"` das 3 rotas públicas (`/cliente/agendar`, `/cliente/meus-agendamentos` e `/cliente/editar/{agendamento_id}`). Não existe mais tela de preferências/OTP na área do cliente.
+- **`app/models/alerta_diario_promocao.py`** (novo): `BaseAlertaDiario(DeclarativeBase)` isolada de `Base` e de `app/main.py`, sem alterar nenhuma coluna da tabela `promocoes`, com apenas **2 tabelas**:
+  1. `promocao_alerta_config` (`promocao_id` PK FK `promocoes.id` `ON DELETE CASCADE`, `notificar_whatsapp` `Boolean` default `True` `NOT NULL`, `atualizado_em` `InstanteUTC` `NOT NULL`). Ausência de registro assume `notificar_whatsapp=True`.
+  2. `promocao_alertas_diarios` (`id` PK autoincrement, `data_envio` `Date` indexada `ix_promocao_alertas_diarios_data_envio`, `telefone_canonico` `String(20)`, `estado` `String(20)` com check em `'enviando'|'aceito_api'|'falha'|'incerto'`, `qtd_promocoes` `Integer > 0`, `criado_em`, `atualizado_em`, e `UniqueConstraint('data_envio', 'telefone_canonico', name='uq_alerta_diario_data_telefone')`).
+- **`migrar_alerta_diario_promocoes.py`** (novo): migração aditiva limpa sobre as 22 tabelas existentes na `8003` (`migrar_promocoes_8003.validar_instalacao` + 2 tabelas `BaseAlertaDiario` = **24 tabelas total**), com `criar_estrutura_alerta_diario`, `estado_estrutura_alerta_diario`, `validar_instalacao_alerta_diario`, `aplicar(conn, autorizado=True)`, `reverter(conn, autorizado=True)` e CLI `--aplicar-autorizado` exigindo PostgreSQL. Nunca executa DDL em import ou startup.
+- **`app/services/alerta_diario_promocoes_service.py`** (novo):
+  - `normalizar_telefone_br(telefone)` reaproveitando `app/utils/phone_utils.format_phone_for_storage`, tratando DDD 55 sem DDI, validando formato brasileiro (`55` + DDD 2 dígitos sem zero + 8/9 dígitos) e rejeitando curtos/inválidos/sequências repetidas;
+  - `promocao_valida_no_dia(promocao, data_local, *, dias_semana=None)`: exige `ativa is True`, `requer_revisao == False`, `data_inicio <= data_local <= data_fim` (quando preenchidas) e, se `dias_semana` preenchido, `data_local.weekday() in dias_semana` (vazio vale todos os dias do período);
+  - `formatar_mensagem_dia(nome_barbearia, data_local, promocoes_com_itens)`: gera **1 mensagem única agrupada** em pt-BR cobrindo `SERVICO`, `COMBO` e `PRODUTO` (`TODOS` e `SELECIONADOS`), benefício formatado (`R$ XX,XX`, `XX% OFF`, `R$ XX,XX de desconto`), faixa de horário, profissionais selecionados e descrição curta;
+  - `listar_telefones_unicos_clientes(db) -> tuple[list[str], int, int]`: retorna `(telefones_unicos, qtd_invalidos, qtd_duplicados)` ordenados de forma determinística por `Cliente.id`;
+  - `executar_disparo_diario(session_factory, *, enviar_fn, relogio=None, espacamento_segundos=2.0, hora_inicio=time(8, 0), hora_fim=time(12, 0))`: verifica janela `[08:00, 12:00)` em `America/Sao_Paulo`, reserva atomicamente `(data_envio, telefone_canonico)` via `INSERT ... ON CONFLICT DO NOTHING RETURNING id` em transação curta, chama `await enviar_fn(telefone, texto)` **fora de qualquer transação aberta**, grava o estado final (`aceito_api`/`falha`/`incerto`) em nova transação curta e aplica espaçamento entre envios efetivos;
+  - `obter_mapa_notificar_whatsapp`, `salvar_config_notificar_whatsapp`, `obter_resumo_alerta_hoje` (somente `SELECT`, zero PII) e `iniciar_loop_alerta_diario` (opt-in para uso futuro; não ligado em `app/main.py`).
+- **`app/routers/admin_promocoes.py`** (alterado): ativa modo simples opt-in quando `app.state.alerta_diario_promocoes` estiver definido (suprimindo automaticamente a burocracia de prévia/V2/token), preserva 100% do CRUD/CSRF/permissões/`chave`+`versao`+`409`/paginação e o modo desligado quando `app.state.alerta_diario_promocoes` estiver ausente.
+- **`tests/test_alerta_diario_promocoes.py`** e **`tests/run_alerta_diario_promocoes_postgresql.py`** (novos).
+
+### 2. Contrato final para o Frontend (`frontend-barbearia`)
+
+O painel `GET /admin/promocoes` (e re-renderizações de erro/confirmação) entrega agora os campos abaixo em `admin/promocoes.html`:
+
+1. **`exibir_alerta_diario: bool`**
+   - `True` somente quando `app.state.alerta_diario_promocoes` estiver montado.
+   - `False` no modo desligado: o template deve ocultar o checkbox `notificar_whatsapp`, o selo de aviso da lista e o cartão de resumo do disparo diário (sem alterar o comportamento existente).
+   - Quando `exibir_alerta_diario` for `True`, `politica_versao` é `None` e `alerta_previa` nunca é exibido (não há prévia burocrática nem tela V2).
+2. **Campo de formulário `notificar_whatsapp` (`POST /admin/promocoes/salvar`)**
+   - Valores aceitos: `'1'` (enviar no WhatsApp às 08:00 nos dias da promoção) ou `'0'` (não enviar). Qualquer outro valor retorna HTTP `400`.
+   - Recomendação de marcação HTML no formulário `#promocoes-form` (mesmo padrão já usado em `ativa`):
+     ```html
+     <input type="hidden" name="notificar_whatsapp" value="0">
+     <input type="checkbox" name="notificar_whatsapp" value="1" {% if valores.get('notificar_whatsapp', '1') in [True, '1'] %}checked{% endif %}>
+     ```
+   - `valores['notificar_whatsapp']`: `'1'` por padrão na criação; `'1'` ou `'0'` conforme salvo na edição; preserva o valor enviado em caso de erro de validação (`400`/`409`).
+   - Se o campo for omitido em criação, o Backend assume `'1'` por padrão; se omitido em edição, assume `'0'`.
+3. **`notificar_whatsapp_mapa: dict[int, bool]`**
+   - Mapa `promocao.id -> bool` para exibir na listagem se a promoção participa do aviso matinal no WhatsApp (ex.: `"Aviso WhatsApp às 08:00"` quando `notificar_whatsapp_mapa.get(p.id, True)` e `p.ativa`, ou `"Sem aviso WhatsApp"` quando `False`).
+4. **`alerta_hoje_resumo: dict | None`** (somente leitura, **zero PII** — nenhum nome ou telefone de cliente)
+   - Quando `exibir_alerta_diario == False`: `None`.
+   - Quando `exibir_alerta_diario == True`:
+     - `data_hoje`: `str` (`DD/MM/YYYY`, fuso `America/Sao_Paulo`);
+     - `horario_disparo`: `str` (`'08:00'`);
+     - `qtd_promocoes_hoje`: `int` (quantidade de promoções ativas válidas hoje com `notificar_whatsapp=True`);
+     - `qtd_destinatarios_validos`: `int` (quantidade de telefones únicos válidos na base de clientes);
+     - `qtd_enviados_hoje`: `int` (quantidade já aceita pela API hoje em `promocao_alertas_diarios`);
+     - `mensagem_preview`: `str | None` (texto exato da mensagem única agrupada do dia quando `qtd_promocoes_hoje > 0`, ou `None` quando não há promoções válidas hoje; exibir com escape normal Jinja, sem `|safe`).
+5. **Área do cliente:** remover o link/trecho que consumia `exibir_preferencias_ofertas` em `app/templates/cliente/base_cliente.html` (a chave não é mais enviada por `app/routers/cliente_publico.py`).
+
+### 3. Validações executadas (ambientes 100% descartáveis, WhatsApp simulado, zero toque na 8003)
+
+- `.\.venv\compat311\Scripts\python.exe -X utf8 -B -m py_compile app/models/alerta_diario_promocao.py migrar_alerta_diario_promocoes.py app/services/alerta_diario_promocoes_service.py app/routers/admin_promocoes.py app/routers/cliente_publico.py tests/test_alerta_diario_promocoes.py tests/run_alerta_diario_promocoes_postgresql.py` → **OK (exit 0)**.
+- `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_promotions_admin.py -v` → **21 testes em 200.846s — OK** (regressão 100% verde do CRUD, CSRF, permissões, 409, paginação e modo desligado).
+- `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_alerta_diario_promocoes.py -v` → **12 testes em 387.609s — OK** (SQLite descartável cobrindo todos os 10 cenários obrigatórios + migração 22→24/reversão + ausência de `exibir_preferencias_ofertas` em `cliente_publico.py`).
+- `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B tests/run_alerta_diario_promocoes_postgresql.py` → **13 testes em 382.458s — OK** (PostgreSQL 15.18 descartável em loopback/tmpfs, incluindo concorrência com 2 e 3 workers simultâneos sob `UNIQUE(data_envio, telefone_canonico)` garantindo exatamente 1 envio por telefone; container e dados descartáveis removidos e `docker ps -a --filter label=agenda.validation` vazio).
+- `git diff --check` nos arquivos alterados → **OK (exit 0)**.
+
+### 4. Limitações e pendências fora deste escopo
+
+- Templates HTML e JS/CSS do Frontend (`admin/promocoes.html`, `cliente/base_cliente.html`) não foram editados pelo Backend; prontos para integração pelo `frontend-barbearia`.
+- O módulo permanece 100% opt-in e **desligado** em `app/main.py` e na porta `8003` (`promocoes_8003_app.py` / `preparar_promocoes_8003.py` / `compose` não foram alterados nesta etapa). Sem `git add`, `commit`, `push`, deploy ou envio real de WhatsApp.
+
+
+## Frontend (`frontend-barbearia`) — Alerta Diário simples de promoções e limpeza da área do cliente — 30/11/2026
+
+- **Agente:** `frontend-barbearia`
+- **Estado:** Entregue — **pronto para revisão**
+- **Escopo alterado (estritamente Frontend, zero alterações em Python, `.env`, banco real ou porta `8003`):**
+  - `app/templates/cliente/base_cliente.html` — removido integralmente o link condicional de `exibir_preferencias_ofertas` (`/cliente/preferencias/ofertas`); cabeçalho da área do cliente restaurado exatamente ao estado limpo (`git diff` vazio frente a `HEAD`).
+  - `app/templates/admin/promocoes.html` — integrado o contrato de `exibir_alerta_diario|default(false)` sem qualquer impacto no modo desligado:
+    - **Card compacto no topo (`#promocoes-alerta-hoje` / `alerta_hoje_resumo`):** responsivo em `grid-cols-1 sm:grid-cols-3` (375 px e 1.440 px), exibindo `data_hoje`, `horario_disparo`, `qtd_promocoes_hoje`, `qtd_destinatarios_validos` e `qtd_enviados_hoje` (zero PII). Quando `qtd_promocoes_hoje == 0`, exibe a frase curta `"Nenhuma promoção ativa dispara hoje."`. Quando `mensagem_preview` existe, exibe `<details>` **"Ver mensagem de hoje"** com `whitespace-pre-wrap break-words` e autoescape Jinja padrão (zero `|safe`, zero `innerHTML`).
+    - **Checkbox no formulário (`#promocoes-form`, `POST /admin/promocoes/salvar`):** adicionado `<input type="hidden" name="notificar_whatsapp" value="0">` seguido de `<input id="promocao-notificar-whatsapp" type="checkbox" name="notificar_whatsapp" value="1">` (**"Enviar alerta no WhatsApp às 08h nos dias desta promoção"**), marcado por padrão na criação (`valores.get('notificar_whatsapp', '1') in [True, '1']`) e preservando o estado salvo/enviado na edição e em erro de validação. Validado o comportamento de `FormData.get()` do Starlette (`('0','1') -> '1'` e `('0',) -> '0'`).
+    - **Badge discreto na lista de promoções:** usa `notificar_whatsapp_mapa.get(p.id, True)` para exibir `WhatsApp 08h: Ativo` ou `WhatsApp 08h: Desligado`.
+    - **Preservação:** mantidos 100% dos IDs, campos, CSRF, `chave`, `versao`, paginação, foco de erros e renderização intacta quando `exibir_alerta_diario` for `False` ou omitido.
+  - `docs/COORDENACAO_AGENTES.md` — registro desta entrega.
+
+### Validações executadas (ambiente descartável, WhatsApp simulado, zero toque na 8003)
+
+1. **Compilação Jinja2, segurança e renderização em memória + sintaxe JS (`node --check`):**
+   - Compilação AST Jinja2 de `cliente/base_cliente.html` e `admin/promocoes.html` → **OK**.
+   - Verificação estática: zero `|safe` e zero `innerHTML` em `admin/promocoes.html` → **OK**.
+   - Extração do `<script>` inline de `admin/promocoes.html` + `node --check` → **OK (exit 0)**.
+   - Renderização `cliente/base_cliente.html` (mesmo com `exibir_preferencias_ofertas=True` e sessão de cliente) → ausência de `/cliente/preferencias/ofertas` e "Avisos de ofertas", links de início e sair preservados → **OK**.
+   - Renderização `admin/promocoes.html`:
+     - `exibir_alerta_diario=True` com promoções hoje + payload XSS (`<script>alert("xss")</script>`) em `mensagem_preview` → card completo, `<details>` "Ver mensagem de hoje", escape HTML validado (`&lt;script&gt;...`), checkbox marcado precedido por `hidden value="0"`, badges `WhatsApp 08h: Ativo` (inclusive fallback `True`) e `WhatsApp 08h: Desligado` → **OK**.
+     - `exibir_alerta_diario=True` com `qtd_promocoes_hoje=0`, `mensagem_preview=None` e `notificar_whatsapp='0'` → frase `"Nenhuma promoção ativa dispara hoje."`, sem `<details>` e checkbox desmarcado → **OK**.
+     - `exibir_alerta_diario=False` e omitido → zero elementos do alerta diário, formulário/CSRF intactos → **OK**.
+2. **Suítes automatizadas em SQLite descartável (`.\.venv\compat311\Scripts\python.exe -u -X utf8 -B`):**
+   - `test_frontend_integration.py` → **8 testes em 26.445s — OK**.
+   - `test_alerta_diario_promocoes.py` → **12 testes em 199.003s — OK**.
+   - `test_promotions_admin.py` → **21 testes em 118.338s — OK**.
+3. **Higiene de diff:**
+   - `git diff --check` → **OK (exit 0)**.
+
+### Limitações
+
+- Não foi feita inspeção visual em navegador headless (Playwright/Chromium); responsividade (375 px e 1.440 px), contraste e navegação por teclado (`<label for>`, `<details>/<summary>` nativos, `min-h-[44px]`, `whitespace-pre-wrap break-words`) foram verificados por revisão estrutural do markup e classes Tailwind aplicadas.
+- Templates legados não utilizados no novo fluxo (como `app/templates/cliente/preferencias_ofertas.html` e `descadastro_ofertas.html`) não foram removidos por não estarem no escopo autorizado desta entrega.
+- Sem `git add`, `commit`, `push`, deploy ou qualquer toque em arquivos Python, `.env` ou porta `8003`.
+
+
+
+## Preparação do pacote 8003 (Opção A), validação visual real no navegador e auditoria final — 01/12/2026
+
+- **Agentes envolvidos:** `backend-barbearia`, `frontend-barbearia`, `revisor-barbearia` (somente leitura)
+- **Estado:** **APROVADO** — pronto para aguardar autorização explícita do usuário para aplicar na porta `8003` em modo **Opção A** (painel + prévia "Ver mensagem de hoje", **disparo automático real DESLIGADO**).
+
+### 1. Arquivos preparados para a porta `8003` (sem tocar na instância em execução)
+
+- **`promocoes_8003_app.py`** (alterado): suporte explícito às flags `PROMOCOES_8003_ALERTA_DIARIO` e `PROMOCOES_8003_ALERTA_DIARIO_DISPARO_REAL` (padrão `"0"`), exclusão mútua contra `PROMOCOES_8003_AVISOS_V2`, exigência de `validar_instalacao_alerta_diario` (24 tabelas, sem DDL no startup), zero criação de task/loop na Opção A (`DISPARO_REAL="0"`), e ciclo de vida gerenciado com encerramento limpo antes de `engine.dispose()` para a futura Opção B (`DISPARO_REAL="1"`).
+- **`preparar_promocoes_8003.py`** (alterado): inclusão de `migrar_alerta_diario_promocoes.py` no contexto revisável e no `COPY` do `Dockerfile`, preservando o `Scrub` AST e exclusão de `.env`/segredos.
+- **`compose.alerta-diario-8003.preparacao.yaml`** (novo): override candidato da Opção A (`image: barbearia-alerta-diario-8003:candidata`, `PROMOCOES_8003_AVISOS_V2: "0"`, `PROMOCOES_8003_ALERTA_DIARIO: "1"`, `PROMOCOES_8003_ALERTA_DIARIO_DISPARO_REAL: "0"`). `compose.promocoes-8003.preparacao.yaml` permanece intacto como rollback limpo das 22 tabelas.
+- **`tests/test_alerta_diario_8003_preparation.py`** e **`tests/run_alerta_diario_8003_postgresql.py`** (novos).
+
+### 2. Evidências executadas (ambientes 100% descartáveis, WhatsApp simulado, zero toque na `8003`)
+
+- **Backend (SQLite + PostgreSQL 15.18 descartáveis — 60/60 OK):**
+  - `py_compile` e `git diff --check` → **OK (exit 0)**.
+  - `test_promotions_8003_preparation.py` → **9/9 OK** (`30.674s`).
+  - `test_alerta_diario_8003_preparation.py` → **7/7 OK** (`66.287s`).
+  - `test_alerta_diario_promocoes.py` → **15/15 OK** (`171.360s`).
+  - `test_promotions_admin.py` → **21/21 OK** (`99.900s`).
+  - `tests/run_alerta_diario_8003_postgresql.py` → **8/8 OK** (`56.001s`, incluindo cadeia completa `12 → 22 → recusa 22 → 24 → Opção A → reversão 22`; container e tmpfs removidos; `docker ps -a --filter label=agenda.validation` vazio).
+- **Frontend (validação visual e interativa REAL no navegador — 10/10 OK):**
+  - Google Chrome Headless real (`--headless=new`) controlado via CDP em servidor Uvicorn descartável (`127.0.0.1`, SQLite temporário de 24 tabelas com `promocoes_8003_app` em Opção A).
+  - Validados em **desktop (`1440x900`)** e **mobile (`375x812`)**: checkboxes *"Promoção ativa"* e *"Enviar alerta no WhatsApp às 08h nos dias desta promoção"* nascendo marcados; cadastro interativo de promoção de dia específico + promoção de semana/mês inteiro; clique real em **"Ver mensagem de hoje"** abrindo `<details>` com mensagem única agrupada e zero PII; edição para `WhatsApp 08h: Desligado` e `WhatsApp 08h: Pausado`; área do cliente (`/cliente/meus-agendamentos`, `/cliente/agendar`) 100% limpa e `/cliente/preferencias/ofertas` → HTTP `404`; **0** `console.error`, **0** `pageerror`, **0** overflow horizontal (`scrollWidth <= innerWidth + 1`). Servidor, Chrome e diretório temporário encerrados/removidos ao final.
+- **Revisão estática independente final (`revisor-barbearia`, somente leitura em disco):**
+  - Auditados `promocoes_8003_app.py`, `preparar_promocoes_8003.py`, `compose.alerta-diario-8003.preparacao.yaml`, `compose.promocoes-8003.preparacao.yaml`, `tests/test_alerta_diario_8003_preparation.py`, `tests/run_alerta_diario_8003_postgresql.py` e `app/main.py`.
+  - **Veredito: APROVADO** (zero achados Crítico/Alto/Médio; recomendação defensiva baixa de declarar `PROMOCOES_8003_AVISOS_V2: "0"` explicitamente no compose foi aplicada).
+
+### 3. Restrições mantidas
+
+- Porta `8003` (`barbearia-uso-real`), banco real (22 tabelas), `.env`, `app/main.py` e Evolution API permanecem **100% intocados** até autorização expressa do usuário. Sem `git add`, `commit`, `push`, deploy ou envio real de WhatsApp.
+
+
+
+## Ativação autorizada na porta 8003 — Alerta Diário Simples às 08h (Opção A) — 02/12/2026
+
+- **Estado:** **NO AR** em `http://127.0.0.1:8003` em modo **Opção A** (painel + prévia "Ver mensagem de hoje" ativos, **disparo automático real DESLIGADO**).
+- **Backup prévio (22 tabelas, READ ONLY):** `C:\Users\Thiago Silva\AppData\Local\BarbeariaBackups\promocoes-8003\20261202T164653Z-ff26aa4c\banco-8003.dump` (`sha256: c35f1a75791fd793df9a9a95563fa088abf6c2c80a69a21c44306bfa46d44193`).
+- **Imagem offline:** `barbearia-alerta-diario-8003:candidata` (`sha256:698f376371fcae6e7370be52a0d909ca698480ff75ee3b2bacbb050489fdb373`), a partir do contexto `be10273feafd4acd815e5cd32fb68840` (145 fontes, sem `.env`).
+- **Migração aditiva:** `22 → 24` tabelas (`promocao_alerta_config` e `promocao_alertas_diarios` adicionadas; 22 tabelas anteriores preservadas).
+- **Bind local autorizado:** `local_data/uso-real/compose.yaml` ajustado para `127.0.0.1:8003:8000` por escolha explícita do usuário após troca de IP da rede local.
+- **Conferência pós-subida:** `barbearia-uso-real-app-1` (`Up`), `barbearia-uso-real-db-1` (`healthy`), `barbearia-uso-real-evolution-1` (`Up`); `GET /health` `200`, `GET /admin/promocoes` anônimo `303 /login`, `GET /cliente/preferencias/ofertas` `404`, `GET /cliente` `200`; `PROMOCOES_8003_ALERTA_DIARIO=1`, `PROMOCOES_8003_ALERTA_DIARIO_DISPARO_REAL=0`, `PROMOCOES_8003_AVISOS_V2=0`.
+- **Próximo passo:** aguardar validação visual do usuário no navegador; ligar o disparo real às 08h (Opção B) somente após nova autorização explícita.
+
+
+
+## Ativação autorizada na porta 8003 — Disparo real às 08:00 ligado (Opção B) — 02/12/2026
+
+- **Estado:** **NO AR** com disparo automático real ativado (`PROMOCOES_8003_ALERTA_DIARIO=1`, `PROMOCOES_8003_ALERTA_DIARIO_DISPARO_REAL=1`, `PROMOCOES_8003_AVISOS_V2=0`).
+- **Arquivo criado:** `compose.alerta-diario-8003.disparo-real.yaml` (preservando `compose.alerta-diario-8003.preparacao.yaml` e `compose.promocoes-8003.preparacao.yaml`).
+- **Rede local:** `local_data/uso-real/compose.yaml` ajustado para `"8003:8000"` (`0.0.0.0:8003`) para acesso no PC e celular no mesmo Wi-Fi.
+- **Conferência pós-subida:** `barbearia-uso-real-app-1` (`Up`), `barbearia-uso-real-db-1` (`healthy`, 24 tabelas), `barbearia-uso-real-evolution-1` (`Up`, WhatsApp `open`/HTTP `200`); `1` promoção ativa, `2` destinatários válidos, `0` envios fora da janela às 16:32; `/health` `200`, `/admin/promocoes` `303 /login`, `/cliente` `200`, `/cliente/preferencias/ofertas` `404`.
+- **Próximo disparo automático:** 03/12/2026 às 08:00 (`America/Sao_Paulo`), mantendo computador e Docker Desktop ligados.
+
+
+
+## Banner Automático Clássico Barbearia (1080×1080 PNG) + `sendMedia` + Prévia Visual no Painel — 02/12/2026
+
+- **Agentes envolvidos:** `backend-barbearia`, `frontend-barbearia`, `revisor-barbearia` (somente leitura)
+- **Estado:** **APROVADO COM RESSALVAS OPERACIONAIS** (código, contratos, segurança, 56/56 testes SQLite e validação Chrome CDP 100% aprovados; pendentes antes da futura subida na porta `8003`: atualizar imagem base Docker com `Pillow==11.2.1` e rodar `run_alerta_diario_8003_postgresql.py` com Docker Desktop aberto).
+
+### 1. Arquivos criados e alterados
+
+- **`requirements.txt`:** fixado `Pillow==11.2.1` (autorizado pelo usuário; instalado também em `.venv\compat311`).
+- **`app/static/fonts/*.ttf` (novos):** 5 fontes TrueType oficiais SIL OFL (`PlayfairDisplay-Bold.ttf`, `Montserrat-Regular.ttf`, `Montserrat-SemiBold.ttf`, `Montserrat-Bold.ttf`, `Montserrat-ExtraBold.ttf`).
+- **`app/services/banner_promocoes_service.py` (novo):** gerador `1080×1080` RGB PNG estilo Clássico Barbearia (preto/grafite + dourado, layouts para 1, 2, 3 e 4+ promoções, import lazy de `PIL`, busca binária em `_truncar_linha`, fallback `or "OFERTA"`) + `formatar_legenda_banner_dia` (legenda curta singular/plural).
+- **`app/services/whatsapp_service.py`:** adicionada `enviar_imagem_detalhada` para `POST /message/sendMedia/{INSTANCE_NAME}` (formato Evolution API v1.8.0 `mediaMessage` com base64 puro, classificação `ACEITO`/`REJEITADO`/`NAO_ENVIADO`/`INCERTO`, zero log de PII/base64/credenciais; `enviar_mensagem_detalhada` preservada).
+- **`app/services/alerta_diario_promocoes_service.py`:** `gerar_banner_hoje_png`, `obter_resumo_alerta_hoje` (adicionados `tem_banner_hoje` e `legenda_banner_preview`), `executar_disparo_diario(..., enviar_imagem_fn=None)` e `iniciar_loop_alerta_diario(..., enviar_imagem_fn=None)` gerando 1 banner por ciclo com fallback seguro para texto caso a renderização falhe.
+- **`app/routers/admin_promocoes.py`:** rota protegida `GET /admin/promocoes/banner-hoje.png` (`200 image/png`, `Cache-Control: no-store`, ou `404` se desligado/sem promoções hoje).
+- **`app/templates/admin/promocoes.html`:** `<details>` atualizado para `"Ver banner e legenda de hoje"` com `<img src="/admin/promocoes/banner-hoje.png" loading="lazy">` responsivo e bloco `"Legenda no WhatsApp"` (zero `|safe`, zero `innerHTML`, modo desligado intacto).
+- **`promocoes_8003_app.py`:** adicionado `_enviar_imagem_padrao` e repasse de `enviar_imagem_fn` na Opção B (mantendo Opção A com zero task/loop e `enviar_fn` como fallback).
+- **`tests/test_banner_promocoes.py` (novo)**, **`tests/test_alerta_diario_8003_preparation.py`** e **`tests/run_alerta_diario_8003_postgresql.py`** atualizados.
+
+### 2. Evidências executadas (ambientes descartáveis, WhatsApp 100% simulado, zero toque na `8003`)
+
+- **Bateria unificada SQLite (56/56 OK):**
+  - `test_banner_promocoes.py` → **5/5 OK** (`13.852s`)
+  - `test_frontend_integration.py` → **8/8 OK** (`11.242s`)
+  - `test_alerta_diario_8003_preparation.py` → **7/7 OK** (`47.191s`)
+  - `test_promotions_admin.py` → **21/21 OK** (`159.161s`)
+  - `test_alerta_diario_promocoes.py` → **15/15 OK** (`298.865s`)
+- **Navegador real (Google Chrome Headless via CDP — desktop `1440×900` e mobile `375×812`):** `<img src="/admin/promocoes/banner-hoje.png">` carregando `1080×1080` (`complete === true`), legenda singular/plural, badges `Ativo`/`Desligado`/`Pausado`, área do cliente limpa (`/cliente/preferencias/ofertas` → `404`), **0** `console.error`, **0** `pageerror` e **0** overflow horizontal.
+- **Revisão independente (`revisor-barbearia`, somente leitura):** primeira rodada encontrou 1 Alto (sincronização dos testes `8003` com `"Ver banner e legenda de hoje"`) e 1 Médio (import lazy de `PIL`). Ambos corrigidos, retestados e **aprovados na reconferência final**.
+
+### 3. Pendências operacionais antes de subir na porta `8003`
+
+1. Com Docker Desktop aberto, atualizar a imagem base `barbearia-automatica-app:latest` (ou estágio de dependências) com `Pillow==11.2.1` e validar `import PIL` + geração de PNG com as 5 fontes `.ttf` + conferência do DTO `sendMedia` no container Evolution v1.8.0.
+2. Executar `tests/run_alerta_diario_8003_postgresql.py` em PostgreSQL 15.18 descartável antes de construir/aplicar a nova imagem na porta `8003`.
+3. Aguardar aprovação visual do usuário sobre os 2 banners reais de amostra e autorização explícita antes de tocar na instância `8003`.
+
+
+
+## Evolução visual do Banner — Composição Editorial de Estúdio (Fundo 3D + Logo RGBA + Tipografia Cromada) — 02/12/2026
+
+- **Agentes:** `image-generator` (fundo base 3D sem texto) + `backend-barbearia`
+- **Alterações:**
+  - `app/static/img/banner_fundo_barbearia.jpg` (novo, `1080×1080`, ~146 KB): fundo fotográfico dark luxury de barbearia (fibra de carbono 3D, holofote prateado, navalha cromada na borda esquerda, cadeira na direita e fumaça na base).
+  - `app/static/img/logo_barbearia.png` (atualizado, `640×553` RGBA transparente): logo oficial recortada sem fundo carbono para flutuar diretamente sobre o fundo 3D com drop-shadow real.
+  - `app/services/banner_promocoes_service.py`: composição editorial com cards glassmorphism escuros, etiqueta de categoria, preço em tipografia metálica prata cromada estilo vitrine (`R$ 50,00` / `20% OFF`), barra lateral metálica e botão cromado no rodapé (preservando fallbacks limpos sem foto/logo e import lazy de `PIL`).
+  - `tests/test_banner_promocoes.py` e `tests/test_alerta_diario_8003_preparation.py` (`test_05` validando também `banner_fundo_barbearia.jpg` e `logo_barbearia.png` no contexto Docker).
+- **Validações (SQLite descartável, WhatsApp simulado):** `test_banner_promocoes.py` (5/5 OK), `test_alerta_diario_8003_preparation.py` (7/7 OK), `test_alerta_diario_promocoes.py` (15/15 OK), `py_compile` e `git diff --check` OK. Amostras reais atualizadas em `banner_promocoes_previa.md`.
+- **Pendências mantidas antes da porta `8003`:** aprovação visual do usuário + Docker Desktop aberto para atualizar imagem base com `Pillow==11.2.1`, validar DTO `sendMedia` na Evolution v1.8.0 e rodar `tests/run_alerta_diario_8003_postgresql.py`.
+
+
+
+## Refinamento final de estúdio do Banner Automático — Cromo Real + Vidro Fumê Lapidado — 02/12/2026
+
+- **Agente:** `backend-barbearia`
+- **Arquivo alterado:** `app/services/banner_promocoes_service.py` (preservando assinaturas públicas, import lazy de `PIL`, busca binária em `_truncar_linha` e fallbacks).
+- **Refinamentos aplicados:** curva metálica cromada multi-stop (efeito *chrome reflection* com linha de horizonte) + glow radial atrás do preço, kerning óptico `158px` no Hero, cards em vidro fumê com gradiente translúcido + reflexo diagonal especular + flares luminosos nas bordas superior/inferior, respiro e halo prateado suave atrás da logo oficial, e botão CTA metálico `"AGENDE JÁ O SEU HORÁRIO ›"` com borda dupla e glow sobre a fumaça.
+- **Validações (SQLite descartável):** `py_compile`, `git diff --check`, `test_banner_promocoes.py` (5/5 OK) e `test_alerta_diario_8003_preparation.py` (7/7 OK). Amostras finais atualizadas em `banner_promocoes_previa.md`.
+- **Pendências operacionais mantidas antes da porta `8003`:** aprovação do usuário + Docker Desktop aberto para atualizar imagem base com `Pillow==11.2.1`, conferir DTO `sendMedia` na Evolution v1.8.0 e executar `tests/run_alerta_diario_8003_postgresql.py`.
+
+
+
+## Atualização autorizada na porta 8003 — Banner Automático de Estúdio (1080×1080) NO AR — 02/12/2026
+
+- **Estado:** **NO AR** em `http://127.0.0.1:8003` e `http://192.168.30.76:8003` com **Banner Automático 1080×1080 + legenda curta + disparo real às 08:00 (`sendMedia`)** ativados.
+- **Validações pré-subida encerrando todas as ressalvas operacionais:**
+  - DTO `sendMedia` conferido diretamente na Evolution API v1.8.0 (`Buffer.from(mediaMessage.media, 'base64')` + `isNotEmpty`; ajuste defensivo aplicado em `app/services/whatsapp_service.py`).
+  - `tests/run_alerta_diario_8003_postgresql.py` (PostgreSQL 15.18 descartável) → **8/8 OK** (`114.035s`; container e tmpfs removidos).
+  - `tests/test_banner_promocoes.py` → **5/5 OK** (`54.269s`).
+  - `Pillow==11.2.1` adicionado à imagem base (`barbearia-automatica-app:antes-pillow-20261202` preservada); nova `barbearia-alerta-diario-8003:candidata` (`sha256:9fc10a0f84300b00ac51d5cbaa90b7bbe675d9dbd087881db09fd87704140e22`, backup `antes-banner-20261202`) validada em smoke check offline (`Pillow 11.2.1`, 5 `.ttf`, logo RGBA, fundo 3D, PNG `1080×1080` de `846.122` bytes, zero `.env`).
+- **Conferência pós-subida:** `app` (`Up`), `db` (`healthy`, 24 tabelas), `evolution` (`open`/HTTP `200`); `PROMOCOES_8003_ALERTA_DIARIO=1`, `PROMOCOES_8003_ALERTA_DIARIO_DISPARO_REAL=1`, `PROMOCOES_8003_AVISOS_V2=0`; `gerar_banner_hoje_png` validado dentro do container Linux (`1080×1080`), `/admin/promocoes/banner-hoje.png` protegido (`303 /login`), `/cliente/preferencias/ofertas` `404`, e `qtd_enviados_hoje = 0` fora da janela.
+
+
+
+## Ativação de lembretes 24h na 8003 (Item 1) + Datas na Lista de Clientes (Item 3) — 02/12/2026
+
+- **Item 1 (NO AR na `8003` sob autorização explícita do usuário):**
+  - `compose.alerta-diario-8003.disparo-real.yaml` atualizado para `PROMOCOES_8003_AUTOMACOES: "1"` (mantendo `compose.alerta-diario-8003.preparacao.yaml` e `compose.promocoes-8003.preparacao.yaml` intactos).
+  - Container `barbearia-uso-real-app-1` recriado (`db` e `evolution` intactos); logs confirmaram `🤖 Robô de Lembretes e Aniversários Iniciado...` e `🤖 Robô de Lembretes e Fila Inteligente Iniciado...` junto com o banner das 08h (`PROMOCOES_8003_ALERTA_DIARIO=1`, `PROMOCOES_8003_ALERTA_DIARIO_DISPARO_REAL=1`), `/health` `200`, `/cliente/preferencias/ofertas` `404`.
+- **Item 3 (IMPLEMENTADO, TESTADO E AUDITADO — aguardando autorização para rebuild/subida na `8003`):**
+  - `app/services/admin_service.py` (`get_pagina_clientes_com_visitas`): adicionados `ultima_visita` (`date | None`, agendamentos pagos ou já passados em `America/Sao_Paulo`) e `proximo_agendamento` (`dict | None` com `data` e `hora`, próximo agendamento futuro não pago/nulo) dentro da mesma query agregada (`ROW_NUMBER()`, exatamente **3 `SELECT`s** por página, sem N+1 e sem alteração de esquema no banco).
+  - `app/templates/clientes/lista_clientes.html`: adicionadas colunas/linhas responsivas **Última visita** (`dd/mm/yyyy` ou `—`) e **Próximo agendamento** (badge `dd/mm/yyyy às HH:MM` ou `—`), `overflow-x-auto`, `colspan="7"`, zero `|safe`/zero `innerHTML`, acesso defensivo para contextos legados.
+  - **Validações (SQLite descartável):** `test_lista_clientes_datas.py` (**6/6 OK**, incluindo asserções de HTML renderizado), `test_customer_list.py` (**20/20 OK**, confirmando `["SELECT"]*3`), `test_frontend_integration.py` (**8/8 OK**) e `git diff --check` OK.
+  - **Revisão independente (`revisor-barbearia`, somente leitura):** **APROVADO COM RESSALVAS**, cujas duas melhorias (validação HTML em `test_06` e tratamento defensivo de `pago IS NULL`) foram imediatamente aplicadas e revalidadas (`test_lista_clientes_datas.py` 6/6 OK em `17.175s`). (Validação empírica em PostgreSQL 15.18 descartável pendente antes da próxima subida na `8003`.)
+
+
+
+## Item 2 — Dependentes + Agendamento em Família (mesmo barbeiro em sequência ou barbeiros diferentes no mesmo horário) — 02/12/2026
+
+- **Agentes envolvidos:** `backend-barbearia`, `frontend-barbearia`, `revisor-barbearia` (somente leitura)
+- **Estado:** **APROVADO** pelo Revisor Independente (100% opt-in; desligado em `app/main.py` e na porta `8003` até autorização explícita para preparação/migração `24 → 27` tabelas).
+
+### 1. Arquivos criados e alterados
+
+- **Backend & Migração:**
+  - `app/models/familia_agendamento.py` (novo — `BaseFamilia` isolada de `Base` e de `app/main.py`, com 3 tabelas aditivas: `cliente_dependentes`, `agendamento_grupos`, `agendamento_grupo_itens`).
+  - `migrar_familia_agendamentos.py` (novo — migração aditiva reversível `24 → 27` tabelas sobre `migrar_alerta_diario_promocoes.validar_instalacao_alerta_diario`, zero DDL em import/startup, CLI `--aplicar-autorizado` exigindo PostgreSQL).
+  - `app/services/familia_agendamento_service.py` (novo — CRUD de dependentes isolado por `cliente_id`, `gerar_horarios_livres_sequencia_cliente`, `criar_agendamento_grupo` atômico tudo-ou-nada com locks ordenados `sorted(set(barbeiro_ids))` permitindo barbeiros diferentes no mesmo horário e bloqueando sobreposição no mesmo barbeiro, `obter_mapa_grupo_por_agendamentos` sem N+1, e mensagens consolidadas de WhatsApp).
+  - `app/services/reminder_service.py`: consolidação opt-in (`usar_grupos_familia=True`) de lembretes `24h`, `1h` e `30min` para grupos em sequência já quando o 1º integrante entra na janela (1 mensagem consolidada + marcação das flags no mesmo commit; 100% retrocompatível quando `False`).
+  - `app/routers/familia_agendamentos.py` (novo — rotas opt-in cliente e admin) + hooks mínimos condicionados a `app.state.familia_agendamentos` em `app/routers/cliente_publico.py` e `app/routers/agenda.py`.
+- **Frontend (100% opt-in sob `exibir_familia|default(false)`):**
+  - `app/static/js/familia_agendamentos.js` (novo — zero `innerHTML`/`insertAdjacentHTML`, DOM APIs puras).
+  - `app/templates/cliente/agendar.html`, `app/templates/cliente/meus_agendamentos.html`, `app/templates/agendamentos/agendamentos.html`, `app/templates/marcar_horario.html` (zero `|safe`, escape via `|tojson`, fluxos individuais e modo desligado 100% preservados).
+- **Testes:** `tests/test_familia_agendamentos.py` (8 testes SQLite) e `tests/run_familia_agendamentos_postgresql.py` (9 testes PostgreSQL 15.18 descartável).
+
+### 2. Evidências executadas (ambientes descartáveis, WhatsApp 100% simulado, zero toque na `8003`)
+
+- **Backend:** `test_familia_agendamentos.py` (**8/8 OK**, inclusive revalidado pós-ajuste de `reminder_service.py` em `77.106s`), `tests/run_familia_agendamentos_postgresql.py` (**9/9 OK** em PostgreSQL 15.18 descartável com concorrência real; container e tmpfs removidos), `test_alerta_diario_promocoes.py` (**15/15 OK**), `test_promotions_admin.py` (**21/21 OK**).
+- **Frontend:** `test_frontend_integration.py` (**8/8 OK**), AST Jinja2, `node --check`, zero `|safe`/zero `innerHTML`, e validação interativa real no **Google Chrome Headless via CDP** (`1440×900` e `375×812`) cobrindo Pai + 3 filhos em sequência no mesmo barbeiro, barbeiros diferentes no mesmo horário `14:00`, `/cliente/meus-agendamentos`, `/agendamentos` e `/marcar-horario` com **0** `console.error`, **0** `pageerror` e **0** overflow horizontal.
+- **Revisão independente (`revisor-barbearia`, somente leitura):** primeira rodada apontou 1 achado Médio na borda das janelas de lembrete (`24h`/`1h`/`30min`) para horários sequenciais; corrigido, retestado (`test_07`) e **APROVADO** na reconferência final.
+- **Pendência para futura subida na porta `8003` (aguardando autorização explícita do usuário):** ligar flag opt-in + `validar_instalacao_familia` (27 tabelas) + `usar_grupos_familia=True` em `promocoes_8003_app.py`, incluir `migrar_familia_agendamentos.py` em `preparar_promocoes_8003.py`, reexecutar `run_familia_agendamentos_postgresql.py` após o ajuste de `reminder_service.py`, tirar backup e aplicar a migração `24 → 27`.
+
+
+
+## Ativação autorizada na porta 8003 — Item 2 (Família / Dependentes, 27 tabelas) NO AR — 03/12/2026
+
+- **Estado:** **NO AR** em `http://127.0.0.1:8003` e `http://192.168.30.76:8003` com **Item 1** (lembretes `24h/1h/30min/aniversários` consolidados por família), **Item 2** (Dependentes + Agendamento em Família), **Item 3** (Última visita + Próximo agendamento em `/lista-clientes`) e **Banner Automático 1080×1080 às 08:00** todos ativos juntos.
+- **Validações pré-subida:** `test_alerta_diario_8003_preparation.py` (**7/7 OK**) e `tests/run_familia_agendamentos_postgresql.py` (**9/9 OK** em PostgreSQL 15.18 descartável).
+- **Backup prévio (24 tabelas, READ ONLY):** `20261203T092604Z-7942c14c\banco-8003.dump` (`sha256: da5269375632e6df4ac47e88b7ce1de51d599e42ef06d819b045160aa89f8b48`); rollback de imagem `barbearia-alerta-diario-8003:antes-familia-20261203`.
+- **Migração aditiva:** `24 → 27` tabelas (`cliente_dependentes`, `agendamento_grupos`, `agendamento_grupo_itens`).
+- **Conferência no ar:** `app` (`Up`), `db` (`healthy`, 27 tabelas), `evolution` (`open`/HTTP `200`); `PROMOCOES_8003_FAMILIA=1`, `PROMOCOES_8003_AUTOMACOES=1`, `PROMOCOES_8003_ALERTA_DIARIO=1`, `PROMOCOES_8003_ALERTA_DIARIO_DISPARO_REAL=1`; todas as 5 rotas novas + `/static/js/familia_agendamentos.js` (`200`), `/health` (`200`), `/cliente/preferencias/ofertas` (`404`); banner `1080×1080` com legenda *"Barbearia do Thales"* pronto para 08:00 (`qtd_enviados_hoje = 0` às 06:31).
+
+
+
+## Disparo real confirmado + Proteção de reconexão WhatsApp (`connectionState == "open"`) NO AR — 03/12/2026
+
+- **Envio de hoje (`03/12/2026`):** após remoção autorizada dos 2 registros `'incerto'` (causados por `Connection Closed` transitório na Evolution às `08:00:35`), os **2 banners `1080×1080` foram enviados e aceitos (`HTTP 201`, `estado='aceito_api'`) às `09:11:54` e `09:11:59`**.
+- **Proteção definitiva implementada:** `whatsapp_service.verificar_instancia_conectada()` + `verificar_conexao_fn` em `alerta_diario_promocoes_service.py` e `promocoes_8003_app.py` (aguarda reconexão sem queimar o dia na janela `08:00–11:59`, além de pular geração de PNG/consulta quando todos do dia já foram enviados).
+- **Validação e subida na `8003`:** `tests/test_banner_promocoes.py` (**6/6 OK**, `131.828s`); imagem `barbearia-alerta-diario-8003:candidata` (`sha256:3f516ff87a0a373006ee50d78f85e8b623f5cfab08dbb15b053dbe6563a68c38`) no ar, 27 tabelas intactas e os 2 registros `aceito_api` de hoje preservados sem reenvio duplicado.
+
+
+
+## Repescagem Automática das 10:00 (promoções novas após as 08:00) — 03/12/2026
+
+- **Agentes envolvidos:** `backend-barbearia`, `frontend-barbearia`, `revisor-barbearia` (somente leitura)
+- **Estado:** **APROVADO** pelo Revisor Independente (aguardando autorização explícita do usuário antes de backup, migração `27 → 29` tabelas e ativação na porta `8003`).
+
+### 1. Arquivos criados e alterados
+
+- **Models e migração aditiva (`27 → 29` tabelas):**
+  - `app/models/alerta_repescagem_promocao.py` (novo — `BaseRepescagemPromocao` isolada de `Base` e de `app/main.py`, com `promocao_alertas_enviadas_dia` e `promocao_alertas_repescagem`).
+  - `migrar_repescagem_10h.py` (novo — valida 27 tabelas via `migrar_familia_agendamentos.validar_instalacao_familia`, adiciona 2 tabelas → 29 total, CLI `--aplicar-autorizado` exigindo PostgreSQL, `reverter` seguro).
+- **Serviços e painel:**
+  - `app/services/alerta_diario_promocoes_service.py`: `executar_repescagem_10h` + suporte opt-in `habilitar_repescagem_10h=False` (default) em `executar_disparo_diario` e `iniciar_loop_alerta_diario`, detecção de novidades por `promocao_alertas_enviadas_dia` (com regra de transição por `criada_em`/`atualizada_em > MAX(criado_em)` da Rodada 1), proteção contra cliente novo cadastrado entre `08:00` e `10:00` (`onda_inicial_r1`), proteção `verificar_conexao_fn`, 1 banner único apenas com as novidades e anti-duplicidade via `ON CONFLICT DO NOTHING`.
+  - `app/services/banner_promocoes_service.py`: `formatar_legenda_banner_dia(..., novidade=False)` (singular/plural de novidades).
+  - `promocoes_8003_app.py`, `preparar_promocoes_8003.py`, `app/routers/admin_promocoes.py` e `app/templates/admin/promocoes.html` (`PROMOCOES_8003_REPESCAGEM_10H`, `repescagem_10h_ativa`, texto `(+ 10:00 se houver novidade)` no card quando ativo; modo desligado 100% preservado; `compose.alerta-diario-8003.disparo-real.yaml` ainda intocado aguardando autorização).
+- **Testes:** `tests/test_repescagem_10h.py` (8 testes SQLite) e `tests/run_repescagem_10h_postgresql.py` (9 testes PostgreSQL 15.18 descartável com concorrência real).
+
+### 2. Evidências executadas e revisão independente
+
+- **Testes (ambientes descartáveis, WhatsApp 100% simulado):**
+  - `test_repescagem_10h.py` (SQLite) → **8/8 OK** (`319.013s`)
+  - `tests/run_repescagem_10h_postgresql.py` (PostgreSQL 15.18 descartável, incluindo concorrência real de 2 workers às 10:00 e cliente novo às 09:30) → **9/9 OK** (`226.831s`; container e tmpfs removidos)
+  - Regressão: `test_banner_promocoes.py` (**6/6 OK**), `test_alerta_diario_promocoes.py` (**15/15 OK**), `test_alerta_diario_8003_preparation.py` (**7/7 OK**), `test_frontend_integration.py` (**8/8 OK**), `py_compile`, AST Jinja2 e `git diff --check` → **OK**.
+- **Revisor Independente (`revisor-barbearia`, somente leitura):** 1ª rodada identificou 1 achado Alto (cliente novo cadastrado entre `08:00` e `10:00` gravando novidade como `rodada=1`) e 1 Baixo (cobertura do modo desligado em `test_07`); ambos corrigidos, retestados em SQLite + PostgreSQL 15.18 e **APROVADOS** na reconferência final.
+
+
+
+## Ativação autorizada na porta 8003 — Repescagem Automática das 10:00 (29 tabelas) NO AR — 03/12/2026
+
+- **Estado:** **NO AR** em `http://127.0.0.1:8003` e `http://192.168.30.76:8003` com `PROMOCOES_8003_REPESCAGEM_10H=1`.
+- **Backup prévio (27 tabelas, READ ONLY):** `20261203T182708Z-be353070\banco-8003.dump` (`sha256: a4d25fb1f76a243a70f90793782ae918ba5084dbf305e9f2e027b3affe50f4d0`); backup de imagem `barbearia-alerta-diario-8003:antes-repescagem10h-20261203`.
+- **Migração aditiva:** `27 → 29` tabelas (`promocao_alertas_enviadas_dia` e `promocao_alertas_repescagem`).
+- **Conferência no ar às 15:30:** `app` (`Up`), `db` (`healthy`, 29 tabelas), `evolution` (`Up`), `/health` `200`, `/cliente/preferencias/ofertas` `404`, startup limpo e zero disparo fora da janela `08:00–11:59`.
+
+
+
+## Bloco 1 — Estabilidade Crítica e Blindagem Interna — 03/12/2026
+
+- **Solicitação autorizada pelo usuário:** iniciar o Bloco 1 da revisão interna de estabilidade (somente no código local + testes em ambientes descartáveis; sem mexer no Docker/porta `8003`/`.env`/banco real até nova autorização).
+- **Arquivos reservados para esta etapa (Backend + Frontend):**
+  - `app/services/reminder_service.py` (corrigir `rollback()`/`MissingGreenlet` nos loops extraindo dados primitivos + atualização por ID; checagem de conexão WhatsApp `connectionState == "open"` no `loop_de_verificacao` antes de disparar).
+  - `app/routers/agenda.py` e `app/services/whatsapp_service.py` (eliminar spam de parabéns ao abrir `GET /agendamentos` mantendo o contrato de listagem/botões manuais e otimizar consulta de aniversariantes no banco; criar helper supervisionado de envios WhatsApp em background `agendar_envios_em_lote` / `aguardar_envios_background`).
+  - `app/routers/cliente_publico.py` e `app/routers/familia_agendamentos.py` (desacoplar envios HTTP do WhatsApp da resposta HTTP fechando a sessão de banco antes do transporte e removendo o `sleep(0.5)` artificial, evitando travamento de 60s para o cliente).
+  - `app/database.py`, `app/main.py` e `promocoes_8003_app.py` (corrigir `get_db()` para não re-entrar em `yield` após exceção na rota; preservar `/health` leve sem DB e adicionar `/health/ready` testando `SELECT 1` real; salvar referências e cancelar ordenadamente as background tasks no shutdown antes de `engine.dispose()`).
+  - `app/services/banner_promocoes_service.py`, `app/services/alerta_diario_promocoes_service.py` e `app/routers/admin_promocoes.py` (mover renderização `Pillow` para `asyncio.to_thread` sobre dados puros + cache LRU limitado por assinatura; clamp seguro contra coordenadas negativas em `alpha_composite`; checar `stop_event` no loop de destinatários, proteger `UPDATE` de estado final por destinatário e assegurar registro da Rodada 1 para repescagem das 10h).
+  - `app/templates/cliente/base_cliente.html`, `app/templates/base.html` e `app/static/js/familia_agendamentos.js` (trava segura contra duplo clique/submit na área do cliente, no agendamento em família durante navegação e nos formulários/links administrativos em `base.html`, respeitando `defaultPrevented` e `pageshow`).
+- **Estado:** **EM ANDAMENTO** (implementação + testes locais + revisão independente).
+
+
+### Conclusão do Bloco 1 — Estabilidade Crítica — 03/12/2026
+
+- **Estado:** **CONCLUÍDO E APROVADO** no código local (sem alteração de banco real, `.env`, Docker ou porta `8003`).
+- **Arquivos liberados:**
+  - `app/services/whatsapp_service.py`: adicionados `agendar_envio_background`, `agendar_envios_em_lote` e `aguardar_envios_background` (referência forte, log seguro sem PII e retorno HTTP rápido <= 50ms); `enviar_parabens_aniversariantes` no modo sem `envios_duraveis` deixou de disparar WhatsApp durante `GET /agendamentos` (evitando spam a cada F5 e travamento de 30s), preservando os links manuais; proteção contra `telefone=None` em texto/imagem usando código genérico permitido por `ResultadoEnvioWhatsApp`.
+  - `app/services/reminder_service.py`: extração de dados primitivos antes dos envios + `UPDATE` direto por ID eliminando `MissingGreenlet` em cascata após falha/rollback; suporte a `verificar_conexao_fn` (ativo por padrão no `loop_de_verificacao` via `verificar_instancia_conectada`); propagação limpa de `CancelledError`; proteção contra nome vazio/só espaços.
+  - `app/routers/agenda.py`, `app/routers/cliente_publico.py` e `app/routers/familia_agendamentos.py`: consulta de aniversariantes otimizada no banco via `extract("month"/"day", ...)`; remoção do `asyncio.sleep(0.5)` artificial; fechamento de sessão `db_temp` antes do transporte HTTP; envio supervisionado em background sem travar a resposta do cliente; `await db.rollback()` nos `except Exception`.
+  - `app/database.py`, `app/main.py` e `promocoes_8003_app.py`: remoção do retry ilegal envolvendo `yield` em `get_db()`; referências salvas e cancelamento ordenado de `reminder_task` e `fila_task` no `lifespan` + `aguardar_envios_background` antes de `engine.dispose()`; `/health` preservado leve (zero DB calls) e novo `/health/ready` validando `SELECT 1` com timeout de 5s (`200`/`503`, `Cache-Control: no-store`).
+  - `app/services/banner_promocoes_service.py` e `app/services/alerta_diario_promocoes_service.py`: `_alpha_composite_seguro` contra coordenadas negativas, teto de largura da logo, cache LRU thread-safe (8 entradas, chaveada por assinatura e `mtime`), `gerar_banner_promocoes_png_async` via `asyncio.to_thread` sobre itens puros normalizados; suporte a `stop_event` em toda a Rodada 1 e Repescagem 10h (incluindo retomada limpa via separação de `ids_r1`/`ids_r2`), retry leve no `UPDATE` de estado final e gravação da Rodada 1 logo após o 1º envio aceito da onda inicial.
+  - `app/templates/cliente/base_cliente.html`, `app/templates/base.html` e `app/static/js/familia_agendamentos.js`: proteção contra duplo clique/submit na área do cliente, no agendamento em família (`navegando = true` + `pageshow`) e no painel admin (respeitando `defaultPrevented`, `pageshow`, `target="_blank"` e `Ctrl/Cmd/Shift/Alt+Click`), além de proteção contra `cliente_nome` só espaços em `base_cliente.html`.
+  - `tests/test_bloco1_estabilidade.py` (novo, 11 testes) e `tests/test_repescagem_10h.py` (ajuste de 4 spies para aceitar dict normalizado `_item_banner_pronto`).
+- **Verificações executadas (SQLite descartável, WhatsApp 100% simulado):**
+  - `tests/test_bloco1_estabilidade.py` → **11/11 OK** (`52.711s`)
+  - `tests/test_banner_promocoes.py` → **6/6 OK** (`92.089s`)
+  - `tests/test_familia_agendamentos.py` → **8/8 OK**
+  - `tests/test_repescagem_10h.py` → **8/8 OK** (`365.578s`)
+  - `tests/test_whatsapp_producers.py` → **23/23 OK** (`77.302s`)
+  - `tests/test_promotions_fetch_return.py`, `tests/test_promotions_client_one_click.py`, `tests/test_frontend_integration.py` → **OK** (`exit code 0`)
+  - `tests/test_auth_access.py` (`health`, `CancellationNoticeTests`, `ReminderRescheduleTests`) → **16/16 OK** (`44.363s`)
+  - `py_compile`, `node --check app/static/js/familia_agendamentos.js` e `git diff --check` → **OK**.
+- **Parecer do Revisor Independente (`revisor-barbearia`, somente leitura):** **APROVADO** em todo o código de produção do Bloco 1 (3 achados da 1ª rodada corrigidos e reconferidos; única ressalva de spy em `test_repescagem_10h.py` corrigida e validada com 8/8 OK).
+- **Limitação / Pendência antes de subir para `8003`:** Docker Desktop não estava aberto nesta sessão; rodar validação em PostgreSQL descartável (`run_familia_agendamentos_postgresql.py`, `run_repescagem_10h_postgresql.py`, `run_alerta_diario_8003_postgresql.py`) quando o Docker estiver ativo e somente atualizar a porta `8003` após autorização explícita.
+
+
+### Validação PostgreSQL 15.18 do Bloco 1 — 04/12/2026
+
+- **Ambiente:** Docker Desktop `29.3.1` iniciado pelo PowerShell; testes executados em **PostgreSQL 15.18 descartável em loopback/tmpfs** com WhatsApp e HTTP externo bloqueados (zero alteração na instância `barbearia-uso-real` / porta `8003`).
+- **Resultados reais (26/26 OK):**
+  - `tests/run_repescagem_10h_postgresql.py` → **9/9 OK** (`174.896s`; container e dados descartáveis removidos)
+  - `tests/run_familia_agendamentos_postgresql.py` → **9/9 OK** (`193.740s`; container e dados descartáveis removidos)
+  - `tests/run_alerta_diario_8003_postgresql.py` → **8/8 OK** (`111.756s`; container e dados descartáveis removidos)
+- **Estado do Bloco 1:** **100% VALIDADO (SQLite + PostgreSQL 15.18 + Revisor Independente)**, pronto para seguir para o Bloco 2 ou para rebuild/atualização da porta `8003` quando autorizado pelo usuário.
+
+
+
+## Bloco 2 — Correções de Telas, Cadastros, Segurança, Fuso, Família e Notificações — 04/12/2026
+
+- **Solicitação autorizada pelo usuário:** executar o Bloco 2 no código local + testes descartáveis (SQLite, Node.js e PostgreSQL 15.18) + revisão independente, sem alterar banco real, `.env` ou porta `8003`.
+- **Contratos preservados após conferência de testes:**
+  - `admin_config.py` mantém restrição exclusiva para `admin` (conforme `test_management_access.py:154`).
+  - `confirmar_pagamento_e_baixar_estoque` preserva a regra de seleção vazia no serviço (conforme `test_payment_service_selection.py:77`).
+- **Arquivos reservados para esta etapa (Backend + Frontend):**
+  - `app/routers/cadastros.py` (`try/except IntegrityError` + `rollback` em `remover_barbeiro`, validação `int` em `GET /servicos?editar=...`, validações de `nome`/`preco >= 0`/`duracao > 0`/`estoque >= 0`, `rollback` em `cadastrar_cliente`/`excluir_cliente`, `erro` no contexto de `/produtos`, validação de `nome`/`telefone` em `salvar_barbeiro`).
+  - `app/routers/admin_config.py` e `app/templates/admin/configuracoes.html` (rejeitar `nova_senha` vazia/só espaços, preservar `intervalo_minutos` quando ausente no formulário sem erro 500, evitar `"None"` literal nos inputs/textareas).
+  - `app/routers/auditoria.py` e `app/routers/agenda.py` (restringir `/auditoria/download/{tipo}` estritamente a `{"app", "errors"}`; corrigir auditoria pós-remoção capturando snapshot antes de deletar em `remover_agendamento_route`).
+  - `app/routers/api_agendamentos.py` (trocar `datetime.now().date()` por `datetime.now(tz_br).date()` em `/hoje`, `/semana` e `futuros=True`).
+  - `app/services/whatsapp_service.py` (corrigir normalização DDD 55 / prefixo `0055` e fallback `EVOLUTION_INSTANCE_NAME="" -> INSTANCE_NAME`).
+  - `app/utils/horarios.py`, `app/routers/cliente_publico.py`, `app/routers/familia_agendamentos.py` e `app/services/familia_agendamento_service.py` (suporte opcional a `sem_buffer_ids` para edição pelo cliente de agendamentos em sequência do mesmo grupo familiar mantendo buffer de 10 min contra demais clientes; proteção contra `IndexError` em nomes só com espaços; limite superior de `duracoes` e tratamento de `OverflowError` em rotas de grupo).
+  - `app/templates/agendamentos/agendamentos.html`, `app/static/js/notificacoes.js` e `app/static/js/familia_agendamentos.js` (destaque mobile/desktop para `?destaque=ID`, polling inteligente com `visibilityState`/concorrência/backoff/`401`/`sessionStorage`/data nula em `notificacoes.js`, e detecção clara de sessão expirada + limpeza de estado em `familia_agendamentos.js`).
+- **Estado:** **EM ANDAMENTO**.
+
+
+### Conclusão do Bloco 2 — 04/12/2026
+
+- **Estado:** **CONCLUÍDO E APROVADO** no código local (SQLite + Node.js + PostgreSQL 15.18 + Revisor Independente; zero alteração em banco real, `.env` ou porta `8003`).
+- **Arquivos liberados:**
+  - `app/routers/cadastros.py`: `try/except IntegrityError` + `rollback` em `remover_barbeiro`; validação `int` (`1..2147483647`) em `GET /servicos?editar=...`; validação de `nome`, `preco` finito e `>= 0`, `duracao_minutos` inteiro em `1..720` (rejeitando negativos/não-inteiros sem fallback silencioso), `estoque >= 0`; `rollback` em `cadastrar_cliente`/`excluir_cliente`; `erro` no contexto de `/produtos`; validação de `nome`/`telefone` em `salvar_barbeiro`; `quote_plus` nos redirects de erro.
+  - `app/routers/admin_config.py` e `app/templates/admin/configuracoes.html`: permissão exclusiva `admin` preservada; rejeição de `nova_senha` vazia/só espaços; preservação de `intervalo_minutos` quando ausente no formulário; eliminação de `"None"` literal nos inputs/textareas.
+  - `app/routers/auditoria.py`, `app/services/auditoria_service.py`, `app/routers/agenda.py` e `app/routers/cliente_publico.py`: whitelist estrita `{"app", "errors"}` em `/auditoria/download/{tipo}` (elimina path traversal); `snapshot=` pré-extraído antes do delete em `remover_agendamento_route` e `cliente_cancelar_agendamento`.
+  - `app/routers/api_agendamentos.py`: uso de `datetime.now(tz_br).date()` (`America/Sao_Paulo`) em `/hoje`, `/semana` e `futuros=True`.
+  - `app/services/whatsapp_service.py`: `_normalizar_telefone_envio` corrigindo DDD 55 e prefixo `0055`, preservando contratos existentes; fallback `EVOLUTION_INSTANCE_NAME or INSTANCE_NAME`.
+  - `app/utils/intervalos_agenda.py`, `app/utils/horarios.py`, `app/services/familia_agendamento_service.py`, `app/routers/cliente_publico.py` e `app/routers/familia_agendamentos.py`: suporte opcional a `sem_buffer_ids` permitindo edição pelo cliente de horários em sequência do mesmo grupo familiar (gap 0 apenas contra irmãos, buffer 10 min mantido contra terceiros); `_primeiro_nome_seguro` contra nomes só espaços; limite `1..720` em `duracoes` e tratamento de `OverflowError` em rotas de grupo.
+  - `app/templates/agendamentos/agendamentos.html`, `app/static/js/notificacoes.js` e `app/static/js/familia_agendamentos.js`: destaque responsivo mobile/desktop para `?destaque=ID`; polling 10s com backoff até 60s, pausa em `visibilityState === 'hidden'`, trava de concorrência, parada em 401/403, `sessionStorage` para `ultimoIdNotificacao` e proteção de data nula/inválida; `sessaoExpiradaResposta(res)` em todos os `fetch`es de família + limpeza de estado em falha.
+  - `tests/test_bloco2_correcoes.py` (novo, 9 testes).
+- **Verificações executadas (WhatsApp e HTTP externo bloqueados/simulados):**
+  - `tests/test_bloco2_correcoes.py` → **9/9 OK** (`30.641s`)
+  - `tests/notificacoes.test.cjs` (Node.js) → **27/27 OK** (`243.67ms`)
+  - `tests/test_customer_edit_availability.py` → **27/27 OK** (`57.250s`)
+  - `tests/test_frontend_integration.py` → **8/8 OK** (`19.065s`)
+  - `tests/test_management_access.py`, `tests/test_payment_service_selection.py`, `tests/test_whatsapp_transport.py` → **OK** (`exit code 0`)
+  - `tests/run_familia_agendamentos_postgresql.py` (PostgreSQL 15.18 descartável) → **9/9 OK** (`172.383s`; container e dados descartáveis removidos)
+  - `py_compile`, `node --check` e `git diff --check` → **OK**.
+- **Parecer do Revisor Independente (`revisor-barbearia`, somente leitura):** **APROVADO** após correção e reconferência direta em disco dos 5 apontamentos (2 Médios + 3 Baixas).
+
+
+
+## Bloco 3 — Infraestrutura Resiliente (Logs, Healthchecks, Backup Automático) + Subida na Porta 8003 — 04/12/2026
+
+- **Solicitação autorizada pelo usuário:** aplicar o Bloco 3 (rotação de logs nos 3 containers, `healthcheck` real em `app` via `/health/ready` e em `evolution`, rotina de backup diário automático do PostgreSQL com retenção de 14 dias) e atualizar a instância `barbearia-uso-real` (porta `8003`) com Bloco 1 + Bloco 2 + Bloco 3 (preservando as 29 tabelas, volumes e `.env` intactos, com backup prévio e tag de rollback).
+- **Arquivos reservados:** `local_data/uso-real/compose.yaml` e novo `scripts/backup_postgres_8003.ps1`.
+- **Estado:** **EM ANDAMENTO**.
+
+
+### Conclusão do Bloco 3 + Atualização Autorizada na Porta 8003 (Blocos 1 + 2 + 3) NO AR — 04/12/2026
+
+- **Estado:** **NO AR E 100% HEALTHY** em `http://127.0.0.1:8003` (e na rede local pela porta `8003`) com **Bloco 1 + Bloco 2 + Bloco 3** ativos juntos, preservando as 29 tabelas, volumes e `.env` intactos.
+- **Backup prévio e rollback:**
+  - Backup consistente com manifesto das 29 tabelas: `C:\Users\Thiago Silva\AppData\Local\BarbeariaBackups\promocoes-8003\20261204T114701Z-c333e014\banco-8003.dump` (`sha256: 1d888d4a4ae91c867933ef58426d18bf3d49acd9949ed445232bf8d4a5614191`).
+  - Primeiro backup diário automatizado testado e salvo: `C:\Users\Thiago Silva\AppData\Local\BarbeariaBackups\diario\barbearia-20261204-084652.dump` (`84.876` bytes, assinatura `PGDMP`, `sha256: 2a24c2d36c966538facb90efb97907e57c6acbd459f3c66f3a2e89a4525b09de`).
+  - Tag de rollback da imagem anterior: `barbearia-alerta-diario-8003:antes-blocos123-20261204` (`077a93f6cc91`).
+- **Infraestrutura aplicada:**
+  - `local_data/uso-real/compose.yaml`: rotação de logs `json-file` (`max-size: 10m`, `max-file: 5`) nos 3 serviços (`app`, `db`, `evolution`); `healthcheck` real em `app` (`/health/ready` via `/usr/local/bin/python`, forma exec compatível com `FROM scratch`) e em `evolution` (`http://127.0.0.1:8080/` via `/usr/bin/wget`).
+  - `scripts/backup_postgres_8003.ps1` (novo — backup somente leitura com assinatura `PGDMP`, hash `.sha256`, log e retenção automática dos últimos 14 backups).
+  - Tarefa agendada no Windows `BarbeariaAutomatica_BackupDiarioPG` (`Ready`), executando diariamente às `23:30` com `StartWhenAvailable` e suporte a bateria.
+- **Imagem no ar e conferência pós-subida:**
+  - `barbearia-alerta-diario-8003:candidata` (`sha256:5153455c6a48f969b41537336bc8906c937c7bce89b708eff5a49443f4e87bf6`), contexto temporário removido após o build.
+  - Todos os 3 containers `Up` e **`healthy`**: `barbearia-uso-real-app-1`, `barbearia-uso-real-db-1` e `barbearia-uso-real-evolution-1`, todos com `LogConfig=json-file (max-size=10m, max-file=5)`.
+  - `GET /health` → `200 healthy`; `GET /health/ready` → `200 ready (database=ok)`; `WHATSAPP_OPEN=True`; 29 tabelas íntegras; logs de startup limpos sem erros.
+
+
+## Etapa 1 Pós-Auditoria — Correções de Backend (Alto #1 + Médios #1, #2, #3, #4, #6 parcial) — 04/12/2026
+
+- **Agente:** Backend (`@backend`)
+- **Estado:** **EM ANDAMENTO** (arquivos reservados, sem alterar métodos HTTP/contratos existentes, `.env`, banco real ou porta `8003`).
+- **Arquivos reservados:**
+  - `app/routers/cliente_publico.py` (validação, normalização, bloqueio de duplicidade, `rollback` e `quote_plus` em `POST /cliente/cadastrar`; deduplicação e validação mínima de `servico` em `POST /cliente/editar/{agendamento_id}`; sanitização de redirects de erro com `quote_plus`).
+  - `app/routers/agenda.py` (sanitização de redirects de erro com `quote_plus` e separação `ValueError`/`Exception` com `rollback`; deduplicação preservando ordem de `servico` em `POST /editar-agendamento/{agendamento_id}` mantendo fallback de 30 min quando vazio).
+  - `app/routers/cadastros.py` (sanitização de redirects de erro com `quote_plus` e proteção contra exposição de SQL cru em `POST /editar-cliente/{cliente_id}`, `GET /excluir-servico/{servico_id}` e demais rotas de cadastro).
+  - `app/utils/phone_utils.py` e `app/routers/api_clientes.py` (correção de DDD 55, prefixo `0055` e string vazia em `format_phone_for_storage`/`format_phone_for_display`; retorno `404` para entrada sem dígitos válidos em `GET /api/clientes/telefone/{telefone}`).
+  - `app/routers/auth.py` (`hmac.compare_digest` em UTF-8 seguro contra `None`, limpeza de sessão prévia no login de staff e proteção leve contra falhas consecutivas de senha sem impactar logins válidos).
+  - `tests/test_promotions_alerts_preferencias_html.py` (alinhamento do teste da área pública do cliente à descontinuação de `exibir_preferencias_ofertas` pelo Alerta Diário).
+  - `tests/test_pos_auditoria_etapa1.py` (nova suíte focada da Etapa 1).
+
+### Conclusão da Etapa 1 Pós-Auditoria (Backend) — 04/12/2026
+
+- **Estado:** **AGUARDANDO REVISÃO** (`@revisor` acionado; sem alterações em `.env`, banco real, porta `8003`, métodos HTTP ou templates HTML/JS).
+- **Arquivos liberados:**
+  - `app/routers/cliente_publico.py`: `.strip()` e validação de nome/telefone (>=10 dígitos válidos)/data em `POST /cliente/cadastrar`, normalização para `55` + DDD + número, bloqueio de duplicidade verificando variantes normalizadas antes do `INSERT`, `await db.rollback()` + `logger.exception` + mensagem genérica com `quote_plus` no `except`; sanitização com `quote_plus` em `/cliente/agendar/confirmar` e `/cliente/editar/{agendamento_id}`; deduplicação preservando ordem de `servico` com validação mínima (>=1 serviço válido) em `POST /cliente/editar/{agendamento_id}`.
+  - `app/routers/agenda.py`: `quote_plus` nos redirects de erro controlado (`ValueError`) e `await db.rollback()` + `logger.exception` + mensagem genérica em `Exception` inesperada (`/marcar-horario`, `/confirmar-pagamento/{agendamento_id}`, `/editar-agendamento/{agendamento_id}`); deduplicação preservando ordem de `servico` em `POST /editar-agendamento/{agendamento_id}` mantendo fallback de 30 min quando vazio.
+  - `app/routers/cadastros.py`: separação `ValueError` (com `quote_plus`) vs. `Exception`/`SQLAlchemyError` (com `await db.rollback()`, `logger.exception` e mensagem genérica sem SQL cru) em `/cadastrar-cliente`, `/editar-cliente/{cliente_id}` e `/excluir-servico/{servico_id}`.
+  - `app/utils/phone_utils.py` e `app/routers/api_clientes.py`: correção de DDD 55 nacional (10/11 dígitos), prefixo `0055`, `0` + DDD e entrada vazia (`""`) em `format_phone_for_storage`; preservação de DDD 55 em `format_phone_for_display` (só remove DDI `55` quando `len(digits) >= 12`); retorno `404` em `GET /api/clientes/telefone/{telefone}` para entrada sem dígitos válidos suficientes (`len(digitos) < 8`).
+  - `app/routers/auth.py`: comparação segura com `hmac.compare_digest` em UTF-8 (`_senha_confere`), `request.session.clear()` antes de gravar sessão de staff (removendo eventual sessão prévia de cliente), e limitação leve de falhas consecutivas por IP (`10` falhas em janela de `60s`, limpa ao acertar).
+  - `tests/test_promotions_alerts_preferencias_html.py`: atualizado `test_cliente_publico_flag_opt_in_exibir_preferencias_ofertas` para refletir o contrato ativo pós-Alerta Diário (ausência de `exibir_preferencias_ofertas` e de `/cliente/preferencias/ofertas` na área pública do cliente).
+  - `tests/test_pos_auditoria_etapa1.py` (novo, 5 testes): cobertura completa dos itens da Etapa 1.
+- **Verificações executadas após a edição final (SQLite descartável; WhatsApp simulado):**
+  - `tests/test_pos_auditoria_etapa1.py` + `tests/test_promotions_alerts_preferencias_html.py` + `tests/test_customer_edit_availability.py` + `tests/test_admin_edit_availability.py` + `tests/test_customer_list.py` → **72/72 OK** (`229.540s`)
+  - `tests/test_bloco2_correcoes.py` (isolado por usar `SECRET_KEY` padrão distinta de `test_auth_access.py`) → **9/9 OK** (`23.037s`)
+  - `tests/test_auth_access.py` → **174/174 OK** (`472.473s`)
+  - `git diff --check` → **OK (exit 0)**
+
+
+### Parecer da Revisão Independente e Ponto de Continuação (Handoff) — 04/12/2026
+
+- **Parecer do Revisor Independente (`revisor`, somente leitura):** **APROVADO** para a Etapa 1 Pós-Auditoria (sem achados Críticos, Altos ou Médios remanescentes; conferência direta em disco + `72/72 OK` + `9/9 OK` em `test_bloco2_correcoes.py` + `git diff --check` OK; zero alteração pelo revisor).
+- **Estado atual da porta `8003` (`barbearia-uso-real`):** no ar e saudável com **Blocos 1 + 2 + 3**. A **Etapa 1 Pós-Auditoria** já está implementada e aprovada no código local, mas **ainda não foi publicada na imagem da porta `8003`** (rebuild/subida pendente para após a Etapa 2 ou quando o usuário autorizar).
+- **Configuração de agentes definida pelo usuário para próximas sessões (`/swarm`):**
+  - **Backend:** `Claude Opus 5.5 (High)`
+  - **Frontend:** `Gemini 4 Neon (High)`
+  - **Revisor:** `Claude Opus 5.5 (High)`
+- **Pendências registradas para a Etapa 2 (aguardando autorização/decisão do usuário):**
+  1. **[Alto #2 — mudança de contrato HTTP]:** migrar cancelamento/exclusões de `GET` para `POST` com token CSRF (`cliente_publico.py`, `agenda.py`, `cadastros.py`, templates e testes) — *requer autorização explícita*.
+  2. **[Médio #5 — negócio]:** decidir se o agendamento em família (`familia_agendamento_service.py`) deve congelar o preço promocional na reserva (como o fluxo individual) ou manter aplicando a promoção ativa no pagamento.
+  3. **[Baixo — melhorias opcionais]:** leitura assíncrona de `StandardError` + timeout em `scripts/backup_postgres_8003.ps1`; padronizar `America/Sao_Paulo` nos `date.today()`/`datetime.now()` remanescentes; desacoplar spinner global da classe `bg-red-600` em `app/templates/base.html`; corrigir link obsoleto em `notificacao_service.py:173`; migrar `class Config` (Pydantic V2) e `TemplateResponse(request, name)`.
+  4. **Publicação na porta `8003`:** após concluir a Etapa 2 (ou quando autorizado), rodar os executores PostgreSQL descartáveis e atualizar a instância `barbearia-uso-real` na porta `8003`.
+
+
+
+## Revisor - chat separado | Preparação da Etapa 2 Pós-Auditoria | 04/12/2026
+
+**Mapeamento inicial.** Seis caminhos HTML ativos ainda usam GET para mutações: cancelamento público em `app/routers/cliente_publico.py:715`; remoção na Agenda em `app/routers/agenda.py:338`; exclusões de cliente, serviço, produto e barbeiro em `app/routers/cadastros.py:175`, `:287`, `:372` e `:467`. Conferir os consumidores em Meus agendamentos, cartões e tabela da Agenda, as duas listas de clientes e as telas de catálogo. Usar Bloqueios como referência para GET de confirmação sem escrita e POST com CSRF. Preservar URLs, permissões, posse, proteção de pagos/garantias e filtros de retorno. Após autorização explícita de mudança de método, Backend e Frontend devem alinhar contrato e reservar arquivos antes de editar. Verificar GET sem efeitos, recusa de CSRF e de acesso indevido, sucesso e regressões em ambiente descartável.
+
+**Família.** A regra comercial ainda exige escolha do usuário. Recomendo garantir na reserva o preço promocional aceito, coerente com o agendamento individual, e validar em etapa própria o aceite, a revisão e a cobrança de cada atendimento. Não implementar por inferência.
+
+Preparação por leitura e mapeamento, sem testes, alterações de código ou operação na porta 8003. Registro apenas por acréscimo.
+
+
+## Decisão do usuário - Início autorizado da Etapa 2 Pós-Auditoria - 04/12/2026
+
+O usuário autorizou trocar para POST protegido por CSRF as seis mutações HTML mapeadas no parecer anterior e confirmou que agendamento em família deve garantir o preço promocional aceito na reserva, como no fluxo individual.
+
+- Backend: alinhar com o Frontend os seis caminhos, mantendo GET sem efeitos para confirmação e POST protegido para gravar. Preservar permissões, posse, proteção de pagos e garantias, efeitos e retornos. Para família, mapear criação e remarcação, definir cotação e aceite do grupo e como os valores por atendimento são preservados até o caixa. Validar as duas modalidades de horários da família, novo aceite se a seleção mudar materialmente e rollback do conjunto. Registrar contrato e testes descartáveis antes da integração.
+- Frontend: integrar confirmações e POSTs com token nos consumidores dos seis caminhos, inclusive nos dois layouts da Agenda. Após o contrato da família, exibir os itens e o total da cotação, pedir confirmação de valor atualizado quando aplicável e testar os fluxos em navegador com dados fictícios.
+- Escopo local e descartável. Nenhuma autorização de migração persistente, atualização da porta 8003, WhatsApp real, commit, push ou deploy. Revisor verifica as entregas quando ambas forem registradas.
+
+
+## Frontend - reserva e alinhamento da Etapa 2 Pós-Auditoria - 04/12/2026
+
+Li `AGENTS.md`, a autorização e o parecer. Reservo os consumidores dos seis caminhos: `app/templates/cliente/meus_agendamentos.html`, `app/templates/agendamentos/agendamentos.html` (cartões e tabela), `app/templates/clientes/lista_clientes.html`, `app/templates/clientes/cadastrar_cliente.html`, `app/templates/administrador/servicos.html`, `app/templates/administrador/produtos.html` e `app/templates/admin/barbeiros.html`. Para a confirmação reservada ao Frontend, proponho `app/templates/confirmacao_mutacao.html` ou a parcial correspondente que o contrato indicar. Para Família, reservo `app/templates/cliente/agendar.html`, `app/templates/marcar_horario.html` e `app/static/js/familia_agendamentos.js`, além de uma parcial de preços caso os dois fluxos usem a mesma estrutura. Nenhum router, model, schema ou serviço Python será editado pelo Frontend.
+
+**Alinhamento com o Backend.** Confirmar o contexto Jinja da confirmação em GET e os campos do POST com CSRF, mantendo paths e filtros no retorno. A Agenda já usa `retorno_data`/`retorno_barbeiro`. A lista completa de clientes tem seus próprios filtros e paginação. Manter a tela de origem e seus filtros ao confirmar ou cancelar, usando destino validado pelo servidor. Os controles dos dois layouts da Agenda e das duas listas de clientes devem chegar à confirmação sem escrita.
+
+Para Família, publicar o endpoint e formato da cotação, sinal de habilitação, identificação de cada atendimento, valores, token, aceite e payload de 409. Informar como cotar a seleção em sequência e com profissionais diferentes nas duas telas e o recorte autorizado de remarcação. O Frontend exibirá os valores do servidor por atendimento e no total, invalidará a cotação ao mudar seleção e manterá a seleção no conflito até nova confirmação. Validação só com dados fictícios, sem uso da porta 8003, WhatsApp real ou publicação. A integração fica condicionada à liberação dos contratos.
+
+
+## Backend — reserva e contrato inicial da Etapa 2 Pós-Auditoria — 04/12/2026
+
+AGENTS.md, autorização de 04/12 e status/branch `preparacao/ambiente-seguro` conferidos. Reservo `app/routers/cliente_publico.py`, `app/routers/agenda.py`, `app/routers/cadastros.py`, `app/routers/familia_agendamentos.py`, `app/services/familia_agendamento_service.py`, novos helpers `app/core/csrf_exclusoes.py`/`app/services/promocao_grupo_service.py`, novo template compartilhado `confirmar_exclusao.html`, testes pertinentes e acréscimos nesta coordenação. Preservarei alterações anteriores. Templates/JS existentes continuam com o Frontend; nenhum deles será editado incidentalmente.
+
+**Contrato das seis exclusões:** URLs preservadas; GET autentica/confere posse e apenas apresenta confirmação. POST na mesma URL exige campo `csrf_token`, gerado na confirmação e validado pela sessão (`exclusoes_csrf_token`), antes de locks/escritas/efeitos. Token ausente/incorreto: 403. Permissões e regras atuais de pagos, catálogo/garantias permanecem revalidadas no POST. Agenda conserva `retorno_data`/`retorno_barbeiro`, inclusive como campos ocultos, e o 303 filtrado. Confirmação usa contexto `acao`, `cancelar_url`, `titulo`, `descricao`, `csrf_token`, `campos_retorno` no novo template; os links GET atuais passam a abrir essa confirmação segura.
+
+**Família — desenho:** mesmas duas modalidades (`mesmo_barbeiro` em sequência; `individual` com horários/profissionais próprios) e mesmas rotas de criação. Novas consultas POST autenticadas de cotação em `/cliente/agendar/grupo/cotacao` e `/marcar-horario-grupo/cotacao`, com os mesmos participantes JSON/form e cliente titular atual. Retorno conterá itens/total em Decimal serializado com 2 casas e `cotacao_token`. Confirmar nas rotas atuais enviando `promocoes_cotacao` e `promocoes_aceite=1` no corpo JSON/form; ausência, expiração ou alteração relevante retorna 409 `cotacao_desatualizada` com nova `cotacao` e nenhum grupo parcial. Snapshot individual por reserva gravado antes do commit único do grupo. Sem módulo de promoções, comportamento legado preservado.
+
+Não existe rota de remarcação de grupo inteiro: cada atendimento continua usando a edição individual já integrada ao snapshot/novo aceite, sem alterar automaticamente irmãos. O caixa lê cada snapshot individual garantido. Reservas e snapshots da criação serão revertidos juntos se qualquer integrante falhar.
+
+Frontend: manter URLs, IDs e nomes existentes; trocar apenas a ação destrutiva por POST com token, nos dois layouts da Agenda e nas listas. Para família, aguardar os campos finais e validar novo aceite de todos os termos atualizados. Integração/contrato final e testes serão acrescentados nesta entrega. Nada de porta 8003, banco em uso, Evolution, migração persistente, stage, commit, push ou deploy.
+
+## Frontend - contrato inicial conferido e cenários de validação da Etapa 2
+
+Li a reserva do Backend. `app/templates/confirmar_exclusao.html` fica com o Backend. As telas de origem ficam com o Frontend e continuarão abrindo o GET de confirmação pelos mesmos caminhos. A confirmação na página enviará POST com `csrf_token` e os campos de retorno. Quando as rotas estiverem liberadas, removerei a dupla confirmação dos links de origem. Para a lista completa de clientes, confirmar no contrato final se a exclusão usará `origem=lista`, `q` e `pagina`, como a edição atual, e o retorno à página anterior se a própria exclusão esvaziar a última página.
+
+**Cenários preparados para a validação.** Em desktop e celular, abrir a confirmação de cancelamento em Meus agendamentos, remoção nos cartões e na tabela da Agenda, exclusão nas duas listas de clientes e remoções de serviço, produto e barbeiro. Conferir que voltar preserva os filtros e que a operação é gravada apenas após confirmar. Usar data e profissional na Agenda e uma busca paginada em clientes. Conferir retorno, aviso exibido, operação única, proteção de registros pagos ou com garantia quando aplicável e recusa de POST sem token no ambiente descartável.
+
+**Família.** Cotar na área do cliente e na criação administrativa, com dois atendimentos em sequência e com profissionais distintos. Conferir o preço de cada atendimento e o total da cotação do servidor, invalidar o preço ao mudar a seleção e confirmar de novo após 409. Conferir que o conflito mantém a seleção e que só a nova confirmação grava o grupo. Repetir com Promoções desligadas. A remarcação individual segue o fluxo de edição existente.
+
+Preparação por leitura. Aguardando o contrato final e a liberação das rotas para a integração e os testes em navegador.
+
+
+## Backend — contrato liberado ao Frontend: Etapa 2 Pós-Auditoria — 05/12/2026
+
+Os seis GETs de confirmação e POSTs correspondentes estão implementados localmente. A integração de cotação/snapshot da família também está implementada; os testes finais complementares estão em execução. Templates/JS de origem continuam com o Frontend. Novo `app/templates/confirmar_exclusao.html` permanece reservado ao Backend até o fechamento da rodada.
+
+### Cancelamento e exclusões
+
+| Caminho preservado | Permissão preservada | Retorno padrão |
+| --- | --- | --- |
+| `/cliente/cancelar/{agendamento_id}` | Cliente autenticado, somente reserva própria não paga | `/cliente/meus-agendamentos` |
+| `/remover-agendamento/{agendamento_id}` | Equipe administrativa (`admin`, `super_admin`, `recepcao`) | `/agendamentos`, com filtros |
+| `/excluir-cliente/{cliente_id}` | Equipe administrativa; recusa cliente com atendimento pago | `/cadastrar-cliente` ou lista filtrada |
+| `/excluir-servico/{servico_id}` | `admin` e `super_admin`, guardas existentes | `/servicos` |
+| `/excluir-produto/{produto_id}` | `admin` e `super_admin`, guardas existentes | `/produtos` |
+| `/remover-barbeiro/{barbeiro_id}` | `admin` e `super_admin`, guardas existentes | `/cadastrar-barbeiro` |
+
+- GET não executa locks de mutação, deletes, notificações, auditoria ou WhatsApp. Renderiza `confirmar_exclusao.html`, com formulário `method=post`, `action=acao`, `csrf_token` e `campos_retorno` ocultos. Cliente sem sessão, posse inválida, agendamento pago ou item inexistente seguem os bloqueios/retornos aplicáveis; o POST revalida a regra após obter os locks existentes.
+- POST exige token da sessão, com campo **`csrf_token`**. Ausente, incorreto, não ASCII ou de outra sessão: **403**, antes de qualquer escrita/efeito. Não reutilizar tokens de Promoções/Bloqueios. O GET da confirmação entrega o token `exclusoes_csrf_token` da sessão como `csrf_token` do formulário; não é necessário adicionar um token aos links de origem.
+- O sucesso/erro de negócio preserva **303**, destinos e mensagens existentes. URLs externas não são recebidas como destino. Sem mudança nas APIs REST de DELETE, nas outras operações de cadastro ou nas permissões.
+- **Agenda:** enviar `retorno_data` e `retorno_barbeiro` no GET; a confirmação os preserva ocultos no POST e no botão Voltar. O POST aceita os campos ocultos e mantém o fallback de query, normalizados por `ler_retorno_agenda`. Os dois layouts usam o mesmo contrato.
+- **Lista de clientes — resposta à solicitação do Frontend:** usar GET `/excluir-cliente/{id}?origem=lista&q=...&pagina=...`, igual à edição. `origem` só aceita `lista`; `q` tem até 200 caracteres; `pagina>=1`. Confirmação preserva os três campos ocultos e o Voltar. POST retorna à lista com a mesma busca; após excluir, recalcula a página disponível para que remover o último cliente da última página retorne à anterior. Sem `origem=lista`, preserva o retorno a `/cadastrar-cliente`.
+- O Frontend pode manter links GET para abrir a nova confirmação e remover os `confirm()` antigos que duplicam essa etapa. Preservar IDs, URLs e seletores existentes. Não transformar a navegação GET em exclusão por JavaScript.
+
+### Cotação e aceite da família
+
+- Consultas reais **POST** `/cliente/agendar/grupo/cotacao` (sessão do titular) e **POST** `/marcar-horario-grupo/cotacao` (equipe). Header de retorno `Cache-Control: no-store`. Sem Promoções: 404 na consulta; criação legada continua sem exigir cotação.
+- Corpo JSON igual à criação: `participantes: [...]`; na administrativa, `cliente_id`. Cada participante mantém `dependente_id`/`nome_avulso`, `barbeiro_id`, `data`, `hora`, `servico_ids`. Também aceita formulário com `participantes_json` (ou `participantes` JSON em string) e cliente administrativo `cliente_id`/`cliente`.
+- Cotação **200**, com `grupo=true`, `moeda=BRL`, `estimativa=false`, `cliente_id`, `itens`, `bruto`, `desconto`, `liquido`, `cotacao_token` e `expira_em`. Cada item tem `ordem`, `dependente_id`, `nome_atendido`, `selecao`, serviços/aplicações e os três valores monetários individuais. Valores e totais vêm de `Decimal`, serializados como strings de duas casas; a interface não recalcula desconto.
+- Confirmar nos **mesmos POSTs existentes** `/cliente/agendar/grupo/confirmar` ou `/marcar-horario-grupo`, enviando o mesmo corpo e **`promocoes_cotacao=<cotacao_token>`**, **`promocoes_aceite="1"`**. Token de grupo vinculado ao operador/titular, nonce da sessão, participantes/seleções e termos atuais de cada atendimento, com validade de 600s. Um token individual não substitui o do grupo.
+- Token ausente/expirado, troca de sessão/seleção ou mudança relevante de catálogo/oferta: **409**, JSON `{codigo: "cotacao_desatualizada", mensagem: "Confira o preço atualizado e confirme novamente.", cotacao: {...nova cotação...}}`. Preservar a seleção local, mostrar os itens/total atualizados e aguardar outro aceite explícito; não reenviar automaticamente.
+- Consulta apenas calcula: não reserva, não grava snapshot e não notifica. Na confirmação, o servidor revalida sob o mutex de Promoções antes dos locks ordenados de profissionais. Cria grupo, reservas, vínculos e snapshots individuais, com **um único commit**. Falha em qualquer participante/snapshot reverte tudo, antes de notificação/WhatsApp.
+- Modalidades preservadas: sequência sem intervalo no mesmo barbeiro (`mesmo_barbeiro`) e seleções independentes/profissionais distintos (`individual`). São expressas pelos próprios participantes, como antes; não há novo campo obrigatório `modo` na criação.
+- Sucesso mantém 201 JSON com `grupo_id`, `itens`, `redirect_url`, ou 303 HTML quando esse for o transporte usado. Erros de conflito/entrada continuam 400 JSON ou retorno HTML existente, sem limpeza automática da seleção no Backend.
+- Cada reserva possui seu `SnapshotPromocoes` vigente. O caixa e histórico existentes consomem esse snapshot e mantêm o valor líquido garantido por atendimento, inclusive após pausa da oferta/alteração do catálogo. A reordenação dos mesmos serviços não altera os termos aceitos.
+- Não há remarcação coletiva implementada. Editar um atendimento usa as rotas individuais atuais: preserva garantia sem alteração elegível; quando o preço muda, 409 e novo aceite antes de gravar nova revisão. O irmão não é modificado.
+
+Testes iniciais já aprovados: 17 da Etapa 2 (72.818s), 36 regressões de pagos/cancelamentos/exclusão/concorrência (60.196s) e 8 anteriores de família (554.368s). Resultados finais dos cenários adicionais de paginação/seleção equivalente e regressões serão acrescidos após conclusão. Esses números não são resultados PostgreSQL.
+
+Nenhuma atualização na porta 8003, banco em uso, migração persistente, WhatsApp real, stage, commit, push ou deploy. Confirmação final da rodada e liberação de reservas pendentes dos testes em andamento.
+
+
+## Backend — fechamento local da Etapa 2 Pós-Auditoria — 05/12/2026
+
+**Estado:** Backend implementado e validado em SQLite descartável; contrato publicado na seção imediatamente anterior. Reservas de arquivos desta tarefa liberadas para revisão. Frontend pode integrar os consumidores existentes e validar em navegador. Não significa liberação para atualizar a imagem da porta 8003. PostgreSQL permanece pendente por indisponibilidade do Docker.
+
+### Entrega e impacto
+
+1. **Seis mutações HTML protegidas:** GETs apenas confirmam; POSTs na mesma URL validam `csrf_token` antes de alterar dados. Preservadas autenticação/perfis, posse do agendamento, recusa de pagos e cliente com pago, guardas de catálogo para reservas futuras, efeitos existentes de notificação/auditoria e redirects 303. APIs REST não alteradas.
+2. **Navegação:** Agenda mantém data/profissional em Voltar, campos ocultos e retorno após POST. Exclusão de clientes com `origem=lista`, `q`, `pagina` mantém a busca e recalcula a página disponível se a última esvaziar. Se a leitura secundária de paginação falhar após a exclusão já confirmada, retorna sucesso à página 1 com a mesma busca; não apresenta falsa falha de exclusão.
+3. **Família:** cotação autenticada por grupo; aceite assinado vinculado à sessão e aos termos de cada participante; 409 e nenhuma gravação parcial quando os termos mudam. Cada atendimento recebe snapshot vigente no mesmo commit da reserva e do grupo. O caixa usa o valor líquido garantido individual; promoção pausada e preço do catálogo alterado não o apagam. Não há migração ou nova tabela necessária para essa garantia: usa os snapshots existentes.
+4. **Atomicidade e remarcação:** falha após a gravação do segundo snapshot reverte grupo, duas reservas, vínculos e snapshots nas duas modalidades. A remarcação individual mantém o irmão; mudança de preço exige novo aceite e nova revisão, mantendo o histórico anterior. Reordenação dos mesmos serviços é canônica e preserva o aceite.
+5. **Compatibilidade:** sem `app.state.promocoes`, família mantém o comportamento legado e não consulta/grava snapshots promocionais. Com Promoções ativo, o Frontend precisa integrar o novo contrato antes da publicação; a confirmação antiga sem token retorna 409. Links antigos das exclusões continuam funcionais, abrindo a confirmação segura; remover a dupla confirmação visual fica com o Frontend.
+
+### Arquivos desta tarefa
+
+Produto:
+
+- `app/core/csrf_exclusoes.py` (novo), `app/templates/confirmar_exclusao.html` (novo).
+- `app/routers/cliente_publico.py`, `app/routers/agenda.py`, `app/routers/cadastros.py`.
+- `app/services/promocao_grupo_service.py` (novo), `app/services/familia_agendamento_service.py`, `app/routers/familia_agendamentos.py`.
+
+Testes:
+
+- Novos `tests/test_pos_auditoria_etapa2.py`, `tests/run_pos_auditoria_etapa2_postgresql.py`, `tests/exclusoes_test_support.py`.
+- Consumidores de mutações atualizados para GET de confirmação seguido de POST real com CSRF em `test_auth_access.py`, `test_agenda_return_context.py`, `test_management_access.py`, `test_promotions_phase3.py`, `test_promotions_8003_preparation.py`, `test_pos_auditoria_etapa1.py` e `test_bloco2_correcoes.py`. As expectativas de posse/pagos/notificações/concorrência continuam verificadas. O helper não tenta excluir se o GET já recusou o acesso/pago; a nova suíte cobre explicitamente POST com pago alterado depois da confirmação.
+
+Documentação: somente acréscimos nesta coordenação. Nenhum template/JavaScript existente do Frontend editado. Nenhum model, migração, dependência, `.env`, configuração sensível ou arquivo de operação da 8003 alterado. Alterações anteriores dos demais agentes preservadas.
+
+### Evidências executadas — resultados SQLite desta entrega
+
+**181 execuções de testes aprovadas nas últimas baterias correspondentes (20 + 43 + 101 + 9 + 8); não é a suíte global do repositório.**
+
+1. Suíte da Etapa 2:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_pos_auditoria_etapa2.py -q
+```
+
+**20 testes em 85.165s — OK.** Cobertura: seis GETs sem INSERT/UPDATE/DELETE e sem notificações; CSRF ausente/inválido/outra sessão; posse/perfis; pago entre confirmação e POST; sucesso das exclusões; catálogo/garantias; cliente com pago; filtros Agenda; lista filtrada e última página; falha secundária de paginação; sequência pelo cliente; horários simultâneos com profissionais distintos pela administração e formulário; pausa da promoção e novo aceite; seleção/sessão alteradas; rollback integral após segundo snapshot nas duas modalidades; valor garantido até pagamento, histórico e baixa de estoque por atendimento; remarcação individual com 409 e irmão preservado; reordenação de serviços; módulo desligado.
+
+2. Autenticação e regressões de cancelamento, exclusão, pagos e concorrência:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_auth_access.py -k AccessTests -k Cancellation -k ClientDeletion -k PaidBookingLock -q
+```
+
+**43 testes em 99.432s — OK.** Inclui dependências de autenticação dos novos GETs/POSTs, notificações e competição com pagamento/criação/edição. Inspeções de SQL PostgreSQL com mocks neste lote não equivalem a execução em PostgreSQL real.
+
+3. Regressões de navegação, gestão, caixa/relatórios, clientes, Etapa 1 e preparação da imagem (tudo descartável, sem usar a instância real):
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -c "import sys, unittest; sys.path.insert(0, 'tests'); unittest.main(module=None, argv=['unittest', 'test_agenda_return_context', 'test_management_access', 'test_promotions_phase3', 'test_customer_list', 'test_pos_auditoria_etapa1', 'test_promotions_8003_preparation', '-q'])"
+```
+
+**101 testes em 150.444s — OK.** As exceções exibidas durante os casos de falha são injetadas com dados fictícios; os casos passaram.
+
+4. Bloco 2, executado isoladamente por usar chave fictícia própria:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_bloco2_correcoes.py -q
+```
+
+**9 testes em 18.117s — OK.**
+
+5. Regressões anteriores da família com módulo promocional desligado:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -p test_familia_agendamentos.py -q
+```
+
+**8 testes em 554.368s — OK.** Inclui lembretes com transporte simulado e estrutura exclusivamente descartável. Este tempo inclui a lentidão da primeira rodada do ambiente.
+
+### Falhas e reexecuções registradas
+
+- Primeira suíte nova: **16 testes em 261.878s — 16 erros de preparação**, por telefone obrigatório ausente no barbeiro fictício. Corrigida a fixture.
+- Reexecução com `-f -q`: **5 testes em 36.378s — 1 erro de dados fictícios**, nascimento obrigatório ausente em cliente criado no caso. Completados os dados obrigatórios.
+- Primeira bateria funcional após essas correções: **17 testes em 72.818s — OK**. Lote inicial de cancelamentos/pagos/exclusões: **36 testes em 60.196s — OK**; posteriormente ampliado/reexecutado no lote final de 43.
+- Após acrescentar paginação/reordenação: **19 testes em 129.864s — 1 falha**. O caso de reordenar serviços também aumentava a duração e criava conflito real com o segundo atendimento no mesmo profissional; o servidor recusou corretamente. Ajustado o cenário para profissionais distintos. Reexecução: **19 em 70.025s — OK**.
+- Primeira tentativa do lote de seis módulos não executou casos: import auxiliar fora da ordem de `__future__` em teste adaptado. Corrigida a posição dos imports, preservando docstrings; compilação dos sete testes adaptados aprovada. Reexecução final do lote: 101 OK, conforme acima.
+- Acrescentada proteção/teste da falha de paginação após exclusão confirmada; nova execução completa da suíte: **20 em 85.165s — OK**, resultado final utilizado no total de 181.
+
+### PostgreSQL — separado do histórico, pendente nesta etapa
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_pos_auditoria_etapa2_postgresql.py
+```
+
+**Nenhum teste PostgreSQL executado.** Tentativa encerrada na inspeção da imagem local por ausência do pipe `dockerDesktopLinuxEngine`/daemon indisponível, antes de criar container ou banco. O runner está preparado para executar os 20 casos em esquema/container tmpfs próprios quando o Docker estiver disponível. Não iniciei/reiniciei o Docker nem serviços compartilhados: a instância em uso pode ter automações reais ativas. Não se atribuem a esta mudança os resultados PostgreSQL históricos dos Blocos/Família/Promoções.
+
+### Conferência final e próximos passos
+
+- Compilação em memória dos 17 arquivos Python modificados/novos, sem importar aplicação nem gerar pyc: aprovada. Template novo compilado em Jinja2 e exercitado pelos testes ASGI; seis pares GET/POST conferidos. `git diff --check`: exit 0. Sem refatorações não solicitadas.
+- Frontend: aplicar o contrato liberado acima nas telas de origem, integrar a cotação/aceite da família e validar navegador desktop/celular com dados fictícios, inclusive 409 mantendo seleção e filtros. O Backend não declara essa validação visual executada.
+- Revisor: revisar os limites de transação/CSRF/permissões/garantias e o contrato de retorno. Arquivos reservados nesta tarefa, inclusive o template novo, agora liberados para revisão coordenada.
+- Backend: executar o runner PostgreSQL após disponibilidade segura do Docker. A suíte global não foi executada nesta rodada; usar os resultados específicos acima.
+- Toda a entrega permanece local. Porta 8003, seu banco, Evolution e automações preservados; nenhum WhatsApp real, migração persistente, stage, commit, push ou deploy.
+
+
+## Revisor - chat separado | Verificação do Backend da Etapa 2 Pós-Auditoria | 05/12/2026
+
+**Backend aprovado no recorte SQLite.** Conferidos os seis pares GET/POST, confirmação somente leitura, CSRF vinculado à sessão e retorno conforme o contrato. Em Família, a cotação do grupo é vinculada à sessão e à seleção em app/services/promocao_grupo_service.py; o snapshot individual é gravado antes do commit do conjunto em app/services/familia_agendamento_service.py:417 e :440. A exceção desfaz o grupo e seus snapshots.
+
+**Testes desta revisão.** Quatro testes dirigidos passaram em SQLite descartável em 23,772 s: seis GETs sem mutação, seis POSTs sem CSRF válido recusados, rollback após falha no segundo snapshot nas duas modalidades e garantia preservada até o pagamento após pausa. Git diff --check passou. Os 20 testes da etapa e as demais regressões são registros do Backend. PostgreSQL ainda pendente por indisponibilidade do Docker no registro da entrega. Não foram iniciados serviços ou executado navegador nesta revisão.
+
+**Integração pendente.** Último registro do Frontend é de preparação; não localizei ponte de cotação/aceite da família nos templates/JS. Com Promoções ativas, formulário antigo sem token não conclui a criação promocional. Links legados das exclusões abrem a nova confirmação segura; retirar confirmações duplicadas e preservar o retorno das listas e Agenda é trabalho do Frontend. Esta etapa ainda não está pronta para a porta 8003. Registro apenas por acréscimo.
+
+
+## Backend — verificação de disponibilidade para PostgreSQL da Etapa 2 — 05/12/2026
+
+Pedido do usuário: executar `tests/run_pos_auditoria_etapa2_postgresql.py` quando o Docker estiver disponível em condições seguras, somente com PostgreSQL descartável e WhatsApp simulado, sem alterar a porta 8003.
+
+AGENTS.md, branch `preparacao/ambiente-seguro`, status do Git, parecer do Revisor e runner/infra de isolamento conferidos em leitura. Verificações realizadas:
+
+```powershell
+docker --context desktop-linux version --format '{{.Server.Version}}'
+docker --context desktop-linux context inspect desktop-linux --format '{{.Endpoints.docker.Host}}'
+```
+
+**Resultado:** contexto aponta para o endpoint local esperado `npipe:////./pipe/dockerDesktopLinuxEngine`, porém o daemon está indisponível: pipe não encontrado. Nenhuma versão de servidor Docker retornada. Assim, a condição de disponibilidade não foi atendida e o runner não foi iniciado nesta rodada.
+
+**PostgreSQL nesta rodada: 0 testes executados; sem duração de suíte, falhas de casos ou reexecuções.** Nenhum container/banco criado. Os 20 casos permanecem preparados no runner; repetir o comando abaixo após o Docker ficar disponível e o isolamento local ser confirmado:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_pos_auditoria_etapa2_postgresql.py
+```
+
+O runner usa imagem já existente (sem pull), container com identificação exclusiva e tmpfs, porta aleatória apenas em loopback, esquema próprio por caso, transporte WhatsApp simulado e bloqueio de HTTP externo. Limpeza limitada ao próprio container identificado. Não utiliza o volume/banco da 8003.
+
+Resultados SQLite anteriores e PostgreSQL históricos preservados separadamente; nenhum deles é declarado reexecutado. Nesta rodada só foi acrescentado este registro: nenhum código, configuração, banco em uso, serviço Docker, porta 8003, Evolution ou automação alterado; sem início/reinício do Docker, WhatsApp real, migração persistente, stage, commit, push ou deploy.
+
+## Frontend — integração e validação da Etapa 2 Pós-Auditoria — 05/12/2026
+
+**Família.** Integrei as consultas de cotação em `/cliente/agendar/grupo/cotacao` e `/marcar-horario-grupo/cotacao` nos templates `cliente/agendar.html` e `marcar_horario.html`, com a parcial `cliente/resumo_cotacao_familia.html` e `app/static/js/familia_agendamentos.js`. O primeiro clique mostra os preços líquidos do servidor por atendimento e o total garantido ao confirmar. O clique seguinte envia o token e `promocoes_aceite="1"` às rotas de criação existentes. Mudanças na seleção invalidam a cotação, inclusive quando a resposta chega atrasada. Em 409, a seleção atual é mantida e o resumo atualizado recebe foco. O operador ou cliente precisa confirmar novamente.
+
+**Cancelamento e exclusões.** Retirei a confirmação duplicada em Meus agendamentos, cartões e tabela da Agenda, clientes recentes, lista completa de clientes, Serviços, Produtos e Barbeiros. Os oito pontos de entrada continuam abrindo a confirmação do Backend. O formulário daquela página mantém o POST com CSRF. Na lista completa, o link envia `origem=lista`, `q` e `pagina`; na Agenda, os dois layouts continuam levando `retorno_data` e `retorno_barbeiro`.
+
+**Evidências de navegador.** Rodada final aprovada em 54,356 s no Chromium com larguras de 375 e 1.440 px. Usei as rotas reais FastAPI, SQLite descartável em memória, sessão e cadastros fictícios, CSS Tailwind compilado localmente e WhatsApp simulado. Servidor em porta aleatória de loopback, com a inicialização da aplicação desativada e rede externa bloqueada.
+
+- Área pública e criação administrativa aprovadas nas duas modalidades, com dois atendimentos no mesmo profissional em sequência e dois em profissionais distintos no mesmo horário. Conferi as reservas e os dois snapshots após a criação.
+- Cotação de R$ 40,00 por atendimento e R$ 80,00 no total antes de gravar. Ao pausar a oferta fictícia, a sequência pública a 375 px e o modo individual administrativo a 1.440 px retornaram 409. O navegador mostrou R$ 80,00 por atendimento e R$ 160,00 no total, com o dependente ainda selecionado. As contagens de grupo, atendimentos, vínculos e snapshots ficaram iguais até o novo clique, que retornou 201. Os snapshots de cada atendimento registraram o preço aceito.
+- Atraso controlado da resposta de cotação na sequência administrativa. Troquei o horário durante a consulta e a resposta anterior foi descartada. Com Promoções desligadas, o fluxo público e o administrativo criaram o grupo com um POST 201 direto, sem consulta ou snapshot.
+- Oito pontos de entrada dos seis fluxos passaram. Em cada painel de confirmação, conferi método POST, presença do token, retorno pelo botão Voltar sem envio e um único POST 303 ao confirmar. Agenda em cartões a 375 px e em tabela a 1.440 px preservou data e profissional nos dois retornos. Na lista completa, a busca fictícia `Filtro & (A)` e a página 2 chegaram à confirmação. Voltar preservou a página 2 e excluir seu último resultado retornou à página 1 com a mesma busca.
+- O foco chegou ao título do resumo e a área de preço coube nas larguras testadas. `node --check` e `git diff --check` passaram. As tentativas intermediárias ajustaram somente a fixture para selecionar o serviço elegível à promoção e desligar cotação e caixa juntos durante o cenário legado.
+
+**Limites.** A validação desta entrega foi em Chromium, com larguras emuladas e SQLite. PostgreSQL, aparelhos físicos, leitores de tela e outros navegadores ficam fora desta rodada. O Frontend editou somente templates, JavaScript e este registro. Porta 8003 e banco em uso ficaram intactos. Nenhum envio real, stage, commit, push ou deploy.
+
+
+## Backend — PostgreSQL descartável da Etapa 2 executado — 05/12/2026
+
+Após o usuário informar que o Docker estava disponível, confirmei o engine local (`desktop-linux`, Docker Server 29.3.1). Branch `preparacao/ambiente-seguro`, registros recentes e runner de isolamento conferidos. Nenhum serviço foi iniciado/reiniciado por esta operação.
+
+### Resultado PostgreSQL desta rodada — separado do SQLite
+
+Comando executado:
+
+```powershell
+.\.venv\compat311\Scripts\python.exe -X utf8 -B tests/run_pos_auditoria_etapa2_postgresql.py
+```
+
+**20 testes em 119.608s — OK; exit 0; zero falhas e zero erros. Uma execução completa, sem reexecuções nesta rodada.** Python 3.11.15 e PostgreSQL 15.18, imagem local já disponível, sem pull. A indisponibilidade registrada nas tentativas anteriores foi superada; não foi necessário modificar código ou testes.
+
+Isolamento aplicado pelo runner: container novo com identificação exclusiva e tmpfs, porta aleatória publicada somente em `127.0.0.1`, esquema próprio por caso, variáveis fictícias somente no processo de teste, WhatsApp simulado e HTTP externo bloqueado. Ao término, o runner confirmou **“Container e dados descartáveis removidos.”** Não utilizou banco, volume ou credenciais da instância 8003.
+
+Cenários aprovados:
+
+- Seis GETs de confirmação sem escrita/notificação e seis POSTs com recusa de CSRF ausente, inválido ou de outra sessão.
+- Posse e permissões; proteção de agendamento pago inclusive entre GET e POST; recusa da exclusão de cliente com pagamento; guardas do catálogo para reservas futuras/garantias.
+- Sucesso das exclusões e preservação dos filtros da Agenda; busca/paginação da lista de clientes, retorno da última página e falha secundária de paginação após exclusão confirmada.
+- Família em sequência e em profissionais distintos, com cotação/aceite e snapshots individuais na reserva; módulo desligado; token de outra sessão/seleção modificada; reordenação equivalente de serviços.
+- Mudança de oferta exige novo aceite, sem grupo parcial; falha após o segundo snapshot reverte o conjunto nas duas modalidades.
+- Garantia individual preservada após pausa da oferta/alteração do catálogo, pagamento com histórico e baixa de estoque; remarcação de um atendimento exige novo aceite sem alterar o irmão.
+
+O aviso de falha de paginação exibido durante um caso foi provocado pelo teste e o caso passou; não houve falha de infraestrutura ou de teste nesta execução. A suíte não adiciona cenários extras de concorrência real além dos 20 casos compartilhados com SQLite; resultados de outras suítes de concorrência permanecem históricos e separados.
+
+### Relação com os registros anteriores e próximo passo
+
+- Os **20 SQLite em 85.165s** e as demais regressões SQLite anteriores **não foram reexecutados nem sobrescritos**. Estes **20 PostgreSQL em 119.608s** são uma evidência nova e separada, não uma atualização daqueles tempos/contagens.
+- Pendência de execução deste runner resolvida. O registro recente do Frontend informa validação própria em Chromium/SQLite; isso não foi reexecutado pelo Backend nesta rodada. Revisor pode conferir as duas entregas e a nova evidência PostgreSQL para o parecer conjunto.
+- Nesta rodada, somente este acréscimo documental foi realizado. Nenhuma alteração de código, template, JavaScript, migração, configuração ou arquivo sensível. Porta 8003, banco em uso, Evolution e automações preservados; sem WhatsApp real nos testes, migração persistente, stage, commit, push ou deploy. Esta execução não autoriza publicação ou atualização da instância em uso.
+
+
+## Revisor - chat separado | Fechamento da Etapa 2 Pós-Auditoria | 05/12/2026
+
+**Etapa 2 aprovada no escopo validado.** Conferi os oito pontos de entrada dos seis cancelamentos/exclusões: os links abrem a confirmação e o formulário envia POST com CSRF da sessão, preservando filtros e retorno. Na família, `app/static/js/familia_agendamentos.js:133` separa cotação e gravação; token e aceite seguem no POST final. A mudança de seleção invalida a cotação anterior e o 409 reapresenta os valores sem repetir o POST. Os preços individuais e o total vêm do servidor; a transação salva o grupo e os snapshots juntos. O modo sem Promoções preserva a confirmação direta.
+
+**Evidências.** Backend registrou 20 testes PostgreSQL descartáveis aprovados em 119,608 s, além dos 20 SQLite e das regressões da entrega anterior. Frontend registrou Chromium a 375 e 1.440 px com rotas reais em fixture, nas duas modalidades de família, inclusive 409, retorno e modo desligado, e nos oito pontos de entrada de cancelamento/exclusão. Nesta rodada fiz revisão estática, `node --check app/static/js/familia_agendamentos.js` e `git diff --check`, ambos aprovados. Os quatro testes SQLite independentes constam do parecer anterior. PostgreSQL e navegador não foram repetidos pelo Revisor nesta rodada. Nenhum novo bloqueio identificado no escopo.
+
+A atualização da imagem da porta 8003, incluindo Etapas 1 e 2, fica para autorização operacional própria. Nenhuma alteração de código ou ambiente em uso, envio real, migração persistente, stage, commit, push ou deploy. Registro somente por acréscimo.
+
+
+## Backend — reserva operacional: atualização autorizada das Etapas 1 e 2 na 8003 — 05/12/2026
+
+Pareceres aprovados e autorização operacional do usuário conferidos. Branch `preparacao/ambiente-seguro` verificada; alterações de todos os agentes preservadas. Esta operação reserva apenas acréscimos na coordenação e artefatos privados de backup/build/validação, sem editar código, `.env`, Compose aprovado ou migrações. Será construída/validada a candidata, gerado backup consistente com restauração isolada verificada e recriado somente `app` com o override em uso (`compose.alerta-diario-8003.disparo-real.yaml`). PostgreSQL/Evolution/volumes/configurações serão preservados. A imagem atual foi identificada e recebeu tag exclusiva de rollback; detalhes completos ficarão no fechamento. Nenhuma autorização de migração persistente ou envio de teste por WhatsApp.
+
+
+## Backend — Etapas 1 e 2 Pós-Auditoria atualizadas na porta 8003 — 05/12/2026
+
+**Estado: NO AR, aplicação saudável.** Atualização operacional explicitamente autorizada pelo usuário após os pareceres de aprovação de Backend/Frontend/Revisor. Branch `preparacao/ambiente-seguro`; nenhum stage/commit/push/deploy externo. Reserva operacional encerrada.
+
+### Imagem candidata e imagem em execução
+
+- Candidata construída de contexto sanitizado com **164 arquivos** do checkout, incluindo CSRF/POSTs, cotação/snapshot do grupo, parcial de preços e JavaScript integrado pelo Frontend. Sem `.env`, banco, backup, logs ou credenciais de fallback no contexto. Manifesto de fontes conferido antes e depois da operação; nenhuma divergência.
+- Tag imutável desta operação: `barbearia-alerta-diario-8003:pos-auditoria-etapas12-20261205-4658cf97`.
+- **Imagem em execução:** `sha256:50ad49b97f736c21b821fc2502fbb17db4bada8d551c14d3c3ae8174669ecc1d`; tag operacional `barbearia-alerta-diario-8003:candidata` aponta para essa imagem.
+- Novo container da aplicação: `59b9acdf9d7febd8e3afe4b57a65b9d7847fd68861587c6c55aeb44f2f6d8c09`.
+- Contexto selecionado: `C:\Users\Thiago Silva\AppData\Local\BarbeariaPreparacao\promocoes-8003\8d2e322c97fc42ee8b73ef58452eefbe`. Mantido para rastreabilidade e uso do Compose/rollback, sem backups ou configurações sensíveis.
+- Dependências conferidas em container sem rede: FastAPI 0.135.1, Starlette 0.52.1, SQLAlchemy 2.0.48, asyncpg 0.31.0, Pillow 11.2.1, itsdangerous 2.2.0 e cryptography 46.0.5. Nenhuma dependência instalada/atualizada nesta operação.
+
+### Backup atualizado e restauração isolada verificada
+
+- Backup privado: `C:\Users\Thiago Silva\AppData\Local\BarbeariaBackups\promocoes-8003\20261205T130140Z-f97195a0\banco-8003.dump`.
+- SHA-256: `741d13cde42c0f8f8f29c33ba2688db977713e47e581091403658b8124b22495`; tamanho: **84946 bytes**; **29 tabelas**.
+- Backup consistente, somente leitura, com snapshot PostgreSQL exportado; manifesto `manifesto.json` no mesmo diretório. ACL restrita ao usuário e SYSTEM. Arquivo fora do repositório e do contexto Docker.
+- **Restauração aprovada:** `pg_restore --exit-on-error --single-transaction --no-owner --no-acl` em PostgreSQL temporário, usando a mesma imagem do PostgreSQL existente, sem volumes da instância em uso.
+- Contagens e hashes SHA-256 de **todas as 29 tabelas** restauradas coincidiram com o mesmo snapshot do backup. Tabelas preservadas; **nenhuma migração aplicada**. Manifesto atualizado com `restore_verified=true`.
+- Candidata iniciou nessa cópia restaurada com banco somente leitura, rede Docker interna, credenciais fictícias e robôs/disparo real desativados **somente na validação isolada**. `/health` e `/health/ready` retornaram 200; JS de família/notificações e CSS conferidos por hash. Integridade da cópia reavaliada após a validação, sem alteração dos registros.
+- Containers temporários e rede interna da validação removidos. Build: 5.546s; backup: 1.219s; restauração/validação isolada: 16.921s. Esses tempos são operacionais, separados das suítes SQLite/PostgreSQL já registradas.
+
+### Recriação e preservação da configuração
+
+Foi usado o Compose existente `local_data/uso-real/compose.yaml` com o **override aprovado e já em uso** `compose.alerta-diario-8003.disparo-real.yaml`. Antes de recriar, comparei em memória todas as variáveis efetivas do Compose/candidata com o ambiente do container atual; igualdade confirmada, sem exibir valores sensíveis. Comando de operação, mounts, porta, redes, política de reinício, rotação de logs e healthcheck preservados. Nenhum Compose ou `.env` editado.
+
+Comando aplicado, com `PROMOCOES_CONTEXTO_CANDIDATO` definido apenas no processo para o contexto privado validado:
+
+```powershell
+docker --context desktop-linux compose --project-name barbearia-uso-real --file local_data/uso-real/compose.yaml --file compose.alerta-diario-8003.disparo-real.yaml up --detach --no-deps --no-build --pull never --force-recreate app
+```
+
+**Somente `app` foi recriado.** Pós-conferência:
+
+- PostgreSQL: container `e6455df5ba11c1da4c21c226bf2a31455eb3d850a98258c8e949174115f66731` — mesmo ID e instante de início anteriores, **healthy**; volume `barbearia-uso-real_pg_data` preservado.
+- Evolution: container `be5e6fd9e30402f94c3085c322d56004501f765d6c970eb6d9dbff35f17b31e5` — mesmo ID e instante de início anteriores, **healthy**; volumes de instâncias/store preservados.
+- Aplicação: apenas volume de logs existente `barbearia-uso-real_app_logs`; nenhum bind de código. Porta **8003** mantida.
+- Flags existentes preservadas: ATIVAR=1, AUTOMACOES=1, FAMILIA=1, ALERTA_DIARIO=1, ALERTA_DIARIO_DISPARO_REAL=1, REPESCAGEM_10H=1, AVISOS_V2=0, CONTINGENCIA=0. As automações usuais continuam na configuração previamente autorizada; nenhuma campanha/envio de teste foi criado.
+- Esquema em uso conferido em consulta somente leitura: mesmas **29 tabelas** do backup, sem aplicação de migração ou restauração no banco em uso.
+
+### Conferência operacional publicada
+
+- `http://127.0.0.1:8003/health` → **200**, `status=healthy`.
+- `http://127.0.0.1:8003/health/ready` → **200**, `status=ready`; healthcheck do container **healthy**.
+- `/static/js/familia_agendamentos.js`, `/static/js/notificacoes.js`, `/static/css/ofertas_cliente.css` → **200**, bytes/hashes iguais aos da candidata isolada.
+- `/openapi.json` confirmou os seis pares GET/POST de cancelamento/exclusão e as duas consultas POST de cotação familiar, `/cliente/agendar/grupo/cotacao` e `/marcar-horario-grupo/cotacao`.
+- Conferência restrita a saúde, recursos estáticos, metadados de rotas e esquema. Não abriu a Agenda, não fez login de teste, não criou/remarcou/cancelou reservas e não acionou WhatsApp de teste.
+- Os testes de negócio já aprovados em SQLite/PostgreSQL descartáveis e Chromium permanecem os registros anteriores; não foram repetidos com dados em uso. `git diff --check` aprovado; nenhuma edição de código nesta operação.
+
+### Rollback de imagem disponível
+
+Imagem anterior preservada: `sha256:5153455c6a48f969b41537336bc8906c937c7bce89b708eff5a49443f4e87bf6`.
+
+Tag exclusiva de retorno: **`barbearia-alerta-diario-8003:antes-pos-auditoria-etapas12-20261205-42361550`**. Existência e hash verificados antes e depois da atualização. Rollback automático estava preparado para falha da recriação/saúde; **não foi necessário**.
+
+Procedimento de contingência, a partir da raiz do clone, para recriar somente a aplicação com a imagem anterior:
+
+```powershell
+$env:PROMOCOES_CONTEXTO_CANDIDATO = 'C:\Users\Thiago Silva\AppData\Local\BarbeariaPreparacao\promocoes-8003\8d2e322c97fc42ee8b73ef58452eefbe'
+docker --context desktop-linux image tag barbearia-alerta-diario-8003:antes-pos-auditoria-etapas12-20261205-42361550 barbearia-alerta-diario-8003:candidata
+docker --context desktop-linux compose --project-name barbearia-uso-real --file local_data/uso-real/compose.yaml --file compose.alerta-diario-8003.disparo-real.yaml up --detach --no-deps --no-build --pull never --force-recreate app
+```
+
+Esse retorno troca a imagem e **mantém o banco atual**, inclusive snapshots e registros produzidos após a atualização. Não restaurar automaticamente o dump sobre o banco em uso, pois isso perderia alterações posteriores. A imagem anterior volta também ao comportamento anterior às Etapas 1/2; usar somente como contingência. Uma restauração real do banco exigiria decisão operacional específica.
+
+Estado técnico e logs de operação sem exposição de variáveis/credenciais: `C:\Users\Thiago Silva\AppData\Local\BarbeariaPreparacao\operacoes\pos-auditoria-etapas12-20261205-2e712d951c`. Backup e artefatos privados mantidos. Nenhum push ao GitHub, alteração no Fly.io, migração persistente ou envio de teste por WhatsApp.
+
+
+## Revisor Técnico — Conferência pós-atualização na porta 8003 — 06/12/2026
+
+**Parecer: atualização operacional confirmada para as Etapas 1 e 2 Pós-Auditoria.** Nenhum problema comprovado nas verificações abaixo. Branch verificada: `preparacao/ambiente-seguro`, com alterações locais pendentes.
+
+- **Verificações executadas na instância:** `/health` e `/health/ready` responderam HTTP 200 com `healthy` e `ready`. O Docker mostrou aplicação, PostgreSQL e Evolution saudáveis. A imagem efetivamente usada pelo app coincide com o SHA-256 registrado pelo Backend na seção anterior. Os IDs dos serviços coincidem com o registro operacional e os volumes de banco e Evolution estão montados.
+- **Contrato e arquivos publicados:** `/openapi.json` mostrou os seis pares GET/POST de cancelamento e remoção nas rotas previstas na Etapa 2, além dos dois POSTs de cotação familiar. Os arquivos estáticos `familia_agendamentos.js`, `notificacoes.js` e `ofertas_cliente.css` responderam HTTP 200 e seus SHA-256 coincidiram com os dos arquivos locais. A consulta ao OpenAPI verifica a publicação das rotas. O comportamento de CSRF e do snapshot está coberto pelos testes isolados do parecer local anterior.
+- **Revisão documental:** a evidência de integridade e restauração das 29 tabelas em PostgreSQL descartável é do Backend. A restauração e as suítes de negócio não foram repetidas nesta conferência operacional. `git diff --check` passou.
+- **Encaminhamento:** as Etapas 1 e 2 podem ser usadas na demonstração local. Eventual publicação no GitHub segue como decisão separada. A conferência usou metadados do Docker e requisições de leitura a saúde, OpenAPI e arquivos estáticos, sem operações de negócio ou envios de teste.
+
+
+## Revisor Técnico — Checkpoint publicado no GitHub — 06/12/2026
+
+Publicado e confirmado no remoto `origin`, branch `preparacao/ambiente-seguro`, commit `b3d8d69486614d3641a2a3e482daefadd40d8320`. A seleção abrangeu 178 arquivos de código, templates, recursos visuais com licenças, testes, migrações, configurações e documentação técnica. As alterações desta coordenação, as notas locais de operação e os arquivos privados ficaram fora do commit. O pacote inclui os componentes opcionais de Avisos V2, já presentes nas fontes da imagem, com essa opção desligada no Compose em uso.
+
+Antes do commit, os hashes dos 164 arquivos do checkout registrados no manifesto da imagem em execução coincidiram. Foram executados 25 testes de regressão das Etapas 1 e 2 em SQLite descartável. Após a troca de uma entrada de senha por um valor fictício, o teste de autenticação afetado também passou em nova execução. A revisão do índice incluiu `git diff --cached --check`, conferência dos caminhos e busca por padrões de segredos. A operação no GitHub não envolveu deploy, migrações ou comandos na instância da porta 8003.
+
+
+## Proposta / Plano — Redesign Tema Escuro e Novo Fluxo da Área do Cliente (50+ Cortes com Fotos) — 06/12/2026
+
+- **Estado:** **PLANEJAMENTO REGISTRADO** (nenhum código de aplicação, template ou banco alterado nesta etapa; protótipo visual validado com o usuário fora do repositório).
+- **Objetivo:** modernizar toda a área pública do cliente para **tema escuro fixo** (preto/grafite com detalhes em dourado/âmbar e verde de confirmação) e transformar `/cliente/agendar` em um fluxo rápido em 4 passos preparado para **~50 opções de serviços/cortes com fotos**, mantendo 100% dos contratos de negócio atuais (horários, promoções com snapshot/409, modo Família com cotação/aceite, CSRF nas exclusões/cancelamentos).
+
+### 1. Escopo Backend (a reservar quando autorizado)
+- **Catálogo de Serviços (`app/models/servico.py`, `app/routers/cadastros.py` e migração explícita se houver nova coluna):**
+  - Adicionar suporte opcional a `categoria` (ex.: `Cortes`, `Barba`, `Combos`, `Outros`) e `imagem_url` / upload controlado de foto para cada serviço, gerenciável pelo painel `/servicos` (com fallback visual elegante quando o serviço não tiver foto).
+- **Atalho "Repetir último corte" (`app/routers/cliente_publico.py`):**
+  - Consultar o último agendamento do cliente autenticado (serviços + último barbeiro ativo) e expor no contexto de `GET /cliente/agendar` para pré-seleção em 1 toque.
+- **Preservação de contratos:**
+  - Manter rotas, métodos HTTP, nomes de campos (`data`, `barbeiro`, `servico`, `hora`), validações de duração/conflito, `POST /cliente/agendar/confirmar`, `POST /cliente/agendar/grupo/cotacao`, `POST /cliente/agendar/grupo/confirmar` (com `promocoes_cotacao` e `promocoes_aceite`) e `GET/POST /cliente/cancelar/{id}` com `csrf_token`.
+
+### 2. Escopo Frontend (a reservar quando autorizado)
+- **Base e telas da área pública do cliente (painel administrativo permanece intacto):**
+  - `app/templates/cliente/base_cliente.html`: cabeçalho, menu mobile, fundo escuro (`zinc-950`/`zinc-900`), acentos dourados (`amber-500`) e barra de resumo fixa.
+  - `app/templates/cliente/acesso.html`: abas *"Já sou cliente"* e *"Primeiro acesso"* no novo tema escuro.
+  - `app/templates/cliente/agendar.html`: fluxo em 4 passos no mesmo formulário:
+    1. **Escolha do Corte (50+ opções):** atalho *"Repetir meu último corte"*, busca instantânea por nome, abas de categoria (`Todos`, `Cortes`, `Barba`, `Combos`, `Promo`), grade em 2 colunas com foto, duração, preço e selo `PROMO`.
+    2. **Profissional e Data:** cards de barbeiros (com opção *"Qualquer disponível"* se habilitada) e pílulas rápidas de data (`Hoje`, `Amanhã`, próximas datas + seletor de calendário).
+    3. **Horário em 1 Toque:** grade de horários disponíveis via `/cliente/agendar` (preservando atualização dinâmica atual) + alternância para modo **Família** (`exibir_familia`, cotação e tratamento de `409`).
+    4. **Revisão e Confirmação:** resumo final com total (e desconto promocional garantido) + botão de confirmação.
+  - `app/templates/cliente/meus_agendamentos.html` e `app/templates/cliente/editar_agendamento.html`: alinhados ao tema escuro, preservando links GET de confirmação com CSRF no cancelamento e regras de disponibilidade na edição.
+
+### 3. Validação prevista antes de publicar na porta `8003`
+- Testes automatizados em SQLite descartável + PostgreSQL 15.18 descartável (incluindo migração das colunas de foto/categoria se aplicável).
+- Testes em navegador (Chromium `375px` e `1440px`) cobrindo: login/cadastro, busca e filtro entre 50 serviços, *"Repetir último"*, seleção múltipla, modo Família com cotação/`409`, edição e cancelamento com CSRF.
+- Parecer do Revisor Independente antes de qualquer build/atualização na instância `barbearia-uso-real` (porta `8003`).
+
+
+
+## Revisor Técnico — Parecer sobre o redesign da Área do Cliente — 06/12/2026
+
+**Parecer de desenho:** iniciar pela apresentação e pelo fluxo em quatro passos, após autorização, usando os endpoints atuais e um catálogo descartável de 50+ serviços. Ajustar os contratos abaixo antes de implementar as respectivas telas. Foto/categoria persistidas e histórico para repetição podem entrar depois, com escopo próprio. Revisão estática do checkout na branch `preparacao/ambiente-seguro`. Nenhum teste de execução nesta etapa.
+
+- **Alta — Cadastro novo.** `app/templates/cliente/acesso.html:34` e `app/routers/cliente_publico.py:44` usam quatro dígitos no login. `app/templates/cliente/cadastro.html:53` exige data completa para o POST de cadastro em `app/routers/cliente_publico.py:84`. A aba proposta com apenas ano rejeitaria cadastros ou exigiria mudar o dado persistido. Usar ano no login e data completa no primeiro acesso, preservar a tela de continuação para telefone ainda não cadastrado e validar preenchimento, erros e duplicidade.
+- **Alta — Preço e disponibilidade na revisão final.** `app/templates/cliente/agendar.html:307` carrega horários com o contrato existente. A oferta individual vem de `app/routers/promocoes_consulta.py:52`; `app/static/js/promocoes_cliente.js:30` distingue estimativa de cotação vinculada à seleção, e `app/static/js/familia_agendamentos.js:133` trata token e reconfirmação do grupo. A soma da vitrine pode divergir do valor válido para a data, hora, profissional e participantes. Rotular a soma inicial como estimativa. Exibir o valor cotado no passo final, invalidar horário/cotação quando houver mudança relevante, impedir que uma resposta antiga substitua a seleção atual e, em 409, manter entradas e pedir nova confirmação quando o preço mudou. Preservar o preço já garantido ao remarcar conforme o contrato existente. Fotos/categorias não devem redefinir as regras de combo ou desconto.
+- **Média — Repetição, data e profissional.** `app/routers/cliente_publico.py:178` não fornece histórico pronto para repetição e calcula o dia em fuso da barbearia. `app/models/agendamento.py:22` tem data, hora e flags de pagamento/confirmação e `app/models/barbeiro.py:6` não tem campo ativo. Definir atendimento elegível como atendimento próprio concluído segundo regra de negócio acordada (proposta inicial: passado e pago). Pré-selecionar apenas serviços ainda disponíveis e profissional ainda selecionável. Em ausência de histórico, ocultar o atalho. Se o profissional ou parte do corte estiver indisponível, abrir a etapa correspondente mostrando o que precisa ser escolhido. Só pular para horários quando houver data válida no fuso da barbearia e profissional definido. A opção “Qualquer disponível” fica para contrato separado: o GET tolera barbeiro vazio, mas o formulário atual o exige e o POST espera um ID concreto (`app/templates/cliente/agendar.html:36`, `app/routers/cliente_publico.py:221` e `:260`).
+- **Média — Catálogo e gestão de fotos.** `app/models/servico.py:15` ainda não tem categoria nem imagem e `app/routers/cadastros.py:227` e `:259` já atendem o cadastro administrativo. Permitir sua alteração mínima apenas se a gestão pelo painel for aprovada. Propor categoria opcional com fallback “Outros” e foto ausente com placeholder. Começar por mídia própria ou origem permitida. Se houver upload, definir formato raster, limites, validação no servidor, autorização, armazenamento persistente e substituição. Para novas colunas, testar migração aditiva e compatibilidade com registros antigos nos dois bancos descartáveis. “Promo” deve ser derivado da elegibilidade que o backend conhece, com regra explícita antes de haver data/hora; “Combos” precisa distinguir categoria de serviço de combinação promocional.
+- **Média — Tema e preço histórico.** `app/core/csrf_exclusoes.py:29` usa confirmação compartilhada entre cliente e administração. Restringir o tema ao contexto cliente e incluir no teste cadastro de continuação, edição, confirmação de cancelamento, estados vazios e rotas opcionais montadas. A lista em `app/routers/cliente_publico.py:346` e `app/templates/cliente/meus_agendamentos.html:44` ainda não apresenta valor histórico. Se o cartão mostrar valor, acordar antes a fonte de valor reservado/pago e a exibição para registros legados; não recalcular o histórico com o preço atual do catálogo.
+
+**Critérios de aceite para o revisor:** em Chromium a 375 px e 1440 px, verificar navegação por teclado, foco ao trocar etapa, fotos lentas/ausentes e barra fixa sem cobrir ações. Cobrir busca sem acentos, seleção preservada ao buscar/filtrar/voltar, mudanças rápidas de data/profissional, envio único, sessão expirada, ambos os modos Família, 409 e cancelamento com CSRF. Validar o redesign em fixture isolada e, quando houver mudança de backend, testar também os contratos e a migração nos bancos descartáveis. A publicação em GitHub e a atualização da porta 8003 dependem de autorização posterior.
+
+
+
+## Backend — reserva: Fase 1 do redesign da Área do Cliente — 06/12/2026
+
+AGENTS.md, plano/parecer de 06/12 e checkout atual conferidos na branch `preparacao/ambiente-seguro` (checkpoint local já inclui as Etapas 1/2). Reservo somente `docs/CONTRATO_AREA_CLIENTE_REDESIGN_FASE1.md`, `tests/cliente_redesign_fixture.py`, `tests/test_cliente_redesign_fase1.py` e acréscimos nesta coordenação. Nenhuma reserva sobre templates/JS do Frontend nem alteração em código de aplicação.
+
+Escopo: conferir os contratos reais de login/cadastro, horários, preços/aceite, família, edição/cancelamento; propor categoria/foto e repetição/histórico para autorização posterior; preparar dados fictícios de 56 serviços em ambiente temporário para integração. Ano no login (`data_nascimento` com 4 dígitos), data completa no cadastro; propostas futuras não serão apresentadas como campos/consultas já disponíveis. Banco real, porta 8003, Evolution, migrações persistentes e publicação fora do escopo.
+
+
+## Entrega — Fase 2 do Redesign da Área do Cliente (Categoria/Foto em Serviços + Repetir Último Corte) — 06/12/2026
+
+- **Estado:** **CONCLUÍDO NO CHECKOUT LOCAL** (zero alteração em banco real, `.env` ou porta `8003`).
+- **Arquivos alterados/criados:**
+  - `app/models/servico.py`: adicionadas colunas opcionais `categoria` (`String(50)`) e `imagem_url` (`String(500)`).
+  - `migrar_servicos_midia.py` (novo): script de migração aditiva explícita para PostgreSQL e SQLite (não executado no banco real).
+  - `app/routers/cadastros.py` (`POST /servicos`): suporte a `categoria` e `imagem_url` opcionais com validação estrita (`/static/...`, `http://`, `https://`, rejeitando `javascript:`/`data:`).
+  - `app/templates/administrador/servicos.html`: adicionados campos opcionais de categoria (`Cortes`, `Barba`, `Combos`, `Outros`) e URL da foto do corte.
+  - `app/routers/cliente_publico.py` (`GET /cliente/agendar`): consulta do último atendimento pago/passado do cliente com serviços e barbeiro ainda disponíveis, expondo `ultimo_corte` no contexto.
+  - `app/templates/cliente/agendar.html`: botão **"Repetir último"** quando `ultimo_corte` existe, exibição da miniatura da foto (com fallback `fa-cut`) e atributos `data-categoria`/`data-nome` nos cards.
+  - `tests/test_servicos_midia_repetir_ultimo.py` (novo, 3 testes).
+- **Verificações executadas (SQLite descartável em memória):**
+  - `tests/test_servicos_midia_repetir_ultimo.py` → **3/3 OK** (`2.748s`).
+  - `tests/test_frontend_integration.py` → **8/8 OK** (`19.974s`).
+  - `tests/test_customer_edit_availability.py` → **27/27 OK** (`58.155s`).
+  - `node --check app/static/js/agendar_cliente.js` e `git diff --check` → **OK**.
+- **Observação para publicação na porta `8003`:** quando o usuário autorizar subir para `8003`, será necessário aplicar a migração aditiva `migrar_servicos_midia.py` (ou `ALTER TABLE servicos ADD COLUMN ...`) antes de iniciar a nova imagem.
+
+
+
+## Entrega — Paginação em `GET /cliente/meus-agendamentos` — 07/12/2026
+
+- **Estado:** **CONCLUÍDO NO CHECKOUT LOCAL** (sem alteração em templates HTML, Docker ou banco real).
+- **Arquivos alterados/criados:**
+  - `app/routers/cliente_publico.py`: adicionado parâmetro `pagina: int = Query(1, ge=1)` em `GET /cliente/meus-agendamentos`, tamanho fixo `por_pagina = 10`, cálculo de `total_agendamentos` (`SELECT count(...)`), `total_paginas = max(1, math.ceil(total_agendamentos / por_pagina))`, ajuste `pagina = min(pagina, total_paginas)`, busca paginada com `offset`/`limit` mantendo `order_by(Agendamento.data.desc(), Agendamento.hora.desc(), Agendamento.id.desc())`, e exposição de `pagina`, `total_paginas`, `total_agendamentos`, `tem_anterior` e `tem_proxima` no contexto do template.
+  - `tests/test_meus_agendamentos_paginacao.py` (novo): testa 15 agendamentos em SQLite descartável em memória (página 1 -> 10, página 2 -> 5, página acima do total -> última página, `pagina=0` e `pagina=-1` -> 422).
+- **Verificações executadas (SQLite descartável em memória):**
+  - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_meus_agendamentos_paginacao.py -v` → **1/1 OK** (`2.161s`).
+  - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_frontend_integration.py -v` → **8/8 OK** (`15.562s`).

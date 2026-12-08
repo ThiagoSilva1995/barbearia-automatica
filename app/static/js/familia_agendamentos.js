@@ -56,9 +56,18 @@
         node.focus();
     }
 
-    function atualizarEstadoAlternador(btnAtivo, btnInativo) {
-        const ativoClasses = ['bg-blue-700', 'text-white', 'border-blue-700', 'shadow-sm'];
-        const inativoClasses = ['bg-white', 'text-slate-700', 'border-slate-300', 'hover:bg-slate-50'];
+    function atualizarEstadoAlternador(btnAtivo, btnInativo, temaEscuro = false) {
+        const usarTemaEscuro = temaEscuro
+            || btnAtivo?.id === 'btn-modo-individual'
+            || btnAtivo?.id === 'btn-modo-familia'
+            || btnInativo?.id === 'btn-modo-individual'
+            || btnInativo?.id === 'btn-modo-familia';
+        const ativoClasses = usarTemaEscuro
+            ? ['border-amber-500', 'bg-amber-500', 'font-bold', 'text-zinc-950', 'shadow-sm']
+            : ['bg-blue-700', 'text-white', 'border-blue-700', 'shadow-sm'];
+        const inativoClasses = usarTemaEscuro
+            ? ['border-zinc-800', 'bg-zinc-900', 'font-semibold', 'text-zinc-300', 'hover:bg-zinc-800']
+            : ['bg-white', 'text-slate-700', 'border-slate-300', 'hover:bg-slate-50'];
         if (btnAtivo) {
             btnAtivo.setAttribute('aria-pressed', 'true');
             btnAtivo.classList.remove(...inativoClasses);
@@ -304,7 +313,7 @@
             pessoas.forEach((pessoa, idx) => {
                 const row = el(
                     'div',
-                    'flex min-w-0 items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2'
+                    'flex min-w-0 items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2'
                 );
                 const label = el('label', 'flex min-h-[44px] min-w-0 flex-1 cursor-pointer items-center gap-3');
                 const cb = document.createElement('input');
@@ -332,14 +341,14 @@
                     atualizarBotaoConfirmar();
                 });
 
-                const textoSpan = el('span', 'min-w-0 break-words text-sm font-medium text-slate-900', pessoa.rotulo);
+                const textoSpan = el('span', 'min-w-0 break-words text-sm font-medium text-zinc-100', pessoa.rotulo);
                 label.append(cb, textoSpan);
                 row.appendChild(label);
 
                 if (!pessoa.ehTitular) {
                     const btnRem = el(
                         'button',
-                        'inline-flex min-h-[44px] shrink-0 items-center rounded-lg px-2.5 text-xs font-medium text-red-700 hover:bg-red-50',
+                        'inline-flex min-h-[44px] shrink-0 items-center rounded-lg px-2.5 text-xs font-medium text-red-400 hover:bg-red-950/50',
                         'Remover'
                     );
                     btnRem.type = 'button';
@@ -436,21 +445,21 @@
             containerSlots.replaceChildren();
             if (!inputData.value || !cfg.barbeiro_id || cfg.servicos.size === 0) {
                 containerSlots.appendChild(
-                    el('p', 'rounded-lg bg-blue-50 p-3 text-xs text-blue-800', 'Escolha data, profissional e pelo menos um serviço.')
+                    el('p', 'rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300', 'Escolha data, profissional e pelo menos um serviço.')
                 );
                 return;
             }
             if (cfg.carregando) {
-                containerSlots.appendChild(el('p', 'p-2 text-xs text-slate-500', 'Buscando horários...'));
+                containerSlots.appendChild(el('p', 'p-2 text-xs text-zinc-400', 'Buscando horários...'));
                 return;
             }
             if (cfg.erro) {
-                containerSlots.appendChild(el('p', 'rounded-lg bg-red-50 p-3 text-xs text-red-800', cfg.erro));
+                containerSlots.appendChild(el('p', 'rounded-lg border border-red-500/30 bg-red-950/50 p-3 text-xs text-red-200', cfg.erro));
                 return;
             }
             if (!cfg.horariosDisponiveis.length) {
                 containerSlots.appendChild(
-                    el('p', 'rounded-lg bg-amber-50 p-3 text-xs text-amber-900', 'Nenhum horário disponível para este profissional nesta data.')
+                    el('p', 'rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300', 'Nenhum horário disponível para este profissional nesta data.')
                 );
                 return;
             }
@@ -461,8 +470,8 @@
                 const btn = el(
                     'button',
                     selecionado
-                        ? 'min-h-[44px] rounded-lg border border-blue-700 bg-blue-700 px-2 text-xs font-semibold tabular-nums text-white'
-                        : 'min-h-[44px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold tabular-nums text-slate-800 hover:border-blue-500',
+                        ? 'min-h-[44px] rounded-lg border border-amber-500 bg-amber-500 px-2 text-xs font-bold tabular-nums text-zinc-950'
+                        : 'min-h-[44px] rounded-lg border border-zinc-700 bg-zinc-950 px-2 text-xs font-semibold tabular-nums text-zinc-200 hover:border-amber-500',
                     hora
                 );
                 btn.type = 'button';
@@ -536,27 +545,27 @@
             const selecionadas = obterPessoasSelecionadas();
             if (!selecionadas.length) {
                 participantesConfigEl.appendChild(
-                    el('p', 'rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900', 'Selecione pelo menos uma pessoa acima.')
+                    el('p', 'rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-300', 'Selecione pelo menos uma pessoa acima.')
                 );
                 return;
             }
 
             selecionadas.forEach((pessoa, idx) => {
                 const cfg = garantirConfig(pessoa.chave, idx);
-                const card = el('div', 'rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-3');
+                const card = el('div', 'rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-3');
                 card.setAttribute('data-familia-participante-card', pessoa.chave);
 
                 const header = el('div', 'flex flex-wrap items-center justify-between gap-2');
-                header.appendChild(el('h4', 'text-sm font-bold text-slate-900', `${idx + 1}. ${pessoa.rotulo}`));
+                header.appendChild(el('h4', 'text-sm font-bold text-zinc-100', `${idx + 1}. ${pessoa.rotulo}`));
                 card.appendChild(header);
 
                 let slotsWrap = null;
 
                 if (state.modo === 'individual') {
                     const barbWrap = el('div', 'min-w-0');
-                    const barbLabel = el('label', 'mb-1 block text-xs font-semibold text-slate-700', 'Profissional');
+                    const barbLabel = el('label', 'mb-1 block text-xs font-semibold text-zinc-300', 'Profissional');
                     const selectBarb = document.createElement('select');
-                    selectBarb.className = 'min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800';
+                    selectBarb.className = 'min-h-[44px] w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-500 focus:outline-none';
                     selectBarb.setAttribute('data-familia-barbeiro-pessoa', pessoa.chave);
                     dados.barbeiros.forEach((b) => {
                         const opt = document.createElement('option');
@@ -577,12 +586,12 @@
                 }
 
                 const servWrap = el('div', 'space-y-1.5');
-                servWrap.appendChild(el('p', 'text-xs font-semibold text-slate-700', 'Serviços'));
-                const servGrid = el('div', 'grid gap-1.5 sm:grid-cols-2');
+                servWrap.appendChild(el('p', 'text-xs font-semibold text-zinc-300', 'Serviços'));
+                const servGrid = el('div', 'grid grid-cols-1 gap-2');
                 dados.servicos.forEach((serv) => {
                     const servLabel = el(
                         'label',
-                        'flex min-h-[44px] min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs hover:border-blue-400'
+                        'flex min-h-[44px] min-w-0 cursor-pointer items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs hover:border-amber-500/60'
                     );
                     const left = el('span', 'flex min-w-0 items-center gap-2');
                     const cb = document.createElement('input');
@@ -603,10 +612,10 @@
                         }
                         atualizarBotaoConfirmar();
                     });
-                    left.append(cb, el('span', 'min-w-0 break-words font-medium text-slate-800', serv.nome));
+                    left.append(cb, el('span', 'min-w-0 break-words font-medium text-zinc-100', serv.nome));
                     const right = el(
                         'span',
-                        'shrink-0 whitespace-nowrap font-semibold tabular-nums text-slate-700',
+                        'shrink-0 whitespace-nowrap font-semibold tabular-nums text-amber-400',
                         `${formatarMoeda(serv.preco)} · ${serv.duracao_minutos}m`
                     );
                     servLabel.append(left, right);
@@ -616,7 +625,7 @@
                 card.appendChild(servWrap);
 
                 if (state.modo === 'individual') {
-                    const horariosTitulo = el('p', 'text-xs font-semibold text-slate-700', 'Horário');
+                    const horariosTitulo = el('p', 'text-xs font-semibold text-zinc-300', 'Horário');
                     slotsWrap = el('div', '');
                     slotsWrap.setAttribute('data-familia-slots-pessoa', pessoa.chave);
                     card.append(horariosTitulo, slotsWrap);
@@ -631,13 +640,13 @@
             containerHorariosSeq.replaceChildren();
             if (mensagem) {
                 containerHorariosSeq.appendChild(
-                    el('p', 'rounded-xl border border-blue-200 bg-blue-50 px-3 py-4 text-center text-sm text-blue-800', mensagem)
+                    el('p', 'rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-4 text-center text-sm text-amber-300', mensagem)
                 );
                 return;
             }
             if (!horarios || !horarios.length) {
                 containerHorariosSeq.appendChild(
-                    el('p', 'rounded-xl border border-amber-200 bg-amber-50 px-3 py-4 text-center text-sm text-amber-900', 'Nenhum horário livre em sequência para todo o grupo nesta data. Tente outra data ou escolha "Barbeiros diferentes".')
+                    el('p', 'rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-4 text-center text-sm text-amber-300', 'Nenhum horário livre em sequência para todo o grupo nesta data. Tente outra data ou escolha "Barbeiros diferentes".')
                 );
                 return;
             }
@@ -648,8 +657,8 @@
                 const btn = el(
                     'button',
                     selecionado
-                        ? 'flex min-h-[52px] flex-col items-start justify-center rounded-xl border border-blue-700 bg-blue-700 px-3 py-2 text-left text-white shadow-sm'
-                        : 'flex min-h-[52px] flex-col items-start justify-center rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-left text-slate-800 hover:border-blue-500'
+                        ? 'flex min-h-[52px] flex-col items-start justify-center rounded-xl border border-amber-500 bg-amber-500 px-3 py-2 text-left text-zinc-950 shadow-sm'
+                        : 'flex min-h-[52px] flex-col items-start justify-center rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-left text-zinc-100 hover:border-amber-500'
                 );
                 btn.type = 'button';
                 btn.setAttribute('data-familia-slot-seq', slot.hora_inicio);
@@ -658,7 +667,7 @@
                 btn.appendChild(el('span', 'text-sm font-bold tabular-nums', `Início às ${slot.hora_inicio}`));
                 const detalhe = Array.isArray(slot.horarios) ? slot.horarios.join(' → ') : slot.hora_inicio;
                 btn.appendChild(
-                    el('span', selecionado ? 'text-xs tabular-nums text-blue-100' : 'text-xs tabular-nums text-slate-600', detalhe)
+                    el('span', selecionado ? 'text-xs tabular-nums text-zinc-900' : 'text-xs tabular-nums text-zinc-400', detalhe)
                 );
 
                 btn.addEventListener('click', () => {
@@ -799,15 +808,19 @@
 
         btnIndividual.addEventListener('click', () => {
             cotacao?.sincronizar(null);
-            atualizarEstadoAlternador(btnIndividual, btnFamilia);
+            atualizarEstadoAlternador(btnIndividual, btnFamilia, true);
             formIndividual.classList.remove('hidden');
+            formIndividual.hidden = false;
             painel.classList.add('hidden');
+            painel.hidden = true;
         });
 
         btnFamilia.addEventListener('click', () => {
-            atualizarEstadoAlternador(btnFamilia, btnIndividual);
+            atualizarEstadoAlternador(btnFamilia, btnIndividual, true);
             formIndividual.classList.add('hidden');
+            formIndividual.hidden = true;
             painel.classList.remove('hidden');
+            painel.hidden = false;
             renderListaPessoas();
             renderConfigParticipantes();
             carregarHorariosAtuais();
@@ -1017,7 +1030,7 @@
             let offsetMin = 0;
             selecionadas.forEach((pessoa, idx) => {
                 const cfg = garantirConfig(pessoa.chave, idx);
-                const card = el('div', 'rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-3');
+                const card = el('div', 'rounded-xl border border-zinc-800 bg-zinc-950/70 p-3 space-y-3');
                 const horaPrevista = state.modo === 'sequencia'
                     ? somarMinutosHora(inputHoraSeq.value || '09:00', offsetMin)
                     : cfg.hora;
@@ -1061,7 +1074,7 @@
                     card.appendChild(gridTopo);
                 }
 
-                const servGrid = el('div', 'grid gap-1.5 sm:grid-cols-2');
+                const servGrid = el('div', 'grid grid-cols-1 gap-2');
                 dados.servicos.forEach((serv) => {
                     const sLbl = el(
                         'label',
@@ -1245,15 +1258,19 @@
 
         btnIndividual.addEventListener('click', () => {
             cotacao?.sincronizar(null);
-            atualizarEstadoAlternador(btnIndividual, btnFamilia);
+            atualizarEstadoAlternador(btnIndividual, btnFamilia, true);
             formIndividual.classList.remove('hidden');
+            formIndividual.hidden = false;
             painel.classList.add('hidden');
+            painel.hidden = true;
         });
 
         btnFamilia.addEventListener('click', () => {
-            atualizarEstadoAlternador(btnFamilia, btnIndividual);
+            atualizarEstadoAlternador(btnFamilia, btnIndividual, true);
             formIndividual.classList.add('hidden');
+            formIndividual.hidden = true;
             painel.classList.remove('hidden');
+            painel.hidden = false;
             if (!selectCliente.value && selectClienteIndiv && selectClienteIndiv.value) {
                 selectCliente.value = selectClienteIndiv.value;
             }

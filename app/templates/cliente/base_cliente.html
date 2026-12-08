@@ -75,31 +75,34 @@
     </style>
 </head>
 
-<body class="min-h-screen flex flex-col text-slate-800">
+<body class="cliente-area min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
 
-    <!-- Header Fixo Compacto -->
-    <header class="glass-header sticky top-0 z-50 px-4 py-2 sm:px-6 flex flex-wrap gap-2 justify-between items-center shadow-sm">
+    <!-- Fundo de Barbearia em todas as telas do cliente -->
+    <div class="fixed inset-0 -z-10 bg-cover bg-center bg-no-repeat"
+         style="background-image: url('/static/img/banner_fundo_barbearia.jpg');">
+        <div class="absolute inset-0 bg-zinc-950/82 backdrop-blur-[2px]"></div>
+    </div>
+
+    {% if request.session.get('cliente_id') %}
+    <!-- Header Fixo Compacto (somente após login) -->
+    <header class="glass-header sticky top-0 z-50 border-b border-zinc-800 bg-zinc-900/95 px-4 py-2.5 sm:px-6 flex flex-wrap gap-2 justify-between items-center shadow-sm">
         <div class="flex items-center gap-2.5">
-            <div class="w-8 h-8 bg-blue-600 rounded-full flex items-center justify-center text-white text-sm font-bold shadow-md flex-shrink-0">
-                💈
+            <div class="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 text-sm font-bold flex-shrink-0">
+                <i class="fas fa-cut" aria-hidden="true"></i>
             </div>
             <div class="leading-tight">
-                <h1 class="text-sm font-bold text-slate-900">Barbearia do Thales</h1>
-                <p class="text-xs text-slate-600 font-medium">Agendamento online</p>
+                <h1 class="text-sm font-bold text-amber-400 uppercase tracking-wide">Barbearia do Thales</h1>
+                <p class="text-xs text-zinc-400 font-medium">Agendamento online</p>
             </div>
         </div>
         
-        <!-- Botões de Ação (Só aparecem se logado) -->
-        {% if request.session.get('cliente_id') %}
         <div class="flex items-center gap-2">
-            <!-- Nome do Cliente (Opcional, aparece apenas em telas maiores se quiser) -->
-            <span class="hidden sm:block text-xs font-bold text-slate-600 mr-1">
+            <span class="hidden sm:block text-xs font-bold text-zinc-300 mr-1">
                 {% set _partes_nome = (request.session.get('cliente_nome') or 'Cliente').strip().split() %}
                 Olá, {{ _partes_nome[0] if _partes_nome else 'Cliente' }}
             </span>
 
-            <!-- Botão Início (Leva para Meus Agendamentos) -->
-            <a href="/cliente/meus-agendamentos" class="w-11 h-11 shrink-0 rounded-full bg-slate-100 flex items-center justify-center text-slate-700 hover:bg-blue-50 hover:text-blue-700 focus-visible:outline-blue-600 transition" title="Meus Agendamentos">
+            <a href="/cliente/meus-agendamentos" class="w-10 h-10 shrink-0 rounded-lg bg-zinc-800 flex items-center justify-center text-zinc-200 hover:bg-amber-500 hover:text-zinc-950 transition" title="Meus Agendamentos">
                 <i class="fas fa-home text-xs"></i>
             </a>
             
@@ -112,7 +115,7 @@
     </header>
 
     <!-- Conteúdo Principal -->
-    <main class="flex-grow w-full {% block content_width %}max-w-lg{% endblock %} mx-auto p-4 pb-12 sm:px-6 sm:pt-6">
+    <main class="flex-grow w-full {% block content_width %}max-w-lg{% endblock %} mx-auto p-4 pb-12 sm:px-6 sm:pt-6 {% if not request.session.get('cliente_id') %}flex flex-col justify-center{% endif %}">
         {% block content %}{% endblock %}
     </main>
 
