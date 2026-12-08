@@ -8,7 +8,8 @@ import logging
 import math
 from urllib.parse import quote_plus
 import pytz
-from sqlalchemy import select, delete, insert, func
+from sqlalchemy import and_, exists, func, insert, or_, select, delete
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import selectinload
 import asyncio
 
@@ -182,7 +183,9 @@ async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_
     if not cliente_id:
         return RedirectResponse(url="/cliente", status_code=status.HTTP_303_SEE_OTHER)
 
-    hoje = datetime.now(tz_br).date()
+    agora = datetime.now(tz_br)
+    hoje = agora.date()
+    hora_atual = agora.time()
     data_str = request.query_params.get("data", str(hoje))
     barbeiro_id = request.query_params.get("barbeiro")
 
@@ -235,18 +238,42 @@ async def area_cliente_agendar(request: Request, db: AsyncSession = Depends(get_
         dependentes_cliente = await listar_dependentes(db, cliente_id)
 
     ultimo_corte = None
-    stmt_ultimo = (
+    condicao_passado = or_(
+        Agendamento.data < hoje,
+        and_(Agendamento.data == hoje, Agendamento.hora <= hora_atual),
+    )
+    stmt_ultimo_base = (
         select(Agendamento)
         .options(selectinload(Agendamento.servicos))
         .where(
             Agendamento.cliente_id == cliente_id,
             Agendamento.pago.is_(True),
-            Agendamento.data <= hoje,
+            condicao_passado,
         )
         .order_by(Agendamento.data.desc(), Agendamento.hora.desc(), Agendamento.id.desc())
         .limit(1)
     )
-    ultimo_ag = (await db.execute(stmt_ultimo)).scalars().first()
+    try:
+        from app.models.familia_agendamento import AgendamentoGrupoItem
+
+        stmt_ultimo_sem_familia = (
+            select(Agendamento)
+            .options(selectinload(Agendamento.servicos))
+            .where(
+                Agendamento.cliente_id == cliente_id,
+                Agendamento.pago.is_(True),
+                condicao_passado,
+                ~exists(
+                    select(1).where(AgendamentoGrupoItem.agendamento_id == Agendamento.id)
+                ),
+            )
+            .order_by(Agendamento.data.desc(), Agendamento.hora.desc(), Agendamento.id.desc())
+            .limit(1)
+        )
+        async with db.begin_nested():
+            ultimo_ag = (await db.execute(stmt_ultimo_sem_familia)).scalars().first()
+    except (OperationalError, ProgrammingError):
+        ultimo_ag = (await db.execute(stmt_ultimo_base)).scalars().first()
     if ultimo_ag:
         servicos_ativos_ids = {s.id for s in servicos}
         barbeiros_ativos_map = {b.id: b.nome for b in barbeiros}

@@ -7,7 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 import logging
 from typing import Literal, Optional
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote_plus, unquote, urlencode, urlparse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.database import get_db
@@ -223,6 +223,56 @@ async def excluir_cliente(
 # SERVIÇOS ✂️ (CORRIGIDO)
 # =============================================================================
 
+CATEGORIAS_SERVICO_VALIDAS = {
+    "cortes": "Cortes",
+    "barba": "Barba",
+    "combos": "Combos",
+    "outros": "Outros",
+}
+
+
+def _validar_categoria_servico(valor: Optional[str]) -> Optional[str]:
+    categoria_raw = (valor or "").strip()
+    if not categoria_raw:
+        return None
+    categoria_normalizada = CATEGORIAS_SERVICO_VALIDAS.get(categoria_raw.lower())
+    if categoria_normalizada is None:
+        raise ValueError("Categoria inválida. Use Cortes, Barba, Combos ou Outros")
+    return categoria_normalizada
+
+
+def _validar_imagem_url_servico(valor: Optional[str]) -> Optional[str]:
+    imagem_url_raw = (valor or "").strip()
+    if not imagem_url_raw:
+        return None
+    if len(imagem_url_raw) > 500 or "\\" in imagem_url_raw or any(
+        ch.isspace() or ord(ch) < 32 for ch in imagem_url_raw
+    ):
+        raise ValueError("URL da imagem inválida")
+
+    parsed = urlparse(imagem_url_raw)
+    if parsed.scheme == "" and parsed.netloc == "" and imagem_url_raw.startswith("/static/"):
+        decoded_path = unquote(parsed.path)
+        if "\\" in decoded_path:
+            raise ValueError("URL da imagem inválida")
+        if ".." in parsed.path.split("/") or ".." in decoded_path.split("/"):
+            raise ValueError("URL da imagem inválida")
+        restante = decoded_path[len("/static/"):]
+        if not any(seg for seg in restante.split("/")):
+            raise ValueError("URL da imagem inválida")
+        return imagem_url_raw
+
+    if parsed.scheme in ("http", "https"):
+        if not parsed.netloc or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("URL da imagem inválida")
+        try:
+            _ = parsed.port
+        except ValueError:
+            raise ValueError("URL da imagem inválida")
+        return imagem_url_raw
+
+    raise ValueError("URL da imagem inválida")
+
 
 @router.get("/servicos", response_class=HTMLResponse)
 async def listar_servicos(request: Request, db: AsyncSession = Depends(get_db)):
@@ -284,20 +334,15 @@ async def criar_ou_editar_servico(request: Request, db: AsyncSession = Depends(g
         if duracao_minutos <= 0 or duracao_minutos > 720:
             return RedirectResponse(url="/servicos?erro=Duração+deve+ser+entre+1+e+720+minutos", status_code=303)
 
-        categoria_raw = (form_data.get("categoria") or "").strip()
-        categoria = categoria_raw[:50] if categoria_raw else None
+        try:
+            categoria = _validar_categoria_servico(form_data.get("categoria"))
+        except ValueError as err_cat:
+            return RedirectResponse(url=f"/servicos?erro={quote_plus(str(err_cat))}", status_code=303)
 
-        imagem_url_raw = (form_data.get("imagem_url") or "").strip()
-        if imagem_url_raw:
-            if len(imagem_url_raw) > 500 or not (
-                imagem_url_raw.startswith("/static/")
-                or imagem_url_raw.startswith("https://")
-                or imagem_url_raw.startswith("http://")
-            ):
-                return RedirectResponse(url="/servicos?erro=URL+da+imagem+inv%C3%A1lida", status_code=303)
-            imagem_url = imagem_url_raw
-        else:
-            imagem_url = None
+        try:
+            imagem_url = _validar_imagem_url_servico(form_data.get("imagem_url"))
+        except ValueError:
+            return RedirectResponse(url="/servicos?erro=URL+da+imagem+inv%C3%A1lida", status_code=303)
 
         if servico_id:
             # ✏️ ATUALIZAR SERVIÇO EXISTENTE

@@ -2,11 +2,6 @@
 {% block title %}Entrar{% endblock %}
 
 {% block content %}
-<div class="fixed inset-0 -z-10 bg-cover bg-center bg-no-repeat"
-     style="background-image: url('/static/img/banner_fundo_barbearia.jpg');">
-    <div class="absolute inset-0 bg-zinc-950/80 backdrop-blur-[2px]"></div>
-</div>
-
 <div class="mx-auto max-w-md w-full">
     <div class="rounded-2xl border border-zinc-800/90 bg-zinc-950/95 p-5 shadow-2xl space-y-4">
         <div class="flex items-center gap-3 border-b border-zinc-800/80 pb-3">
@@ -52,7 +47,7 @@
             <div>
                 <label for="cliente-telefone" class="block text-xs font-semibold text-zinc-300 mb-1.5">WhatsApp com DDD</label>
                 <input type="tel" id="cliente-telefone" name="telefone" placeholder="Ex: 73999998888" required autocomplete="tel-national"
-                    minlength="10" maxlength="11" inputmode="numeric" aria-describedby="cliente-telefone-ajuda"
+                    minlength="10" maxlength="20" inputmode="numeric" aria-describedby="cliente-telefone-ajuda"
                     class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-amber-500">
                 <p id="cliente-telefone-ajuda" class="mt-1 text-xs text-zinc-500">Digite o DDD e o número, sem espaços ou pontuação.</p>
             </div>

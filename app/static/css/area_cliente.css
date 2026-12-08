@@ -31,8 +31,8 @@
     position: sticky;
     top: 0;
     z-index: 40;
-    border-bottom: 1px solid rgba(39, 39, 42, 0.9);
-    background: rgba(24, 24, 27, 0.92);
+    border-bottom: 1px solid rgba(39, 39, 42, 0.9) !important;
+    background: rgba(24, 24, 27, 0.94) !important;
     backdrop-filter: blur(10px);
 }
 
@@ -156,18 +156,57 @@
 .cliente-area .text-slate-800 { color: var(--cliente-texto) !important; }
 .cliente-area .text-slate-700,
 .cliente-area .text-slate-600,
-.cliente-area .text-slate-500 { color: var(--cliente-suave) !important; }
+.cliente-area .text-slate-500,
+.cliente-area .text-gray-600,
+.cliente-area .text-gray-500 { color: var(--cliente-suave) !important; }
 .cliente-area .bg-white,
 .cliente-area .bg-slate-50,
 .cliente-area .bg-slate-100 { background-color: var(--cliente-painel) !important; }
+.cliente-area .border-slate-100,
 .cliente-area .border-slate-200,
 .cliente-area .border-slate-300 { border-color: var(--cliente-linha) !important; }
+.cliente-area .text-blue-800,
 .cliente-area .text-blue-700,
 .cliente-area .text-blue-600 { color: var(--cliente-dourado) !important; }
 .cliente-area .bg-blue-700,
 .cliente-area .bg-blue-600 { background-color: var(--cliente-dourado) !important; color: #09090b !important; border-color: var(--cliente-dourado) !important; }
+.cliente-area .bg-blue-50 { background-color: var(--cliente-dourado-fundo) !important; }
+.cliente-area .border-blue-200,
+.cliente-area .border-blue-300 { border-color: rgba(245, 158, 11, 0.4) !important; }
 .cliente-area .has-\[\:checked\]\:border-blue-500:has(:checked) { border-color: var(--cliente-dourado) !important; }
 .cliente-area .has-\[\:checked\]\:bg-blue-50:has(:checked) { background-color: var(--cliente-dourado-fundo) !important; }
+.cliente-area .peer:checked + span {
+    border-color: var(--cliente-dourado) !important;
+    background-color: var(--cliente-dourado) !important;
+    color: #09090b !important;
+}
+.cliente-area input[type="date"] { color-scheme: dark !important; }
+.cliente-area .input-modern[readonly] {
+    background-color: #1c1917 !important;
+    color: var(--cliente-suave) !important;
+}
+.cliente-area .bg-red-50 { background-color: rgba(127, 29, 29, 0.45) !important; }
+.cliente-area .border-red-100,
+.cliente-area .border-red-200,
+.cliente-area .border-red-300 { border-color: rgba(239, 68, 68, 0.45) !important; }
+.cliente-area .text-red-900,
+.cliente-area .text-red-700,
+.cliente-area .text-red-600 { color: #fecaca !important; }
+
+/* Painel compartilhado de confirmação de exclusão/cancelamento somente no contexto cliente */
+.cliente-area section[aria-labelledby="confirmar-exclusao-titulo"] {
+    background-color: var(--cliente-painel) !important;
+    border: 1px solid var(--cliente-linha) !important;
+    color: var(--cliente-texto) !important;
+}
+.cliente-area section[aria-labelledby="confirmar-exclusao-titulo"] a {
+    color: var(--cliente-dourado) !important;
+    font-weight: 600;
+}
+.cliente-area section[aria-labelledby="confirmar-exclusao-titulo"] a:hover {
+    color: var(--cliente-dourado-hover) !important;
+    text-decoration: underline;
+}
 
 /* Botões Só para mim / Família mesmo quando alternados via JS */
 .cliente-area #btn-modo-individual[aria-pressed="true"],

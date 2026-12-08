@@ -127,3 +127,38 @@ class WhatsAppTransportTests(unittest.IsolatedAsyncioTestCase):
             ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.INCERTO, MARKER)
         with self.assertRaises(ValueError):
             ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.INCERTO, retentativa_segura=True)
+
+    async def test_evolution_v2_payloads_para_texto_e_imagem(self):
+        import os
+        from app.services import whatsapp_service as service
+        from app.services.resultado_whatsapp import EstadoEnvioWhatsApp
+
+        requests = []
+
+        async def handler(request):
+            requests.append(request)
+            return httpx.Response(201, text='ok')
+
+        real_client = httpx.AsyncClient
+        with patch.dict(os.environ, {'EVOLUTION_API_VERSION': 'v2'}), patch.object(
+            service.httpx,
+            'AsyncClient',
+            side_effect=lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+        ):
+            res_txt = await service.enviar_mensagem_detalhada(PHONE, MESSAGE)
+            res_img = await service.enviar_imagem_detalhada(
+                PHONE, b'pngbytes', 'Legenda teste', nome_arquivo='oferta.png'
+            )
+
+        self.assertIs(res_txt.estado, EstadoEnvioWhatsApp.ACEITO)
+        self.assertEqual(requests[0].url.path, '/message/sendText/teste')
+        self.assertEqual(json.loads(requests[0].content), {'number': PHONE, 'text': MESSAGE})
+
+        self.assertIs(res_img.estado, EstadoEnvioWhatsApp.ACEITO)
+        self.assertEqual(requests[1].url.path, '/message/sendMedia/teste')
+        body_img = json.loads(requests[1].content)
+        self.assertEqual(body_img['number'], PHONE)
+        self.assertEqual(body_img['mediatype'], 'image')
+        self.assertEqual(body_img['caption'], 'Legenda teste')
+        self.assertEqual(body_img['fileName'], 'oferta.png')
+        self.assertNotIn('mediaMessage', body_img)

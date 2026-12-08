@@ -5892,3 +5892,55 @@ Escopo: conferir os contratos reais de login/cadastro, horários, preços/aceite
 - **Verificações executadas (SQLite descartável em memória):**
   - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_meus_agendamentos_paginacao.py -v` → **1/1 OK** (`2.161s`).
   - `.\.venv\compat311\Scripts\python.exe -u -X utf8 -B -m unittest discover -s tests -p test_frontend_integration.py -v` → **8/8 OK** (`15.562s`).
+
+
+## Validação Completa do Redesign da Área do Cliente (`bfabd4e`) e Setup PC Novo — 07/12/2026
+
+- **Estado:** **NÃO APROVADO para publicação direta na porta `8003`** (requer pacote curto de correções nos bloqueadores listados abaixo e revalidação). Nenhuma edição em `app/`, `migrar_servicos_midia.py`, `.env`, banco real ou porta `8003` nesta rodada.
+- **Setup do ambiente local no PC novo:**
+  - `.venv` (Python `3.13.16`), `.venv\compat311` (Python `3.11.9`, 45/45 pacotes de `requirements.txt`), `.venv\playwright` (`playwright==1.65.3` + `chromium-1255`), Docker `postgres:15-alpine`.
+  - Ajuste mínimo em `tests/run_postgresql_validation.py:1218-1225` (`+7/-1` linhas) para compatibilidade do guard de rede com `socket.socketpair` no Windows + Python `3.11.9` (mantendo `socket.__file__` e loopback estrito `127.0.0.1`/`::1`), validado com `tests/run_pos_auditoria_etapa2_postgresql.py` → **20/20 OK em `118,482s`** (PostgreSQL `15.20`, container descartável removido) e aprovado pelo Revisor.
+  - Suítes SQLite descartáveis no setup (Python `3.13.16`): **41/41 OK** (`test_servicos_midia_repetir_ultimo`: 3/3; `test_meus_agendamentos_paginacao`: 1/1; `test_pos_auditoria_etapa1` + `etapa2`: 25/25; `test_frontend_integration`: 8/8; `test_promotions_alerts_preferencias_html`: 4/4) + `local_dev.py --check` OK + `node --check` 9/9 OK.
+- **Evidências da validação do pacote `bfabd4e`:**
+  - **PostgreSQL 15.20 descartável (`tests/run_redesign_cliente_postgresql.py`, novo, Python `3.11.9`):** **6/6 OK em `13,995s`** — migração aditiva `migrar_servicos_midia.py` em tabela legada preservando registros antigos com `NULL` + idempotência, `POST /servicos` com mídia/categoria e rejeição de `javascript:`/`data:`/`ftp:`/`>500`, *"Repetir último"* com/sem histórico pago, e paginação de 15 registros (`10/5/clamp/422`).
+  - **Playwright/Chromium E2E (`375×812` e `1440×900`, script isolado fora do repo, rede externa bloqueada, WhatsApp simulado):** **`21,109s`**, **28/28 PASS**, **8 ACHADOS objetivos**, **0 FAIL**, **0 `page_errors`** em cada viewport (2 `console_errors` esperados dos testes intencionais de `409` Família e `403` sem CSRF).
+- **Parecer do Revisor Independente — Bloqueadores para `8003`:**
+  1. **[Alta — Contraste/Ilegibilidade]** `app/templates/cliente/base_cliente.html` não carrega `/static/css/area_cliente.css` e mantém `.glass-header` branco (`L20-24, L88`): deixa `confirmar_exclusao.html` (contexto cliente) com texto claro sobre cartão branco (`bg-white`), `agendar.html:76` (`h3 text-slate-900`) quase invisível no fundo escuro, e `cadastro.html`/`editar_agendamento.html` com `.card-modern` branco. Preservar tema claro de `confirmar_exclusao.html` no contexto admin (`base.html`).
+  2. **[Média — HTML malformado]** `app/templates/cliente/base_cliente.html:86-115`: `{% endif %}` fecha antes de `</header>` (`</header>` órfão sem sessão).
+  3. **[Média — Critérios de aceite em `app/templates/cliente/agendar.html`]** Alinhar badge/progresso `"Passo 1..3 de 4"` vs. 3 etapas reais (`#etapa-1..3`), normalizar busca sem acentos (`NFD`/remoção de diacríticos), mover foco em `irParaPasso()` e corrigir `campo_foco_erro='data_input'` oculto.
+  4. **[Média — Operação segura]** Adicionar trava explícita de autorização CLI/preflight em `migrar_servicos_midia.py`.
+- **Recomendados no mesmo pacote (Média):** hardening de `imagem_url`/`categoria` em `app/routers/cadastros.py:287-300` (`urlparse`, bloquear `..` em `/static/`, alinhar categorias às abas) e checagem de hora/término de hoje + exclusão de grupo Família em *"Repetir último"* (`app/routers/cliente_publico.py:237-261`).
+- **Melhorias opcionais (Baixa):** trocar `alert()` nativo em `agendar.html:68,170` por aviso inline; remover `div` duplicado e ampliar `maxlength="11"` em `acesso.html:5-8,55`; harmonizar badges claros residuais em `meus_agendamentos.html:18,22,42`.
+- **Arquivos no checkout local:** `M tests/run_postgresql_validation.py`, `?? tests/run_redesign_cliente_postgresql.py`, `M docs/COORDENACAO_AGENTES.md`. Nenhum commit, push ou deploy executado.
+
+
+## Correções do Redesign da Área do Cliente e Aprovação Final — 07/12/2026
+
+- **Estado:** **APROVADO** (revisão independente concluída; `0` achados E2E e `0` falhas em SQLite/PostgreSQL 15; instância Docker local nova ativa na porta `8010` com PostgreSQL 15 e dados fictícios, sem WhatsApp real).
+- **Alterações aplicadas:**
+  - **Frontend:** `app/templates/cliente/base_cliente.html` (inclusão de `/static/css/area_cliente.css`, `.glass-header` e footer no tema escuro, `{% endif %}` movido para depois de `</header>`), `app/static/css/area_cliente.css` (overrides escopados a `.cliente-documento`/`.cliente-area` com alto contraste em `confirmar_exclusao.html`, `cadastro.html` e `editar_agendamento.html`, preservando `base.html`), `app/templates/cliente/agendar.html` (fluxo alinhado a 3 passos, `Serviços` em `text-zinc-100`, busca normalizada sem acentos `NFD`, foco de teclado em `irParaPasso()`, `campo_foco_erro='titulo-etapa-1'`, aviso inline `#aviso-passo-agendar` no lugar de `alert()`), `app/templates/cliente/acesso.html` (`div` de fundo duplicado removido e `maxlength="20"` no telefone) e `app/templates/cliente/meus_agendamentos.html` (alertas e badge Família harmonizados ao tema escuro).
+  - **Backend:** `app/routers/cadastros.py` (`_validar_categoria_servico()` normalizando case-insensitive contra `Cortes|Barba|Combos|Outros` e `_validar_imagem_url_servico()` com `urlparse`/`unquote` bloqueando `..`/`%2e%2e`/`\`/sem host/credenciais/esquemas inseguros), `app/routers/cliente_publico.py` (*"Repetir último"* verificando horário do dia em `America/Sao_Paulo` e excluindo agendamentos de grupo Família com savepoint `begin_nested()`), além de expansão dos testes em `tests/test_servicos_midia_repetir_ultimo.py` (5 casos) e `tests/run_redesign_cliente_postgresql.py` (7 casos).
+  - **Compatibilidade Python `3.11.9` Windows em testes:** ajuste do guard `isolated_connect` em `tests/test_auth_access.py:23-35` idêntico ao de `tests/run_postgresql_validation.py:1218-1225` (`socket.__file__` + `socketpair`/`_fallback_socketpair` + loopback estrito `127.0.0.1`/`::1`).
+- **Evidências pós-correção (`.venv\compat311`, Python `3.11.9`):**
+  - SQLite descartável: **39/39 OK** (`test_servicos_midia_repetir_ultimo`: 5/5 em `4,260s`; `test_meus_agendamentos_paginacao`: 1/1 em `1,167s`; `test_frontend_integration`: 8/8 em `8,180s`; `test_pos_auditoria_etapa1+2`: 25/25 em `91,923s`).
+  - PostgreSQL `15.20` descartável (`tests/run_redesign_cliente_postgresql.py`): **7/7 OK em `15,955s`** (container e dados descartáveis removidos).
+  - Playwright/Chromium E2E (`375×812` e `1440×900`, `22,359s`): **39/39 PASS, `0` ACHADOS, `0` FAIL, `0` `page_errors`** em cada viewport (2 `console_errors` esperados de `409` Família e `403` sem CSRF); screenshots atualizadas conferidas diretamente pelo Revisor.
+  - `git diff --check`: **OK** (exit 0).
+- **Ambiente Docker local novo:** Compose isolado em `local_data/docker-local/compose.yaml` (fora do Git) expondo `0.0.0.0:8010->8000` com PostgreSQL 15 dedicado, dados fictícios e `EVOLUTION_API_URL=http://whatsapp.invalid` (sem envio real). Nenhum commit, push ou deploy externo executado.
+
+
+## Acabamento Final, Suporte Evolution API v2 e Checkpoint Local — 08/12/2026
+
+- **Estado:** **CONCLUÍDO E COMMITADO LOCALMENTE** na branch `preparacao/ambiente-seguro` (sem `git push` e sem deploy no Fly.io, conforme autorização do usuário).
+- **Alterações adicionais desta rodada:**
+  - **Evolution API v2 (`app/services/whatsapp_service.py` e `tests/test_whatsapp_transport.py`):** adicionado suporte configurável via `EVOLUTION_API_VERSION=v2` (padrão `v1` preservado para retrocompatibilidade integral dos testes e contratos existentes), cobrindo `enviar_mensagem_detalhada` (`sendText`) e `enviar_imagem_detalhada` (`sendMedia`). Validado em testes unitários (`10/10 OK`) e em envio real autorizado via container Docker `evoapicloud/evolution-api:v2.3.7` (`aceito_api`, HTTP `201`).
+  - **Alinhamento visual de `app/templates/cliente/cadastro.html` e `app/templates/cliente/editar_agendamento.html`:** redesenhados no mesmo padrão escuro limpo de `acesso.html`/`agendar.html`, eliminando sobreposição de ícones sobre texto, sombra verde residual e classes claras herdadas, com atalho `"Alterar número"` em `cadastro.html` e preservação integral de IDs, `name`s, `data-*` e scripts (`horarios_edicao_cliente.js`).
+  - **Segurança CLI em `migrar_servicos_midia.py`:** exigência explícita de `--verificar` (somente leitura) ou `--executar` no `main()` CLI (preservando `async def migrar()`), verificado sem argumentos (`exit 2`).
+  - **Schemas Pydantic V2 (`app/schemas/cliente.py`, `barbeiro.py`, `servico.py`, `produto.py`, `agendamento.py`):** migrados de `class Config` para `model_config = ConfigDict(from_attributes=True)`, eliminando os avisos `PydanticDeprecatedSince20`.
+  - **Preservação intencional de contratos:** mantidos `TemplateResponse(name, context)` (inspecionado posicionalmente via `call_args.args[1]` por 20+ suítes de teste) e `admin_service.date` (mockado por `test_customer_list.py`).
+- **Verificações finais pós-edição (`.venv\compat311`, Python `3.11.9`):**
+  - SQLite descartável: **71/71 OK** (`test_servicos_midia_repetir_ultimo`: 5/5 em `4,761s`; `test_meus_agendamentos_paginacao`: 1/1 em `1,330s`; lote `test_frontend_integration` + `test_customer_edit_availability` + `test_whatsapp_transport` + `test_customer_list`: 65/65 em `50,723s`; zero `PydanticDeprecatedSince20`).
+  - PostgreSQL `15.20` descartável (`tests/run_redesign_cliente_postgresql.py`): **7/7 OK em `22,179s`** (container e dados descartáveis removidos).
+  - Trava CLI de `migrar_servicos_midia.py`: `CLI_GUARD_RC=2` sem argumentos.
+  - Docker local atualizado (`barbearia-local-app` + `barbearia-local-postgres` + `barbearia-local-evolution` v2.3.7 + `barbearia-local-tailscale` Funnel fixo): `/health` **HTTP 200**; fluxo ponta a ponta no celular validado pelo usuário.
+  - `git diff --check`: **OK** (exit 0).

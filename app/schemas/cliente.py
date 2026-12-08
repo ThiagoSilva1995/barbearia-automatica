@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from datetime import date
 from typing import Optional
 
@@ -26,5 +26,4 @@ class ClienteResponse(ClienteBase):
     id: int = Field(..., description="ID único do cliente")
     parabens_enviado: bool = Field(..., description="Flag indicando se parabéns já foram enviados")
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

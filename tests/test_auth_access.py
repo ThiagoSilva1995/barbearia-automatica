@@ -23,7 +23,13 @@ ORIGINAL_CONNECT = socket.socket.connect
 def isolated_connect(sock, address):
     caller = inspect.currentframe().f_back.f_code
     # No Windows, asyncio usa socketpair local para seu canal interno.
-    if caller.co_filename == socket.__file__ and caller.co_name == "_fallback_socketpair":
+    if (
+        caller.co_filename == socket.__file__
+        and caller.co_name in ("socketpair", "_fallback_socketpair")
+        and isinstance(address, tuple)
+        and address
+        and address[0] in ("127.0.0.1", "::1")
+    ):
         return ORIGINAL_CONNECT(sock, address)
     raise AssertionError("Conexão externa proibida nos testes")
 

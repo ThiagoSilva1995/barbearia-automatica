@@ -10,18 +10,19 @@
             <div class="text-xs font-bold uppercase tracking-wider text-amber-400">Agendamento Rápido</div>
             <h2 class="text-lg font-bold text-zinc-100">Agendar horário</h2>
         </div>
-        <span id="badge-passo-agendar" class="rounded-full bg-amber-500/15 border border-amber-500/40 px-2.5 py-1 text-xs font-bold text-amber-400">Passo 1 de 4</span>
+        <span id="badge-passo-agendar" class="rounded-full bg-amber-500/15 border border-amber-500/40 px-2.5 py-1 text-xs font-bold text-amber-400">Passo 1 de 3</span>
     </div>
 
-    <div class="grid grid-cols-4 gap-1.5" aria-hidden="true">
+    <div class="grid grid-cols-3 gap-1.5" aria-hidden="true">
         <div id="prog-step-1" class="h-1.5 rounded-full bg-amber-500"></div>
         <div id="prog-step-2" class="h-1.5 rounded-full bg-zinc-800"></div>
         <div id="prog-step-3" class="h-1.5 rounded-full bg-zinc-800"></div>
-        <div id="prog-step-4" class="h-1.5 rounded-full bg-zinc-800"></div>
     </div>
-{% with campo_foco_erro = 'data_input' %}
+{% with campo_foco_erro = 'titulo-etapa-1' %}
 {% include "cliente/aviso_erro_agendamento.html" %}
 {% endwith %}
+<div id="aviso-passo-agendar" role="alert" tabindex="-1" hidden
+    class="rounded-xl border border-red-500/40 bg-red-950/70 px-3 py-2.5 text-xs font-medium text-red-200 focus-visible:outline-amber-500"></div>
 {% if exibir_familia|default(false) %}
 <div class="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2" role="group" aria-label="Tipo de agendamento">
     <button type="button" id="btn-modo-individual" aria-pressed="true"
@@ -38,9 +39,10 @@
 
     <!-- PASSO 2: Data e Barbeiro -->
     <div id="etapa-2" hidden class="hidden space-y-3">
+        <h3 id="titulo-etapa-2" tabindex="-1" class="text-base font-semibold text-zinc-100">Profissional e data</h3>
         <div class="rounded-xl border border-zinc-800 bg-zinc-900 p-3">
             <label for="barbeiro_input" class="mb-2 block text-xs font-bold text-zinc-300">Escolha o profissional</label>
-            <select id="barbeiro_input" name="barbeiro" required onchange="atualizarHorarios()"
+            <select id="barbeiro_input" name="barbeiro" required onchange="limparAvisoPasso(); atualizarHorarios()"
                 class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm font-medium text-zinc-100 focus:outline-none focus:border-amber-500 cursor-pointer">
                 <option value="" disabled {% if not barbeiro_selecionado %}selected{% endif %}>Toque para escolher...</option>
                 {% for barb in barbeiros %}
@@ -65,7 +67,7 @@
 
         <div class="flex items-center justify-between gap-2 pt-2 border-t border-zinc-800">
             <button type="button" onclick="irParaPasso(1)" class="rounded-xl border border-zinc-700 px-3.5 py-2.5 text-xs font-semibold text-zinc-200">← Voltar</button>
-            <button type="button" onclick="if(!document.getElementById('barbeiro_input').value){alert('Escolha um profissional.');return;} atualizarHorarios(); irParaPasso(3);"
+            <button type="button" onclick="avancarParaHorarios()"
                 class="rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-zinc-950">Ver horários →</button>
         </div>
     </div>
@@ -73,7 +75,7 @@
     <!-- PASSO 1: Serviços -->
     <div id="etapa-1" class="space-y-3">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <h3 class="text-base font-semibold text-slate-900">Serviços</h3>
+            <h3 id="titulo-etapa-1" tabindex="-1" class="text-base font-semibold text-zinc-100">Serviços</h3>
             {% if ultimo_corte %}
             <button type="button" id="btn-repetir-ultimo"
                 data-servicos="{{ ultimo_corte.servico_ids|join(',') }}"
@@ -95,36 +97,12 @@
         
         <div class="mb-3 space-y-2">
             <input type="text" id="busca-servicos" placeholder="Buscar corte ou serviço..."
-                oninput="(function(val){
-                    var q = val.trim().toLowerCase();
-                    var catBtn = document.querySelector('#abas-categorias [aria-pressed=true]');
-                    var cat = catBtn ? catBtn.dataset.cat : 'Todos';
-                    document.querySelectorAll('#lista-servicos label').forEach(function(el){
-                        var okCat = (cat === 'Todos') || ((el.dataset.categoria || 'Outros') === cat);
-                        var okNome = !q || (el.dataset.nome || '').indexOf(q) !== -1;
-                        el.style.display = (okCat && okNome) ? '' : 'none';
-                    });
-                })(this.value)"
+                oninput="filtrarServicosCatalogo()"
                 class="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-amber-500">
             <div id="abas-categorias" class="flex gap-1.5 overflow-x-auto pb-1">
                 {% for cat in ['Todos', 'Cortes', 'Barba', 'Combos', 'Outros'] %}
                 <button type="button" data-cat="{{ cat }}" aria-pressed="{{ 'true' if loop.first else 'false' }}"
-                    onclick="(function(btn){
-                        document.querySelectorAll('#abas-categorias button').forEach(function(b){
-                            var ativo = (b === btn);
-                            b.setAttribute('aria-pressed', ativo ? 'true' : 'false');
-                            b.className = ativo
-                                ? 'shrink-0 rounded-full px-3 py-1 text-xs font-bold bg-amber-500 text-zinc-950 border border-amber-500'
-                                : 'shrink-0 rounded-full px-3 py-1 text-xs font-bold bg-zinc-900 text-zinc-400 border border-zinc-800';
-                        });
-                        var q = (document.getElementById('busca-servicos').value || '').trim().toLowerCase();
-                        var cat = btn.dataset.cat;
-                        document.querySelectorAll('#lista-servicos label').forEach(function(el){
-                            var okCat = (cat === 'Todos') || ((el.dataset.categoria || 'Outros') === cat);
-                            var okNome = !q || (el.dataset.nome || '').indexOf(q) !== -1;
-                            el.style.display = (okCat && okNome) ? '' : 'none';
-                        });
-                    })(this)"
+                    onclick="selecionarCategoriaServico(this)"
                     class="shrink-0 rounded-full px-3 py-1 text-xs font-bold {{ 'bg-amber-500 text-zinc-950 border border-amber-500' if loop.first else 'bg-zinc-900 text-zinc-400 border border-zinc-800' }}">
                     {{ cat }}
                 </button>
@@ -138,7 +116,7 @@
                 class="flex flex-col justify-between gap-2 p-3 rounded-xl border border-zinc-800 bg-zinc-900/90 hover:border-amber-500/50 has-[:checked]:border-amber-500 has-[:checked]:bg-amber-500/10 transition cursor-pointer group">
                 <input type="checkbox" name="servico" value="{{ serv.id }}" class="sr-only peer service-checkbox"
                     data-duracao="{{ serv.duracao_minutos }}"
-                    onchange="atualizarDuracaoTotal(); atualizarHorarios()" 
+                    onchange="limparAvisoPasso(); atualizarDuracaoTotal(); atualizarHorarios()"
                     {% if serv.id in servicos_selecionados_ids %}checked{% endif %}>
                 <div class="relative h-20 w-full rounded-lg overflow-hidden bg-zinc-800 flex items-center justify-center">
                     {% if serv.imagem_url %}
@@ -167,7 +145,7 @@
             <div class="text-xs text-zinc-400">
                 ⏱️ Duração: <strong id="display-duracao" class="text-amber-400">{{ duracao_total }} min</strong>
             </div>
-            <button type="button" onclick="if(!document.querySelector('.service-checkbox:checked')){alert('Escolha ao menos um corte ou serviço.');return;} irParaPasso(2);"
+            <button type="button" onclick="avancarParaDataProfissional()"
                 class="rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2.5 text-xs font-bold text-zinc-950 transition">
                 Continuar →
             </button>
@@ -178,7 +156,7 @@
     <div id="etapa-3" hidden class="hidden space-y-3">
     <div class="rounded-2xl border border-zinc-800 bg-zinc-900 min-w-0 p-4 !opacity-100 {% if not servicos_selecionados_ids %}opacity-60 grayscale{% endif %}" id="card-horarios">
         <div class="flex justify-between items-end mb-3">
-            <h3 class="text-base font-semibold text-zinc-100">Horários disponíveis</h3>
+            <h3 id="titulo-etapa-3" tabindex="-1" class="text-base font-semibold text-zinc-100">Horários disponíveis</h3>
             <span id="contador-horarios" class="text-xs font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-1 rounded-md hidden"></span>
         </div>
 
@@ -482,7 +460,72 @@
         if (typeof atualizarHorarios === 'function') atualizarHorarios();
     }
 
+    function normalizarTextoBusca(texto) {
+        return String(texto || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .trim()
+            .toLowerCase();
+    }
+
+    function filtrarServicosCatalogo() {
+        var campo = document.getElementById('busca-servicos');
+        var q = normalizarTextoBusca(campo ? campo.value : '');
+        var catBtn = document.querySelector('#abas-categorias [aria-pressed="true"]');
+        var cat = catBtn ? catBtn.dataset.cat : 'Todos';
+        document.querySelectorAll('#lista-servicos label').forEach(function (el) {
+            var okCat = (cat === 'Todos') || ((el.dataset.categoria || 'Outros') === cat);
+            var okNome = !q || normalizarTextoBusca(el.dataset.nome).indexOf(q) !== -1;
+            el.style.display = (okCat && okNome) ? '' : 'none';
+        });
+    }
+
+    function selecionarCategoriaServico(btn) {
+        document.querySelectorAll('#abas-categorias button').forEach(function (b) {
+            var ativo = (b === btn);
+            b.setAttribute('aria-pressed', ativo ? 'true' : 'false');
+            b.className = ativo
+                ? 'shrink-0 rounded-full px-3 py-1 text-xs font-bold bg-amber-500 text-zinc-950 border border-amber-500'
+                : 'shrink-0 rounded-full px-3 py-1 text-xs font-bold bg-zinc-900 text-zinc-400 border border-zinc-800';
+        });
+        filtrarServicosCatalogo();
+    }
+
+    function mostrarAvisoPasso(mensagem) {
+        var aviso = document.getElementById('aviso-passo-agendar');
+        if (!aviso) return;
+        aviso.textContent = mensagem;
+        aviso.hidden = false;
+        aviso.focus();
+    }
+
+    function limparAvisoPasso() {
+        var aviso = document.getElementById('aviso-passo-agendar');
+        if (!aviso) return;
+        aviso.textContent = '';
+        aviso.hidden = true;
+    }
+
+    function avancarParaDataProfissional() {
+        if (!document.querySelector('.service-checkbox:checked')) {
+            mostrarAvisoPasso('Escolha ao menos um corte ou serviço.');
+            return;
+        }
+        irParaPasso(2);
+    }
+
+    function avancarParaHorarios() {
+        var barb = document.getElementById('barbeiro_input');
+        if (!barb || !barb.value) {
+            mostrarAvisoPasso('Escolha um profissional.');
+            return;
+        }
+        atualizarHorarios();
+        irParaPasso(3);
+    }
+
     function irParaPasso(passo) {
+        limparAvisoPasso();
         [1, 2, 3].forEach(function (i) {
             var el = document.getElementById('etapa-' + i);
             if (el) {
@@ -490,13 +533,21 @@
                 el.classList.toggle('hidden', i !== passo);
             }
         });
-        [1, 2, 3, 4].forEach(function (i) {
+        [1, 2, 3].forEach(function (i) {
             var bar = document.getElementById('prog-step-' + i);
             if (bar) bar.className = 'h-1.5 rounded-full ' + (i <= passo ? 'bg-amber-500' : 'bg-zinc-800');
         });
         var badge = document.getElementById('badge-passo-agendar');
-        if (badge) badge.textContent = 'Passo ' + passo + ' de 4';
+        if (badge) badge.textContent = 'Passo ' + passo + ' de 3';
         window.scrollTo({ top: 0, behavior: 'smooth' });
+        var tituloEtapa = document.getElementById('titulo-etapa-' + passo);
+        if (tituloEtapa) {
+            tituloEtapa.focus({ preventScroll: true });
+        } else {
+            var etapaAtual = document.getElementById('etapa-' + passo);
+            var focavel = etapaAtual && etapaAtual.querySelector('h2, h3, input, select, button');
+            if (focavel) focavel.focus({ preventScroll: true });
+        }
     }
 
     document.addEventListener('DOMContentLoaded', () => {

@@ -18,6 +18,12 @@ import os
 API_KEY = os.getenv("EVOLUTION_API_KEY", "iOS8d66fEr6Ou2M8nhJZRz6SKAmOGQkF")
 EVOLUTION_API_URL = os.getenv("EVOLUTION_API_URL", "http://evolution_api:8080")
 INSTANCE_NAME = os.getenv("EVOLUTION_INSTANCE_NAME") or os.getenv("INSTANCE_NAME") or "Barbearia_Dev"
+EVOLUTION_API_VERSION = (os.getenv("EVOLUTION_API_VERSION") or "v1").strip().lower()
+
+
+def _usar_evolution_v2() -> bool:
+    versao = (os.getenv("EVOLUTION_API_VERSION") or EVOLUTION_API_VERSION or "v1").strip().lower()
+    return versao in ("2", "v2")
 
 
 def _normalizar_telefone_envio(telefone: str) -> str:
@@ -106,8 +112,11 @@ async def enviar_mensagem_detalhada(telefone: str, mensagem: str) -> ResultadoEn
     tel_limpo = _normalizar_telefone_envio(telefone)
     if not tel_limpo:
         return ResultadoEnvioWhatsApp(EstadoEnvioWhatsApp.REJEITADO, "erro_inesperado")
-    payload = {"number": tel_limpo, "textMessage": {"text": mensagem},
-               "options": {"presence": "composing"}}
+    if _usar_evolution_v2():
+        payload = {"number": tel_limpo, "text": mensagem}
+    else:
+        payload = {"number": tel_limpo, "textMessage": {"text": mensagem},
+                   "options": {"presence": "composing"}}
     headers = {"apikey": API_KEY, "Content-Type": "application/json"}
     resultado = None
     try:
@@ -171,11 +180,14 @@ async def enviar_imagem_detalhada(
         media_msg["caption"] = legenda
     if nome_arquivo:
         media_msg["fileName"] = nome_arquivo
-    payload = {
-        "number": tel_limpo,
-        "options": {"delay": 1200, "presence": "composing"},
-        "mediaMessage": media_msg,
-    }
+    if _usar_evolution_v2():
+        payload = {"number": tel_limpo, **media_msg}
+    else:
+        payload = {
+            "number": tel_limpo,
+            "options": {"delay": 1200, "presence": "composing"},
+            "mediaMessage": media_msg,
+        }
     headers = {"apikey": API_KEY, "Content-Type": "application/json"}
     resultado = None
     try:
