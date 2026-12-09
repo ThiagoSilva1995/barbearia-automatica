@@ -1,0 +1,262 @@
+{% extends "base.html" %}
+{% from 'admin/alerta_promocao.html' import previa_alerta, resultado_alerta %}
+{% from 'admin/agenda_do_aviso.html' import instante_aviso, quando_avisar_texto %}
+{% block title %}Promoções{% endblock %}
+{% macro money(v) %}R$ {{ '{:.2f}'.format(v)|replace('.', ',') }}{% endmacro %}
+{% block content %}
+{% set rotulos_alvo = {'SERVICO': 'Serviço avulso', 'COMBO': 'Combo de serviços', 'PRODUTO': 'Produtos'} %}
+{% set rotulos_desconto = {'PRECO_FIXO': 'Preço promocional', 'PERCENTUAL': 'Desconto percentual', 'VALOR_DESCONTO': 'Abatimento em reais'} %}
+{% set rotulos_estado_agenda = {'ativa': 'Ativa', 'pausada': 'Pausada', 'desativada': 'Desativada', 'encerrada': 'Encerrada'} %}
+{% set app_painel = request.scope.get('app') if request.scope is defined else none %}
+{% set alerta_diario_ativo = exibir_alerta_diario|default(false) %}
+{% set ponte_avisos = none if alerta_diario_ativo else (app_painel.state.promocoes_avisos|default(none) if app_painel else none) %}
+{% set resumo_alerta_hoje = alerta_hoje_resumo if alerta_diario_ativo and alerta_hoje_resumo is defined and alerta_hoje_resumo is mapping else none %}
+{% set mapa_notificar_whatsapp = notificar_whatsapp_mapa if alerta_diario_ativo and notificar_whatsapp_mapa is defined and notificar_whatsapp_mapa is mapping else {} %}
+{% set v2_ativo = politica_versao|default(none) == 2 %}
+{% set detalhe_erro = erro_detalhe if erro_detalhe is defined and erro_detalhe is mapping else {} %}
+{% set campo_erro = detalhe_erro.get('campo') %}
+{% set erro_modalidade = v2_ativo and campo_erro == 'avisos_agenda.modalidade' %}
+{% set erro_pontual = v2_ativo and campo_erro == 'avisos_agenda.pontual_em' %}
+{% set modalidade_atual = valores.get('avisos_agenda.modalidade') or valores.get('avisos_modalidade') or 'primeira_ativacao' %}
+{% set pontual_atual = valores.get('avisos_agenda.pontual_em') if valores.get('avisos_agenda.pontual_em') is not none else (valores.get('avisos_pontual_em') or '') %}
+{% set detalhes_preenchidos = valores.get('data_inicio') or valores.get('data_fim')
+    or valores.get('hora_inicio') or valores.get('hora_fim') or valores.get('descricao')
+    or valores.get('escopo_barbeiros') == 'SELECIONADOS' or erro_pontual %}
+<div class="mx-auto max-w-6xl space-y-6">
+<header><h1 class="text-2xl font-bold">Promoções</h1><p class="text-sm text-slate-600">Defina ofertas sem alterar os preços do catálogo.</p></header>
+{% if alerta_previa|default(none) %}
+    {% call previa_alerta(alerta_previa, alerta_codigo|default(none)) %}
+    <form action="{{ alerta_previa.acao }}" method="post" class="flex flex-wrap items-center gap-3">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="alerta_acao" value="confirmar">
+        <input type="hidden" name="alerta_token" value="{{ alerta_previa.token }}">
+        <input type="hidden" name="alerta_confirmacao" value="1">
+        {% set campos = ['chave', 'versao', 'ativa'] %}
+        {% if alerta_previa.acao == '/admin/promocoes/salvar' %}
+            {% set campos = campos + ['id', 'titulo', 'descricao', 'tipo_alvo', 'tipo_desconto', 'valor_beneficio',
+                'escopo_produtos', 'escopo_barbeiros', 'data_inicio', 'data_fim', 'hora_inicio', 'hora_fim'] %}
+            {% if alerta_previa.politica_versao == 2 %}
+                {% set campos = campos + ['avisos_agenda.modalidade', 'avisos_agenda.pontual_em', 'avisos_modalidade', 'avisos_pontual_em'] %}
+            {% endif %}
+            {% for campo in ['servico_ids', 'produto_ids', 'barbeiro_ids', 'dias_semana'] %}
+                {% for valor in selecionados.get(campo, [])|sort %}
+                <input type="hidden" name="{{ campo }}" value="{{ valor }}">
+                {% endfor %}
+            {% endfor %}
+        {% endif %}
+        {% for campo in campos if campo in valores %}
+        <input type="hidden" name="{{ campo }}" value="{{ valores[campo] if valores[campo] is not none else '' }}">
+        {% endfor %}
+        <button type="submit" class="min-h-[44px] rounded bg-blue-700 px-4 py-2 text-white">
+            {%- if alerta_previa.vai_enviar -%}Ativar e programar avisos
+            {%- elif alerta_previa.politica_versao == 2 and (alerta_previa.vai_agendar|default(false) or alerta_previa.estado_programacao|default(none) == 'agendado_para_depois' or (alerta_previa.estado_agenda|default(none) == 'ativa' and alerta_previa.proximo_aviso_em|default(none))) -%}Ativar e agendar aviso
+            {%- else -%}Ativar sem aviso{%- endif -%}
+        </button>
+        <a class="inline-flex min-h-[44px] items-center px-3 text-blue-800" href="{{ alerta_previa.retorno }}">Cancelar</a>
+    </form>
+    {% endcall %}
+{% else %}
+{% if erro %}<div id="promocoes-erro" role="alert" tabindex="-1" class="scroll-mt-20 rounded-xl border border-red-300 bg-red-50 p-4 text-red-900"{% if detalhe_erro.get('codigo') %} data-erro-codigo="{{ detalhe_erro.get('codigo') }}"{% endif %}{% if campo_erro %} data-erro-campo="{{ campo_erro }}"{% endif %}>{{ erro }}</div>{% endif %}
+{% if alerta_resultado|default(none) %}
+{{ resultado_alerta(alerta_resultado) }}
+{% elif msg %}<p role="status" class="rounded-xl bg-green-50 p-4">Operação concluída.</p>{% endif %}
+{% if confirmar %}
+<section class="rounded-xl border border-red-300 bg-white p-5" aria-labelledby="promocoes-remover-titulo">
+<h2 id="promocoes-remover-titulo" class="font-bold">Remover {{ confirmar.titulo }}?</h2>
+<p>As condições já garantidas nos snapshots serão preservadas.</p>
+<form action="/admin/promocoes/remover/{{ confirmar.id }}" method="post" class="mt-3 flex flex-wrap gap-3">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="versao" value="{{ confirmar.versao }}"><input type="hidden" name="chave" value="{{ confirmar.chave }}">
+<button type="submit" class="min-h-[44px] rounded bg-red-700 px-4 text-white">Confirmar remoção</button><a href="/admin/promocoes" class="p-3">Cancelar</a>
+</form></section>
+{% endif %}
+{% if resumo_alerta_hoje %}
+<section id="promocoes-alerta-hoje" data-alerta-hoje class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm" aria-labelledby="promocoes-alerta-hoje-titulo">
+<div class="flex flex-wrap items-center justify-between gap-2">
+<div class="min-w-0">
+<h2 id="promocoes-alerta-hoje-titulo" class="text-base font-bold text-slate-900">Alerta diário no WhatsApp</h2>
+<p class="text-xs text-slate-600">Hoje ({{ resumo_alerta_hoje.data_hoje }}) · Disparo automático às {{ resumo_alerta_hoje.horario_disparo }}{% if repescagem_10h_ativa|default(false) %} (+ 10:00 se houver novidade){% endif %}</p>
+</div>
+<span class="inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-semibold {{ 'border-emerald-200 bg-emerald-50 text-emerald-800' if resumo_alerta_hoje.qtd_promocoes_hoje > 0 else 'border-slate-200 bg-slate-100 text-slate-700' }}">{% if resumo_alerta_hoje.qtd_promocoes_hoje > 0 %}{{ resumo_alerta_hoje.qtd_promocoes_hoje }} {{ 'promoção hoje' if resumo_alerta_hoje.qtd_promocoes_hoje == 1 else 'promoções hoje' }}{% else %}Sem disparo hoje{% endif %}</span>
+</div>
+<dl class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+<div class="rounded-lg bg-slate-50 px-3 py-2"><dt class="text-xs text-slate-600">Promoções válidas hoje</dt><dd data-alerta-qtd-promocoes class="mt-0.5 text-lg font-bold text-slate-900">{{ resumo_alerta_hoje.qtd_promocoes_hoje }}</dd></div>
+<div class="rounded-lg bg-slate-50 px-3 py-2"><dt class="text-xs text-slate-600">Clientes com telefone válido</dt><dd data-alerta-qtd-destinatarios class="mt-0.5 text-lg font-bold text-slate-900">{{ resumo_alerta_hoje.qtd_destinatarios_validos }}</dd></div>
+<div class="rounded-lg bg-slate-50 px-3 py-2"><dt class="text-xs text-slate-600">Enviados hoje</dt><dd data-alerta-qtd-enviados class="mt-0.5 text-lg font-bold text-slate-900">{{ resumo_alerta_hoje.qtd_enviados_hoje }}</dd></div>
+</dl>
+{% if resumo_alerta_hoje.qtd_promocoes_hoje == 0 %}
+<p data-alerta-sem-promocoes class="mt-3 text-sm text-slate-600">Nenhuma promoção ativa dispara hoje.</p>
+{% elif resumo_alerta_hoje.get('tem_banner_hoje') or resumo_alerta_hoje.get('legenda_banner_preview') or resumo_alerta_hoje.get('mensagem_preview') %}
+<details data-alerta-preview class="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+<summary class="flex min-h-[44px] cursor-pointer items-center text-sm font-semibold text-slate-800">Ver banner e legenda de hoje</summary>
+<div class="mt-3 flex flex-col items-start gap-4 md:flex-row">
+{% if resumo_alerta_hoje.get('tem_banner_hoje') %}
+<img data-alerta-preview-banner src="/admin/promocoes/banner-hoje.png" alt="Prévia do banner de promoções de hoje" loading="lazy" class="aspect-square w-full max-w-[320px] shrink-0 rounded-lg border border-slate-200 bg-slate-950 object-contain shadow-sm">
+{% endif %}
+<div class="min-w-0 flex-1 space-y-1.5">
+<p class="text-xs font-semibold uppercase tracking-wide text-slate-600">Legenda no WhatsApp</p>
+<div data-alerta-preview-texto class="whitespace-pre-wrap break-words rounded border border-slate-200 bg-white p-3 text-sm text-slate-800">{{ resumo_alerta_hoje.get('legenda_banner_preview') or resumo_alerta_hoje.get('mensagem_preview') or '' }}</div>
+</div>
+</div>
+</details>
+{% endif %}
+</section>
+{% endif %}
+<section class="rounded-xl border bg-white p-5" aria-labelledby="promocoes-form-titulo">
+<h2 id="promocoes-form-titulo" class="mb-4 text-lg font-bold">{{ 'Editar promoção' if valores.get('id') else 'Nova promoção' }}</h2>
+<form id="promocoes-form" action="/admin/promocoes/salvar" method="post" class="space-y-4">
+<input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="id" value="{{ valores.get('id', '') }}"><input type="hidden" name="versao" value="{{ valores.get('versao', '') }}">{% if valores.get('id') %}<input type="hidden" name="chave" value="{{ valores.get('chave', '') }}">{% endif %}
+<div class="grid gap-4 sm:grid-cols-2">
+<label for="promocao-titulo">Título<input id="promocao-titulo" name="titulo" required maxlength="100" value="{{ valores.get('titulo', '') }}" class="mt-1 block min-h-[44px] w-full rounded border p-2"></label>
+<label for="promocao-alvo">Aplicar em<select id="promocao-alvo" name="tipo_alvo" class="mt-1 block min-h-[44px] w-full rounded border p-2">{% for v,t in rotulos_alvo.items() %}<option value="{{ v }}" {% if valores.get('tipo_alvo') == v %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+<label for="promocao-desconto">Tipo de oferta<select id="promocao-desconto" name="tipo_desconto" class="mt-1 block min-h-[44px] w-full rounded border p-2">{% for v,t in rotulos_desconto.items() %}<option value="{{ v }}" {% if valores.get('tipo_desconto') == v %}selected{% endif %}>{{ t }}</option>{% endfor %}</select></label>
+<label for="promocao-valor">Valor em reais ou percentual<input id="promocao-valor" name="valor_beneficio" type="number" step="0.01" min="0" required value="{{ valores.get('valor_beneficio', '') }}" class="mt-1 block min-h-[44px] w-full rounded border p-2"></label>
+</div>
+<fieldset data-promocao-servicos class="rounded border p-3"><legend class="font-semibold">Serviços — um para avulso, dois ou mais para combo</legend><div class="grid gap-2 sm:grid-cols-2">{% for item in servicos %}<label class="flex min-h-[44px] items-center gap-2"><input type="checkbox" name="servico_ids" value="{{ item.id }}" {% if item.id|string in selecionados.get('servico_ids', []) %}checked{% endif %}>{{ item.nome }} — {{ money(item.preco) }}</label>{% else %}<p>Nenhum serviço cadastrado.</p>{% endfor %}</div></fieldset>
+<div data-promocao-produtos>
+<div class="grid gap-4 sm:grid-cols-2">
+<label for="promocao-escopo-produtos">Abrangência em produtos<select id="promocao-escopo-produtos" name="escopo_produtos" class="mt-1 block min-h-[44px] w-full rounded border p-2"><option value="TODOS">Todos os produtos</option><option value="SELECIONADOS" {% if valores.get('escopo_produtos') == 'SELECIONADOS' %}selected{% endif %}>Somente selecionados</option></select></label>
+<fieldset data-promocao-produtos-selecionados class="rounded border p-3"><legend>Produtos selecionados</legend>{% for item in produtos %}<label class="flex min-h-[44px] items-center gap-2"><input type="checkbox" name="produto_ids" value="{{ item.id }}" {% if item.id|string in selecionados.get('produto_ids', []) %}checked{% endif %}>{{ item.nome }}</label>{% endfor %}</fieldset>
+</div>
+</div>
+<fieldset class="rounded border p-3"><legend class="font-semibold">Dias da semana — vazio vale para todos</legend><div class="flex flex-wrap gap-3">{% for nome in ['Segunda','Terça','Quarta','Quinta','Sexta','Sábado','Domingo'] %}<label class="flex min-h-[44px] items-center gap-2"><input type="checkbox" name="dias_semana" value="{{ loop.index0 }}" {% if loop.index0|string in selecionados.get('dias_semana', []) %}checked{% endif %}>{{ nome }}</label>{% endfor %}</div></fieldset>
+<details{% if detalhes_preenchidos %} open{% endif %} class="rounded border p-3"><summary class="min-h-[44px] cursor-pointer font-semibold">Período, horário, profissional e descrição (opcionais)</summary>
+<div class="mt-3 grid gap-4 sm:grid-cols-2">
+{% for campo,rotulo in [('data_inicio','Data inicial'),('data_fim','Data final')] %}<label for="promocao-{{ campo }}">{{ rotulo }}<input id="promocao-{{ campo }}" type="date" name="{{ campo }}" value="{{ valores.get(campo) or '' }}" class="mt-1 block min-h-[44px] w-full rounded border p-2"></label>{% endfor %}
+{% for campo,rotulo in [('hora_inicio','Horário inicial'),('hora_fim','Horário final')] %}<label for="promocao-{{ campo }}">{{ rotulo }}<input id="promocao-{{ campo }}" type="time" name="{{ campo }}" value="{{ (valores.get(campo)|string)[:5] if valores.get(campo) else '' }}" class="mt-1 block min-h-[44px] w-full rounded border p-2"></label>{% endfor %}
+<label for="promocao-escopo-barbeiros">Profissionais<select id="promocao-escopo-barbeiros" name="escopo_barbeiros" class="mt-1 block min-h-[44px] w-full rounded border p-2"><option value="TODOS">Todos os profissionais</option><option value="SELECIONADOS" {% if valores.get('escopo_barbeiros') == 'SELECIONADOS' %}selected{% endif %}>Somente selecionados</option></select></label>
+<fieldset class="rounded border p-3"><legend>Profissionais selecionados</legend>{% for item in barbeiros %}<label class="flex min-h-[44px] items-center gap-2"><input type="checkbox" name="barbeiro_ids" value="{{ item.id }}" {% if item.id|string in selecionados.get('barbeiro_ids', []) %}checked{% endif %}>{{ item.nome }}</label>{% endfor %}</fieldset>
+<label for="promocao-descricao" class="sm:col-span-2">Descrição<textarea id="promocao-descricao" name="descricao" maxlength="2000" class="mt-1 block w-full rounded border p-2">{{ valores.get('descricao') or '' }}</textarea></label>
+</div></details>
+{% if v2_ativo %}
+<fieldset data-promocao-avisos-agenda class="space-y-3 rounded border border-slate-300 bg-slate-50/50 p-3">
+<legend class="px-1 font-semibold text-slate-900">Programação de avisos por WhatsApp</legend>
+<div class="grid gap-4 sm:grid-cols-2">
+<div class="min-w-0">
+<label for="promocao-avisos-modalidade" class="block text-sm font-medium text-slate-900">Quando avisar
+<select id="promocao-avisos-modalidade" name="avisos_agenda.modalidade"
+    class="mt-1 block min-h-[44px] w-full rounded border {{ 'border-red-500 bg-red-50' if erro_modalidade else 'border-slate-300 bg-white' }} p-2"
+    {% if erro_modalidade %}aria-invalid="true" aria-describedby="promocao-avisos-modalidade-erro promocao-avisos-modalidade-ajuda"{% else %}aria-describedby="promocao-avisos-modalidade-ajuda"{% endif %}>
+<option value="primeira_ativacao" {% if modalidade_atual == 'primeira_ativacao' %}selected{% endif %}>Na primeira ativação (disparo único)</option>
+<option value="semanal" {% if modalidade_atual == 'semanal' %}selected{% endif %}>Semanal — toda segunda-feira às 08:00</option>
+<option value="pontual" {% if modalidade_atual == 'pontual' %}selected{% endif %}>Pontual (promoção relâmpago)</option>
+<option value="desativado" {% if modalidade_atual == 'desativado' %}selected{% endif %}>Desativado (ativar sem aviso)</option>
+{% if modalidade_atual not in ('primeira_ativacao', 'semanal', 'pontual', 'desativado') %}<option value="{{ modalidade_atual }}" selected>{{ modalidade_atual }} (inválida)</option>{% endif %}
+</select></label>
+{% if erro_modalidade %}<p id="promocao-avisos-modalidade-erro" role="alert" class="mt-1 text-sm font-medium text-red-800">{{ erro }}</p>{% endif %}
+<p id="promocao-avisos-modalidade-ajuda" class="mt-1 text-xs text-slate-600">Define quando o aviso entra na fila, sem alterar a validade do desconto. Janela V2: 08:00 às 19:00 (America/Sao_Paulo).</p>
+</div>
+<div data-promocao-avisos-pontual class="min-w-0"{% if modalidade_atual != 'pontual' and not erro_pontual %} hidden{% endif %}>
+<label for="promocao-avisos-pontual-em" class="block text-sm font-medium text-slate-900">Data e hora do aviso pontual
+<input id="promocao-avisos-pontual-em" name="avisos_agenda.pontual_em" type="datetime-local" value="{{ pontual_atual }}"
+    {% if modalidade_atual != 'pontual' and not erro_pontual %}disabled{% endif %}
+    class="mt-1 block min-h-[44px] w-full rounded border {{ 'border-red-500 bg-red-50' if erro_pontual else 'border-slate-300 bg-white' }} p-2"
+    {% if erro_pontual %}aria-invalid="true" aria-describedby="promocao-avisos-pontual-erro promocao-avisos-pontual-ajuda"{% else %}aria-describedby="promocao-avisos-pontual-ajuda"{% endif %}>
+</label>
+{% if erro_pontual %}<p id="promocao-avisos-pontual-erro" role="alert" class="mt-1 text-sm font-medium text-red-800">{{ erro }}</p>{% endif %}
+<p id="promocao-avisos-pontual-ajuda" class="mt-1 text-xs text-slate-600">Fuso America/Sao_Paulo, entre 08:00 e 19:00, no futuro e estritamente antes do término do desconto.</p>
+</div>
+</div>
+</fieldset>
+{% endif %}
+{% if ponte_avisos.antes_operacao is not defined %}<input type="hidden" name="ativa" value="0">{% endif %}
+<label class="flex min-h-[44px] items-center gap-2"><input type="checkbox" name="ativa" value="1" {% if valores.get('ativa', not valores.get('id') and 'titulo' not in valores) in [True, '1'] %}checked{% endif %}>Promoção ativa</label>
+{% if alerta_diario_ativo %}
+<input type="hidden" name="notificar_whatsapp" value="0">
+<label for="promocao-notificar-whatsapp" class="flex min-h-[44px] items-center gap-2"><input id="promocao-notificar-whatsapp" type="checkbox" name="notificar_whatsapp" value="1" {% if valores.get('notificar_whatsapp', '1') in [True, '1'] %}checked{% endif %}>Enviar alerta no WhatsApp às 08h nos dias desta promoção</label>
+{% endif %}
+<p class="text-sm text-slate-600">Preço fixo e abatimento em produtos valem por unidade. Percentuais são calculados no total da linha. Ofertas não se acumulam sobre o mesmo item.</p>
+<div class="flex flex-wrap gap-3"><button type="submit" class="min-h-[44px] rounded bg-blue-700 px-4 text-white">Salvar promoção</button><a href="/admin/promocoes" class="p-3">Limpar edição</a></div>
+</form></section>
+<section class="space-y-3" aria-labelledby="promocoes-lista-titulo"><h2 id="promocoes-lista-titulo" class="text-lg font-bold">Promoções cadastradas — {{ paginacao.total }}</h2>
+{% for p in promocoes %}<article class="rounded-xl border bg-white p-4"><div class="flex flex-wrap items-start justify-between gap-3"><div class="min-w-0 flex-1"><h3 class="break-words font-bold">{{ p.titulo }}</h3>
+<p>{{ rotulos_alvo.get(p.tipo_alvo, p.tipo_alvo) }} · {{ rotulos_desconto.get(p.tipo_desconto, p.tipo_desconto) }} · {% if p.tipo_desconto == 'PERCENTUAL' %}{{ '{:.2f}'.format(p.valor_beneficio)|replace('.', ',') }}%{% else %}{{ money(p.valor_beneficio) }}{% endif %} · {{ 'Ativa' if p.ativa else 'Pausada' }}</p>
+{% if p.descricao %}<p class="whitespace-pre-line break-words">{{ p.descricao }}</p>{% endif %}{% if p.requer_revisao %}<p class="text-amber-900">Revise os vínculos antes de ativar.</p>{% endif %}
+{% if alerta_diario_ativo %}
+{% set whatsapp_ativo = mapa_notificar_whatsapp.get(p.id, True) %}
+{% if whatsapp_ativo and p.ativa %}
+<p class="mt-1.5"><span data-promocao-whatsapp-badge="ativo" class="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-800">WhatsApp 08h: Ativo</span></p>
+{% elif whatsapp_ativo %}
+<p class="mt-1.5"><span data-promocao-whatsapp-badge="pausado" class="inline-flex items-center rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">WhatsApp 08h: Pausado</span></p>
+{% else %}
+<p class="mt-1.5"><span data-promocao-whatsapp-badge="desligado" class="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">WhatsApp 08h: Desligado</span></p>
+{% endif %}
+{% endif %}
+{% set resumo_v2 = promocoes_avisos_v2.get(p.id) if v2_ativo and promocoes_avisos_v2 is defined and promocoes_avisos_v2 is mapping else none %}
+{% if resumo_v2 %}
+<dl data-promocao-aviso-v2="{{ p.id }}" class="mt-2 grid gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800 sm:grid-cols-3">
+<div class="min-w-0"><dt class="font-semibold text-slate-900">Quando avisar</dt><dd data-promocao-quando-avisar class="mt-0.5 break-words">{{ quando_avisar_texto(resumo_v2.avisos_agenda) }}</dd></div>
+<div class="min-w-0"><dt class="font-semibold text-slate-900">Próximo aviso</dt><dd data-promocao-proximo-aviso class="mt-0.5 break-words">{% if resumo_v2.proximo_aviso_em %}{{ instante_aviso(resumo_v2.proximo_aviso_em, resumo_v2.avisos_agenda.fuso) }}{% if resumo_v2.ocorrencia and 'reativacao' in resumo_v2.ocorrencia.origens %}<span class="block text-slate-600">Aviso de reativação.</span>{% endif %}{% elif resumo_v2.estado_agenda == 'pausada' %}Programação pausada.{% elif resumo_v2.estado_agenda == 'desativada' %}Avisos desativados.{% elif resumo_v2.estado_agenda == 'encerrada' %}Programação encerrada.{% else %}Sem próximo aviso programado.{% endif %}</dd></div>
+<div class="min-w-0"><dt class="font-semibold text-slate-900">Estado da programação</dt><dd data-promocao-estado-agenda="{{ resumo_v2.estado_agenda }}" class="mt-0.5 font-medium text-slate-900">{{ rotulos_estado_agenda.get(resumo_v2.estado_agenda, resumo_v2.estado_agenda) }}</dd></div>
+</dl>
+{% endif %}</div>
+<div class="flex flex-wrap items-center gap-2"><form action="/admin/promocoes/{{ p.id }}/alternar" method="post"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="versao" value="{{ p.versao }}"><input type="hidden" name="chave" value="{{ p.chave }}"><input type="hidden" name="ativa" value="{{ '0' if p.ativa else '1' }}"><button type="submit" class="min-h-[44px] rounded border px-3">{{ 'Pausar' if p.ativa else 'Ativar' }}</button></form><a href="/admin/promocoes?editar={{ p.id }}" class="p-3 text-blue-800">Editar</a><a href="/admin/promocoes/remover/{{ p.id }}" class="p-3 text-red-800">Remover</a></div></div></article>{% else %}<p class="rounded-xl border bg-white p-5">Nenhuma promoção cadastrada.</p>{% endfor %}
+<nav aria-label="Páginas de promoções" class="flex flex-wrap gap-4">{% if paginacao.tem_anterior %}<a class="p-3 text-blue-800" href="/admin/promocoes?pagina={{ paginacao.pagina-1 }}">Anterior</a>{% endif %}<span class="p-3">Página {{ paginacao.pagina }} de {{ paginacao.total_paginas }}</span>{% if paginacao.tem_proxima %}<a class="p-3 text-blue-800" href="/admin/promocoes?pagina={{ paginacao.pagina+1 }}">Próxima</a>{% endif %}</nav>
+</section>
+{% if v2_ativo %}
+{% set res_tem_horarios = alerta_resultado|default(none) and alerta_resultado.politica_versao == 2 and alerta_resultado.avisos_agenda and alerta_resultado.validade_desconto and (alerta_resultado.proximo_aviso_em or alerta_resultado.avisos_agenda.pontual_em) %}
+{% set ns_v2 = namespace(carregar_horarios=false) %}
+{% if promocoes_avisos_v2 is defined and promocoes_avisos_v2 is mapping %}
+    {% for _, item_v2 in promocoes_avisos_v2.items() %}
+        {% if item_v2.proximo_aviso_em or (item_v2.avisos_agenda and item_v2.avisos_agenda.pontual_em) %}
+            {% set ns_v2.carregar_horarios = true %}
+        {% endif %}
+    {% endfor %}
+{% endif %}
+{% if ns_v2.carregar_horarios and not res_tem_horarios %}<script src="/static/js/promocoes_horarios_avisos.js" defer></script>{% endif %}
+{% endif %}
+{% endif %}
+</div>
+<script>
+    (() => {
+        const erroBanner = document.getElementById('promocoes-erro');
+        const campoErro = erroBanner?.dataset.erroCampo;
+        const form = document.getElementById('promocoes-form');
+        if (form) {
+            const alvo = document.getElementById('promocao-alvo');
+            const escopoProdutos = document.getElementById('promocao-escopo-produtos');
+            const servicos = form.querySelector('[data-promocao-servicos]');
+            const produtos = form.querySelector('[data-promocao-produtos]');
+            const produtosSelecionados = form.querySelector('[data-promocao-produtos-selecionados]');
+            const modalidade = document.getElementById('promocao-avisos-modalidade');
+            const pontualBox = form.querySelector('[data-promocao-avisos-pontual]');
+            const pontualInput = document.getElementById('promocao-avisos-pontual-em');
+
+            function atualizarCamposPorAlvo() {
+                const ofertaDeProdutos = alvo.value === 'PRODUTO';
+                servicos.hidden = ofertaDeProdutos;
+                produtos.hidden = !ofertaDeProdutos;
+                produtosSelecionados.hidden = escopoProdutos.value !== 'SELECIONADOS';
+            }
+
+            function atualizarCamposAgenda(manterErroPontual = false) {
+                if (!modalidade || !pontualBox || !pontualInput) return;
+                const mostrarPontual = modalidade.value === 'pontual'
+                    || (manterErroPontual && campoErro === 'avisos_agenda.pontual_em');
+                pontualBox.hidden = !mostrarPontual;
+                pontualInput.disabled = !mostrarPontual;
+            }
+
+            alvo.addEventListener('change', atualizarCamposPorAlvo);
+            escopoProdutos.addEventListener('change', atualizarCamposPorAlvo);
+            atualizarCamposPorAlvo();
+            if (modalidade) {
+                modalidade.addEventListener('change', () => atualizarCamposAgenda(false));
+                atualizarCamposAgenda(true);
+            }
+        }
+
+        const mapaCampoErro = {
+            'avisos_agenda.pontual_em': 'promocao-avisos-pontual-em',
+            'avisos_agenda.modalidade': 'promocao-avisos-modalidade',
+        };
+        const alvoErro = campoErro && mapaCampoErro[campoErro]
+            ? document.getElementById(mapaCampoErro[campoErro])
+            : null;
+        const foco = document.querySelector('#promocoes-alerta-revisao')
+            || document.querySelector('#promocoes-alerta-titulo, #promocoes-alerta-resultado-titulo')
+            || (alvoErro && !alvoErro.disabled ? alvoErro : null)
+            || erroBanner;
+        foco?.focus();
+    })();
+</script>
+{% endblock %}

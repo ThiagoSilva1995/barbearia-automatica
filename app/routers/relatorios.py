@@ -1,15 +1,13 @@
-from fastapi import APIRouter, Request, Depends, status, Query
+from fastapi import APIRouter, Request, Depends, status, Query, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta, date
 import pytz
-from sqlalchemy import select, func, distinct
 
 from app.database import get_db
-from app.models import Cliente, Agendamento, Servico, Produto, Barbeiro
-from app.models.servico import agendamento_servico
-from app.models.produto import agendamento_produto
+from app.core.auth import has_management_access
+from app.services.relatorio_financeiro_service import consultar_relatorio_financeiro
 
 router = APIRouter()
 templates = Jinja2Templates(directory="app/templates")
@@ -23,8 +21,8 @@ async def estatisticas(
     inicio: str = Query(None),
     fim: str = Query(None),
 ):
-    # Segurança: Apenas Admin pode ver relatórios financeiros detalhados
-    if request.session.get("user_role") != "admin":
+    # Segurança: administração e superadministração, conforme regra aprovada
+    if not has_management_access(request):
         return RedirectResponse(
             url="/login?erro=Acesso+restrito+apenas+para+Administradores",
             status_code=status.HTTP_303_SEE_OTHER,
@@ -64,123 +62,37 @@ async def estatisticas(
             data_fim = hoje
             periodo_atual = "ano"
 
-    # Função auxiliar para calcular receita GERAL (Cortes + Produtos * Qtd)
-    async def calcular_receita_periodo(d_ini, d_fim):
-        try:
-            # Cortes
-            stmt_cortes = (
-                select(func.sum(Servico.preco))
-                .select_from(Agendamento)
-                .join(
-                    agendamento_servico,
-                    Agendamento.id == agendamento_servico.c.agendamento_id,
-                )
-                .join(Servico, agendamento_servico.c.servico_id == Servico.id)
-                .where(
-                    Agendamento.pago == True,
-                    Agendamento.data >= d_ini,
-                    Agendamento.data <= d_fim,
-                )
-            )
-            v_c = float((await db.execute(stmt_cortes)).scalar() or 0.0)
-
-            # Produtos (Preço * Quantidade)
-            stmt_prod = (
-                select(func.sum(Produto.preco * agendamento_produto.c.quantidade))
-                .select_from(Agendamento)
-                .join(
-                    agendamento_produto,
-                    Agendamento.id == agendamento_produto.c.agendamento_id,
-                )
-                .join(Produto, agendamento_produto.c.produto_id == Produto.id)
-                .where(
-                    Agendamento.pago == True,
-                    Agendamento.data >= d_ini,
-                    Agendamento.data <= d_fim,
-                )
-            )
-            v_p = float((await db.execute(stmt_prod)).scalar() or 0.0)
-
-            return v_c, v_p, v_c + v_p
-        except Exception as e:
-            print(f"Erro stats: {e}")
-            return 0.0, 0.0, 0.0
-
-    # 1. Totais Gerais do Período Selecionado (Cards Superiores)
-    cortes, prods, total_geral = await calcular_receita_periodo(data_ini, data_fim)
-
-    # Contagem de atendimentos
-    stmt_count = select(func.count(distinct(Agendamento.id))).where(
-        Agendamento.pago == True,
-        Agendamento.data >= data_ini,
-        Agendamento.data <= data_fim,
-    )
-    qtd_atendimentos = (await db.execute(stmt_count)).scalar() or 0
-
-    # 2. Totais Fixos (Semana e Mês Atuais) para visão geral
-    cortes_sem, prods_sem, total_sem = await calcular_receita_periodo(
-        inicio_semana, hoje
-    )
-    cortes_mes, prods_mes, total_mes = await calcular_receita_periodo(inicio_mes, hoje)
-
-    # 3. Desempenho por Barbeiro (APENAS CORTES/SERVIÇOS)
-    # Query para Semana (Somente Serviços)
-    stmt_barb_sem = (
-        select(Barbeiro.nome, func.coalesce(func.sum(Servico.preco), 0).label("total"))
-        .select_from(Barbeiro)
-        .outerjoin(
-            Agendamento,
-            (Agendamento.barbeiro_id == Barbeiro.id)
-            & (Agendamento.pago == True)
-            & (Agendamento.data >= inicio_semana)
-            & (Agendamento.data <= hoje),
+    try:
+        financeiro = await consultar_relatorio_financeiro(
+            db, periodos={"periodo": (data_ini, data_fim), "semana": (inicio_semana, hoje),
+                          "mes": (inicio_mes, hoje)},
+            historico_habilitado=(getattr(request.app.state,"registro_financeiro",None) is not None
+                or getattr(request.app.state,"promocoes_caixa",None) is not None),
+            **({"promocoes_habilitadas":True} if getattr(request.app.state,"promocoes_caixa",None) is not None else {}),
         )
-        .outerjoin(
-            agendamento_servico, Agendamento.id == agendamento_servico.c.agendamento_id
-        )
-        .outerjoin(Servico, agendamento_servico.c.servico_id == Servico.id)
-        .group_by(Barbeiro.id, Barbeiro.nome)
-        .order_by(func.sum(Servico.preco).desc())
-    )
-    res_barb_sem = await db.execute(stmt_barb_sem)
-    dados_semana = res_barb_sem.fetchall()
-
-    # Query para Mês (Somente Serviços)
-    stmt_barb_mes = (
-        select(Barbeiro.nome, func.coalesce(func.sum(Servico.preco), 0).label("total"))
-        .select_from(Barbeiro)
-        .outerjoin(
-            Agendamento,
-            (Agendamento.barbeiro_id == Barbeiro.id)
-            & (Agendamento.pago == True)
-            & (Agendamento.data >= inicio_mes)
-            & (Agendamento.data <= hoje),
-        )
-        .outerjoin(
-            agendamento_servico, Agendamento.id == agendamento_servico.c.agendamento_id
-        )
-        .outerjoin(Servico, agendamento_servico.c.servico_id == Servico.id)
-        .group_by(Barbeiro.id, Barbeiro.nome)
-        .order_by(func.sum(Servico.preco).desc())
-    )
-    res_barb_mes = await db.execute(stmt_barb_mes)
-    dados_mes = res_barb_mes.fetchall()
-
-    # Unir dados em um dicionário fácil para o template
+    except Exception:
+        raise HTTPException(status_code=503, detail="Não foi possível consultar o relatório financeiro. Tente novamente.") from None
+    selecionado = financeiro["periodo"]
+    # Compatibilidade com a tela atual: totais combinados nos nomes existentes.
+    # A distinção e os valores exatos estão no novo contexto financeiro.
+    cortes = float(selecionado["registrado"]["servicos"] + selecionado["estimado"]["servicos"])
+    prods = float(selecionado["registrado"]["produtos"] + selecionado["estimado"]["produtos"])
+    total_geral = float(selecionado["total"])
+    qtd_atendimentos = selecionado["atendimentos"]
+    total_sem = float(financeiro["semana"]["total"])
+    total_mes = float(financeiro["mes"]["total"])
     desempenho_barbeiros = {}
-    for nome, val in dados_semana:
-        desempenho_barbeiros[nome] = {"semana": float(val), "mes": 0.0}
-
-    for nome, val in dados_mes:
-        if nome in desempenho_barbeiros:
-            desempenho_barbeiros[nome]["mes"] = float(val)
-        else:
-            desempenho_barbeiros[nome] = {"semana": 0.0, "mes": float(val)}
+    for profissional in financeiro["barbeiros"]:
+        valores = desempenho_barbeiros.setdefault(profissional["barbeiro_nome"], {"semana": 0.0, "mes": 0.0})
+        for periodo in ("semana", "mes"):
+            valores[periodo] += float(profissional[periodo]["total"])
 
     return templates.TemplateResponse(
         "estatisticas.html",
         {
             "request": request,
+            "financeiro": financeiro,
+            "exibir_promocoes_relatorio":getattr(request.app.state,"promocoes_caixa",None) is not None,
             "hoje": hoje,
             "inicio_semana": inicio_semana,
             "inicio_mes": inicio_mes,

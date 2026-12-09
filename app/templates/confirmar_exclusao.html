@@ -1,0 +1,15 @@
+{% extends base_template %}
+{% block title %}{{ titulo }}{% endblock %}
+{% block content %}
+<section class="mx-auto max-w-xl rounded-xl bg-white p-6 shadow" aria-labelledby="confirmar-exclusao-titulo">
+    <h1 id="confirmar-exclusao-titulo" class="text-xl font-bold">{{ titulo }}</h1>
+    <p class="my-4">{{ descricao }}</p>
+    <p class="mb-4 text-sm text-gray-600">A alteração será realizada somente após confirmar.</p>
+    <form method="post" action="{{ acao }}" id="confirmar-exclusao-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% for nome, valor in campos_retorno.items() %}<input type="hidden" name="{{ nome }}" value="{{ valor }}">{% endfor %}
+        <button type="submit" class="rounded-lg bg-red-600 px-4 py-3 font-semibold text-white">Confirmar</button>
+        <a href="{{ cancelar_url }}" class="inline-block px-4 py-3">Voltar sem alterar</a>
+    </form>
+</section>
+{% endblock %}

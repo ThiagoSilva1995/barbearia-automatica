@@ -1,8 +1,8 @@
 <!DOCTYPE html>
-<html lang="pt-BR">
+<html lang="pt-BR" class="cliente-documento">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Barbearia do Thales{% endblock %}</title>
     
     <!-- Tailwind e Font Awesome -->
@@ -10,17 +10,17 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 
     <style>
-        body { 
-            background-color: #f8fafc; 
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; 
+        body {
+            background-color: #09090b;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
             -webkit-tap-highlight-color: transparent;
         }
-        
+
         /* Estilos Globais */
-        .glass-header { 
-            background: rgba(255, 255, 255, 0.95); 
-            backdrop-filter: blur(10px); 
-            border-bottom: 1px solid #e2e8f0; 
+        .glass-header {
+            background: rgba(24, 24, 27, 0.94);
+            backdrop-filter: blur(10px);
+            border-bottom: 1px solid #27272a;
         }
         
         .btn-primary { 
@@ -73,52 +73,104 @@
             background: #94a3b8; 
         }
     </style>
+    <link rel="stylesheet" href="/static/css/area_cliente.css">
 </head>
 
-<body class="min-h-screen flex flex-col text-slate-800">
+<body class="cliente-area min-h-screen flex flex-col bg-zinc-950 text-zinc-100">
 
-    <!-- Header Fixo Compacto -->
-    <header class="glass-header sticky top-0 z-50 px-4 py-3 flex justify-between items-center shadow-sm">
+    <!-- Fundo de Barbearia em todas as telas do cliente -->
+    <div class="fixed inset-0 -z-10 bg-cover bg-center bg-no-repeat"
+         style="background-image: url('/static/img/banner_fundo_barbearia.jpg');">
+        <div class="absolute inset-0 bg-zinc-950/82 backdrop-blur-[2px]"></div>
+    </div>
+
+    {% if request.session.get('cliente_id') %}
+    <!-- Header Fixo Compacto (somente após login) -->
+    <header class="glass-header sticky top-0 z-50 border-b border-zinc-800 bg-zinc-900/95 px-4 py-2.5 sm:px-6 flex flex-wrap gap-2 justify-between items-center shadow-sm">
         <div class="flex items-center gap-2.5">
-            <div class="w-8 h-8 bg-blue-600 rounded-full flex items-center justify-center text-white text-sm font-bold shadow-md flex-shrink-0">
-                💈
+            <div class="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 text-sm font-bold flex-shrink-0">
+                <i class="fas fa-cut" aria-hidden="true"></i>
             </div>
             <div class="leading-tight">
-                <h1 class="text-sm font-bold text-slate-900">Barbearia do Thales</h1>
-                <p class="text-[10px] text-slate-500 font-medium uppercase tracking-wide">Agendamento Online</p>
+                <h1 class="text-sm font-bold text-amber-400 uppercase tracking-wide">Barbearia do Thales</h1>
+                <p class="text-xs text-zinc-400 font-medium">Agendamento online</p>
             </div>
         </div>
         
-        <!-- Botões de Ação (Só aparecem se logado) -->
-        {% if request.session.get('cliente_id') %}
         <div class="flex items-center gap-2">
-            <!-- Nome do Cliente (Opcional, aparece apenas em telas maiores se quiser) -->
-            <span class="hidden sm:block text-xs font-bold text-slate-600 mr-1">
-                Olá, {{ request.session.get('cliente_nome', 'Cliente').split()[0] }}
+            <span class="hidden sm:block text-xs font-bold text-zinc-300 mr-1">
+                {% set _partes_nome = (request.session.get('cliente_nome') or 'Cliente').strip().split() %}
+                Olá, {{ _partes_nome[0] if _partes_nome else 'Cliente' }}
             </span>
 
-            <!-- Botão Início (Leva para Meus Agendamentos) -->
-            <a href="/cliente/meus-agendamentos" class="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-600 hover:bg-blue-50 hover:text-blue-600 transition" title="Meus Agendamentos">
+            <a href="/cliente/meus-agendamentos" class="w-10 h-10 shrink-0 rounded-lg bg-zinc-800 flex items-center justify-center text-zinc-200 hover:bg-amber-500 hover:text-zinc-950 transition" title="Meus Agendamentos">
                 <i class="fas fa-home text-xs"></i>
             </a>
             
             <!-- Botão Sair -->
-            <a href="/cliente/sair" class="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center text-slate-500 hover:bg-red-50 hover:text-red-500 transition" title="Sair">
+            <a href="/cliente/sair" class="w-11 h-11 shrink-0 rounded-full bg-zinc-800 flex items-center justify-center text-zinc-200 hover:bg-red-500/20 hover:text-red-300 focus-visible:outline-amber-500 transition" title="Sair">
                 <i class="fas fa-sign-out-alt text-xs"></i>
             </a>
         </div>
-        {% endif %}
     </header>
+    {% endif %}
 
     <!-- Conteúdo Principal -->
-    <main class="flex-grow w-full max-w-lg mx-auto p-4 pb-24">
+    <main class="flex-grow w-full {% block content_width %}max-w-lg{% endblock %} mx-auto p-4 pb-12 sm:px-6 sm:pt-6 {% if not request.session.get('cliente_id') %}flex flex-col justify-center{% endif %}">
         {% block content %}{% endblock %}
     </main>
 
     <!-- Rodapé Discreto -->
-    <footer class="text-center py-6 text-xs text-slate-400">
+    <footer class="text-center py-6 text-xs text-zinc-400">
         <p>&copy; 2026 Barbearia do Thales</p>
     </footer>
+
+    <script>
+        (function () {
+            document.addEventListener('submit', function (e) {
+                if (e.defaultPrevented) return;
+                const form = e.target;
+                if (!form || !(form instanceof HTMLFormElement)) return;
+                if ((form.method || '').toLowerCase() !== 'post') return;
+                if (form.dataset.emEnvio === '1') {
+                    e.preventDefault();
+                    return;
+                }
+                form.dataset.emEnvio = '1';
+                const submitBtn = e.submitter || form.querySelector('button[type="submit"], input[type="submit"]');
+                if (submitBtn && !submitBtn.disabled) {
+                    if (submitBtn.tagName === 'INPUT') {
+                        submitBtn.dataset.originalValue = submitBtn.value;
+                        submitBtn.value = 'Processando...';
+                    } else {
+                        submitBtn.dataset.originalText = submitBtn.textContent;
+                        submitBtn.textContent = 'Processando...';
+                    }
+                    submitBtn.disabled = true;
+                    submitBtn.setAttribute('aria-busy', 'true');
+                    submitBtn.classList.add('opacity-75', 'cursor-not-allowed');
+                }
+            });
+
+            window.addEventListener('pageshow', function () {
+                document.querySelectorAll('form[data-em-envio="1"]').forEach(function (form) {
+                    delete form.dataset.emEnvio;
+                    form.querySelectorAll('button[aria-busy="true"], input[aria-busy="true"]').forEach(function (btn) {
+                        btn.disabled = false;
+                        btn.removeAttribute('aria-busy');
+                        btn.classList.remove('opacity-75', 'cursor-not-allowed');
+                        if (btn.tagName === 'INPUT' && btn.dataset.originalValue !== undefined) {
+                            btn.value = btn.dataset.originalValue;
+                            delete btn.dataset.originalValue;
+                        } else if (btn.dataset.originalText !== undefined) {
+                            btn.textContent = btn.dataset.originalText;
+                            delete btn.dataset.originalText;
+                        }
+                    });
+                });
+            });
+        })();
+    </script>
 
 </body>
 </html>

@@ -1,60 +1,91 @@
-version: '3.8'
-
 services:
-  app:
-    build: .
-    container_name: barbearia_app
-    restart: always
-    ports:
-      - "8000:8000"
-    env_file: .env
-    environment:
-      - TZ=America/Sao_Paulo  # ✅ Variável MAIÚSCULA para fuso horário
-      - BASE_URL=${BASE_URL:-http://localhost:8000}
-    depends_on:
-      - db
-      - evolution_api
-    volumes:
-      - /etc/localtime:/etc/localtime:ro  # ✅ Sincroniza hora com o PC Windows/Linux
-    networks:
-      - barbearia_net
-
-  db:
+  postgres:
     image: postgres:15-alpine
-    container_name: barbearia_db
-    restart: always
+    container_name: barbearia_postgres
+    restart: unless-stopped
     environment:
-      - POSTGRES_USER=user
-      - POSTGRES_PASSWORD=senha123
-      - POSTGRES_DB=barbearia_db
-      - TZ=America/Sao_Paulo  # ✅ Banco também no horário de Brasília
+      POSTGRES_USER: ${POSTGRES_USER:-barbearia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}
+      POSTGRES_DB: ${POSTGRES_DB:-barbearia_db}
+      TZ: ${TZ:-America/Sao_Paulo}
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - /etc/localtime:/etc/localtime:ro  # ✅ Sincroniza hora
-    networks:
-      - barbearia_net
+      - ./docker/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-barbearia} -d ${POSTGRES_DB:-barbearia_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   evolution_api:
-    image: evoapicloud/evolution-api:v1.8.0
-    container_name: evolution_api
-    restart: always
+    image: evoapicloud/evolution-api:v2.3.7
+    container_name: barbearia_evolution
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
-      - "8080:8080"
+      - "127.0.0.1:${EVOLUTION_PORT:-8080}:8080"
     environment:
-      - SERVER_URL=http://104.197.162.83:8080
-      - DATABASE_PROVIDER=sqlite
-      - AUTHENTICATION_API_KEY=iOS8d66fEr6Ou2M8nhJZRz6SKAmOGQkF
-      - DISABLE_MANAGER=false
-      - TZ=America/Sao_Paulo  # ✅ Evolution API também no horário de Brasília
+      SERVER_URL: ${EVOLUTION_SERVER_URL:-http://127.0.0.1:8080}
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:?Defina EVOLUTION_API_KEY no .env}
+      AUTHENTICATION_EXPOSE_IN_FETCH_INSTANCES: "false"
+      CORS_ORIGIN: "*"
+      CORS_CREDENTIALS: "false"
+      DATABASE_ENABLED: "true"
+      DATABASE_PROVIDER: postgresql
+      DATABASE_CONNECTION_URI: postgresql://${POSTGRES_USER:-barbearia}:${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}@postgres:5432/evolution_db?schema=public
+      DATABASE_SAVE_DATA_INSTANCE: "true"
+      DATABASE_SAVE_DATA_NEW_MESSAGE: "false"
+      DATABASE_SAVE_MESSAGE_UPDATE: "false"
+      DATABASE_SAVE_DATA_CONTACTS: "false"
+      DATABASE_SAVE_DATA_CHATS: "false"
+      DATABASE_SAVE_DATA_LABELS: "false"
+      DATABASE_SAVE_DATA_HISTORIC: "false"
+      CACHE_REDIS_ENABLED: "false"
+      CACHE_LOCAL_ENABLED: "true"
+      WEBHOOK_GLOBAL_ENABLED: "false"
+      RABBITMQ_ENABLED: "false"
+      SQS_ENABLED: "false"
+      CONFIG_SESSION_PHONE_CLIENT: Ubuntu
+      CONFIG_SESSION_PHONE_NAME: Chrome
+      TZ: ${TZ:-America/Sao_Paulo}
     volumes:
-      - evolution_data:/store
-      - /etc/localtime:/etc/localtime:ro  # ✅ Sincroniza hora
-    networks:
-      - barbearia_net
+      - evolution_instances:/evolution/instances
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: barbearia_app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      evolution_api:
+        condition: service_started
+    ports:
+      - "0.0.0.0:${APP_PORT:-8000}:8000"
+    environment:
+      PORT: "8000"
+      TZ: ${TZ:-America/Sao_Paulo}
+      BASE_URL: ${BASE_URL:-http://localhost:8000}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-barbearia}:${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no .env}@postgres:5432/${POSTGRES_DB:-barbearia_db}
+      SECRET_KEY: ${SECRET_KEY:?Defina SECRET_KEY no .env}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Defina ADMIN_PASSWORD no .env}
+      RECEPCAO_PASSWORD: ${RECEPCAO_PASSWORD:?Defina RECEPCAO_PASSWORD no .env}
+      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:?Defina SUPER_ADMIN_PASSWORD no .env}
+      EVOLUTION_API_URL: http://evolution_api:8080
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY:?Defina EVOLUTION_API_KEY no .env}
+      EVOLUTION_API_VERSION: ${EVOLUTION_API_VERSION:-v2}
+      EVOLUTION_INSTANCE_NAME: ${EVOLUTION_INSTANCE_NAME:-barbearia_principal}
+      INSTANCE_NAME: ${EVOLUTION_INSTANCE_NAME:-barbearia_principal}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
 
 volumes:
   pg_data:
-  evolution_data:
-
-networks:
-  barbearia_net:
+  evolution_instances:

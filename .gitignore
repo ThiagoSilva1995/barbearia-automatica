@@ -205,3 +205,27 @@ local_settings.py
 media/
 uploads/
 temp/
+
+# Dados exclusivos do ambiente de teste local
+/local_data/
+
+
+# Complemento: segredos e artefatos locais fora do versionamento
+# Inclui variantes como .env.production, .env.development e arquivo.env.local.
+.env.*
+*.env.*
+!.env.example
+!docker/init-databases.sql
+.envrc
+*.p12
+*.pfx
+
+# Arquivos auxiliares de bancos SQLite e logs rotacionados
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+*.log.*
+
+# Diagnóstico avulso que modifica reminder_service.py; não é teste automatizado.
+# Preservado no computador, fora dos arquivos candidatos ao Git.
+/teste_rapido_24h.py

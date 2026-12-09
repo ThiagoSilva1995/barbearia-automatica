@@ -1,0 +1,90 @@
+{% macro data_local(data) -%}
+{{ data[8:10] }}/{{ data[5:7] }}/{{ data[:4] }}
+{%- endmacro %}
+
+{% macro instante_aviso(instante, fuso) -%}
+<time datetime="{{ instante }}" data-aviso-fuso="{{ fuso }}">{{ data_local(instante) }} às {{ instante[11:16] }} UTC</time>
+{%- endmacro %}
+
+{% macro quando_avisar_texto(agenda) -%}
+{% set dias = ['segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado', 'domingo'] %}
+{% if agenda.modalidade == 'semanal' -%}
+Toda {{ dias[agenda.dia_semana] }} às {{ agenda.hora_local }} nas semanas em que houver desconto.
+{%- elif agenda.modalidade == 'pontual' and agenda.pontual_em -%}
+Uma vez em {{ instante_aviso(agenda.pontual_em, agenda.fuso) }}.
+{%- elif agenda.modalidade == 'primeira_ativacao' -%}
+Na primeira ativação, na abertura da janela de envio.
+{%- elif agenda.modalidade == 'desativado' -%}
+Avisos desativados.
+{%- endif %}
+{%- endmacro %}
+
+{% macro agenda_do_aviso(alerta) %}
+{% set agenda = alerta.avisos_agenda %}
+{% set desconto = alerta.validade_desconto %}
+{% set dias = ['segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado', 'domingo'] %}
+<section aria-label="Horários do aviso e do desconto" class="space-y-2 rounded-lg border border-slate-200 bg-white p-3 sm:p-4">
+    <dl class="grid gap-4 text-sm text-slate-800 sm:grid-cols-3">
+        <div class="min-w-0 space-y-1">
+            <dt class="font-semibold text-slate-900">Quando avisar</dt>
+            <dd class="break-words">{{ quando_avisar_texto(agenda) }}</dd>
+        </div>
+        <div class="min-w-0 space-y-1">
+            <dt class="font-semibold text-slate-900">Próximo aviso</dt>
+            <dd data-alerta-proximo-aviso class="break-words">
+                {% if alerta.proximo_aviso_em %}
+                    {{ instante_aviso(alerta.proximo_aviso_em, agenda.fuso) }}
+                {% elif alerta.estado_agenda == 'pausada' %}
+                    Programação pausada.
+                {% elif alerta.estado_agenda == 'desativada' %}
+                    Avisos desativados.
+                {% elif alerta.estado_agenda == 'encerrada' %}
+                    Programação encerrada.
+                {% else %}
+                    Sem próximo aviso programado.
+                {% endif %}
+            </dd>
+            {% if alerta.ocorrencia and 'reativacao' in alerta.ocorrencia.origens %}
+            <dd class="text-slate-600">Aviso de reativação.</dd>
+            {% endif %}
+        </div>
+        <div class="min-w-0 space-y-1">
+            <dt class="font-semibold text-slate-900">Quando o desconto vale</dt>
+            <dd>
+                {% if desconto.data_inicio and desconto.data_inicio == desconto.data_fim %}
+                    Em {{ data_local(desconto.data_inicio) }}.
+                {% elif desconto.data_inicio and desconto.data_fim %}
+                    De {{ data_local(desconto.data_inicio) }} a {{ data_local(desconto.data_fim) }}.
+                {% elif desconto.data_inicio %}
+                    A partir de {{ data_local(desconto.data_inicio) }}.
+                {% elif desconto.data_fim %}
+                    Até {{ data_local(desconto.data_fim) }}.
+                {% else %}
+                    Sem restrição de datas da oferta.
+                {% endif %}
+            </dd>
+            {% if desconto.dias_semana %}
+            <dd>{% for dia in desconto.dias_semana %}{{ dias[dia] }}{{ ', ' if not loop.last }}{% endfor %}.</dd>
+            {% endif %}
+            <dd>
+                {% if desconto.hora_inicio and desconto.hora_fim %}
+                    Das {{ desconto.hora_inicio[:5] }} às {{ desconto.hora_fim[:5] }}.
+                {% elif desconto.hora_inicio %}
+                    A partir das {{ desconto.hora_inicio[:5] }}.
+                {% elif desconto.hora_fim %}
+                    Até as {{ desconto.hora_fim[:5] }}.
+                {% else %}
+                    Conforme o expediente e a disponibilidade.
+                {% endif %}
+            </dd>
+        </div>
+    </dl>
+    <p class="break-words text-xs text-slate-600">
+        {% if agenda.fuso == desconto.fuso %}Horários em {{ agenda.fuso }}.
+        {% else %}Fuso do aviso {{ agenda.fuso }}. Fuso do desconto {{ desconto.fuso }}.{% endif %}
+    </p>
+</section>
+{% if alerta.proximo_aviso_em or agenda.pontual_em %}
+<script src="/static/js/promocoes_horarios_avisos.js" defer></script>
+{% endif %}
+{% endmacro %}

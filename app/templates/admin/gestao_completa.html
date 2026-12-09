@@ -2,51 +2,26 @@
 {% block title %}Gestão Completa{% endblock %}
 
 {% block content %}
-<div class="max-w-md mx-auto">
-    <h2 class="text-2xl font-bold text-slate-800 mb-6">Central de Gestão</h2>
+<div class="mx-auto max-w-4xl space-y-4">
+    <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Central de gestão</h1>
 
-    <div class="grid grid-cols-2 gap-4">
-        <!-- Serviços -->
-        <a href="/servicos"
-            class="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md hover:border-blue-200 transition flex flex-col items-center text-center gap-3">
-            <div class="w-12 h-12 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center text-xl">
-                <i class="fas fa-cut"></i>
-            </div>
-            <span class="font-bold text-slate-700">Serviços</span>
+    <nav aria-label="Atalhos de gestão" class="grid gap-3 sm:grid-cols-2">
+        {% for rota, rotulo, icone in [
+            ('/servicos', 'Serviços', 'fas fa-cut'),
+            ('/produtos', 'Produtos', 'fas fa-box'),
+            ('/cadastrar-barbeiro', 'Barbeiros', 'fas fa-user-tie'),
+            ('/admin/configuracoes', 'Configurações', 'fas fa-cog'),
+            ('/estatisticas', 'Relatórios', 'fas fa-chart-line')
+        ] %}
+        <a href="{{ rota }}"
+            class="flex min-w-0 items-center gap-3 rounded-2xl border border-slate-200 bg-white p-4 font-semibold text-slate-900 shadow-sm hover:border-blue-300 hover:bg-blue-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">
+            <span class="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-100 text-blue-800" aria-hidden="true">
+                <i class="{{ icone }}"></i>
+            </span>
+            <span class="min-w-0 grow break-words">{{ rotulo }}</span>
+            <i class="fas fa-chevron-right shrink-0 text-xs text-slate-600" aria-hidden="true"></i>
         </a>
-
-        <!-- Produtos -->
-        <a href="/produtos"
-            class="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md hover:border-green-200 transition flex flex-col items-center text-center gap-3">
-            <div class="w-12 h-12 bg-green-100 text-green-600 rounded-full flex items-center justify-center text-xl">
-                <i class="fas fa-box"></i>
-            </div>
-            <span class="font-bold text-slate-700">Produtos</span>
-        </a>
-
-        <!-- Barbeiros -->
-        <a href="/cadastrar-barbeiro"
-            class="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md hover:border-purple-200 transition flex flex-col items-center text-center gap-3">
-            <div class="w-12 h-12 bg-purple-100 text-purple-600 rounded-full flex items-center justify-center text-xl">
-                <i class="fas fa-user-tie"></i>
-            </div>
-            <span class="font-bold text-slate-700">Barbeiros</span>
-        </a>
-
-        <!-- Configurações -->
-        <a href="/admin/configuracoes"
-            class="bg-white p-6 rounded-2xl shadow-sm border border-slate-100 hover:shadow-md hover:border-orange-200 transition flex flex-col items-center text-center gap-3">
-            <div class="w-12 h-12 bg-orange-100 text-orange-600 rounded-full flex items-center justify-center text-xl">
-                <i class="fas fa-cog"></i>
-            </div>
-            <span class="font-bold text-slate-700">Ajustes</span>
-        </a>
-    </div>
-
-    <div class="mt-8 text-center">
-        <a href="/estatisticas" class="inline-flex items-center gap-2 text-blue-600 font-bold hover:underline">
-            <i class="fas fa-chart-line"></i> Ver Relatórios Completos
-        </a>
-    </div>
+        {% endfor %}
+    </nav>
 </div>
 {% endblock %}

@@ -28,6 +28,7 @@ class Agendamento(Base):
     duracao_minutos = Column(Integer, default=30, nullable=False)
 
     # ✅ NOVOS CAMPOS PARA EVITAR SPAM DE LEMBRETES
+    lembrete_24h_enviado = Column(Boolean, default=False)
     lembrete_1h_enviado = Column(Boolean, default=False)
     lembrete_30min_enviado = Column(Boolean, default=False)
 

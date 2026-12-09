@@ -2,44 +2,127 @@
 {% block title %}Entrar{% endblock %}
 
 {% block content %}
-<div class="flex flex-col items-center justify-center min-h-[70vh] text-center space-y-8 animate-fade-in">
-
-    <div class="space-y-2">
-        <h2 class="text-3xl font-extrabold text-slate-900">Bem-vindo!</h2>
-        <p class="text-slate-500 text-lg">Agende seu corte em menos de 1 minuto.</p>
-    </div>
-
-    {% if request.query_params.get('erro') %}
-    <div
-        class="bg-red-50 text-red-600 px-4 py-3 rounded-xl text-sm font-medium border border-red-100 flex items-center gap-2">
-        <i class="fas fa-exclamation-circle"></i> {{ request.query_params.get('erro') }}
-    </div>
-    {% endif %}
-
-    <form action="/cliente/acessar" method="POST" class="w-full space-y-4">
-        {% if request.query_params.get('redirect') %}
-        <input type="hidden" name="redirect" value="{{ request.query_params.get('redirect') }}">
-        {% endif %}
-
-        <div class="text-left space-y-2">
-            <label class="text-sm font-bold text-slate-700 ml-1">Seu WhatsApp</label>
-            <div class="relative">
-                <div class="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
-                    <i class="fab fa-whatsapp text-slate-400 text-lg"></i>
-                </div>
-                <input type="tel" name="telefone" placeholder="(DD) 99999-9999" required
-                    class="input-modern w-full pl-12 pr-4 focus:ring-2 focus:ring-blue-500/20" minlength="10"
-                    maxlength="11" inputmode="numeric">
+<div class="mx-auto max-w-md w-full">
+    <div class="rounded-2xl border border-zinc-800/90 bg-zinc-950/95 p-5 shadow-2xl space-y-4">
+        <div class="flex items-center gap-3 border-b border-zinc-800/80 pb-3">
+            <div class="h-10 w-10 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 text-base">
+                <i class="fas fa-cut" aria-hidden="true"></i>
+            </div>
+            <div>
+                <h1 class="text-sm font-bold uppercase tracking-wider text-amber-400">Barbearia do Thales</h1>
+                <p class="text-xs text-zinc-400">Acesso do Cliente</p>
             </div>
         </div>
 
-        <button type="submit" class="btn-primary text-lg mt-4 flex items-center justify-center gap-2">
-            Continuar <i class="fas fa-arrow-right"></i>
-        </button>
-    </form>
+        {% set erro = request.query_params.get('erro') %}
+        {% if erro %}
+        <div role="alert" class="flex items-start gap-2 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">
+            <i class="fas fa-exclamation-circle mt-0.5 shrink-0" aria-hidden="true"></i>
+            <span class="min-w-0 break-words">{{ erro|e }}</span>
+        </div>
+        {% endif %}
 
-    <p class="text-xs text-slate-400 max-w-xs mx-auto leading-relaxed">
-        Ao continuar, você concorda com nossos termos. Seus dados estão seguros conosco. 🔒
-    </p>
+        <form id="form-acesso-cliente" action="/cliente/acessar" method="POST" class="space-y-3.5">
+            {% if request.query_params.get('redirect') %}
+            <input type="hidden" name="redirect" value="{{ request.query_params.get('redirect') }}">
+            {% endif %}
+
+            <div class="rounded-xl bg-zinc-900 border border-zinc-800 p-1 grid grid-cols-2 gap-1" data-acesso-modos hidden role="group" aria-label="Tipo de acesso">
+                <button type="button" data-acesso-modo="entrar" aria-pressed="true"
+                    class="rounded-lg py-2 text-xs font-bold transition bg-amber-500 text-zinc-950">
+                    Já sou cliente
+                </button>
+                <button type="button" data-acesso-modo="cadastro" aria-pressed="false"
+                    class="rounded-lg py-2 text-xs font-bold transition text-zinc-400 hover:text-zinc-200">
+                    Primeiro acesso
+                </button>
+            </div>
+
+            <div id="grupo-nome" hidden>
+                <label for="cliente-nome" class="block text-xs font-semibold text-zinc-300 mb-1.5">Seu nome completo</label>
+                <input type="text" id="cliente-nome" name="nome" placeholder="Ex: João da Silva" maxlength="100" autocomplete="name"
+                    class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-amber-500">
+            </div>
+
+            <div>
+                <label for="cliente-telefone" class="block text-xs font-semibold text-zinc-300 mb-1.5">WhatsApp com DDD</label>
+                <input type="tel" id="cliente-telefone" name="telefone" placeholder="Ex: 73999998888" required autocomplete="tel-national"
+                    minlength="10" maxlength="20" inputmode="numeric" aria-describedby="cliente-telefone-ajuda"
+                    class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-amber-500">
+                <p id="cliente-telefone-ajuda" class="mt-1 text-xs text-zinc-500">Digite o DDD e o número, sem espaços ou pontuação.</p>
+            </div>
+
+            <div>
+                <label id="label-nascimento" for="cliente-data-nascimento" class="block text-xs font-semibold text-zinc-300 mb-1.5">Ano de nascimento</label>
+                <input type="text" id="cliente-data-nascimento" name="data_nascimento" required autocomplete="bday-year"
+                    inputmode="numeric" pattern="[0-9]{4}" minlength="4" maxlength="4" placeholder="Ex: 1995"
+                    class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-amber-500">
+            </div>
+
+            <div id="termo-cadastro" hidden class="rounded-xl border border-zinc-800 bg-zinc-900/80 p-3 text-xs text-zinc-400 leading-relaxed space-y-1">
+                <p><strong class="text-zinc-200">Por que pedimos sua data de nascimento?</strong> Para confirmar sua identidade no acesso e enviar condições especiais no seu aniversário.</p>
+                <p>Ao cadastrar-se, você concorda em receber confirmações e lembretes de agendamento pelo WhatsApp.</p>
+            </div>
+
+            <button type="submit"
+                class="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 py-2.5 text-sm font-bold text-zinc-950 transition flex items-center justify-center gap-2">
+                <span data-acesso-continuar>Entrar e Agendar</span> <span aria-hidden="true">→</span>
+            </button>
+        </form>
+    </div>
 </div>
+<script>
+    (() => {
+        const form = document.getElementById('form-acesso-cliente');
+        const modos = document.querySelector('[data-acesso-modos]');
+        const grupoNome = document.getElementById('grupo-nome');
+        const inputNome = document.getElementById('cliente-nome');
+        const labelNasc = document.getElementById('label-nascimento');
+        const inputNasc = document.getElementById('cliente-data-nascimento');
+        const termo = document.getElementById('termo-cadastro');
+        const avancar = document.querySelector('[data-acesso-continuar]');
+
+        modos.hidden = false;
+        modos.addEventListener('click', (evento) => {
+            const botao = evento.target.closest('[data-acesso-modo]');
+            if (!botao) return;
+            const cadastro = botao.dataset.acessoModo === 'cadastro';
+
+            modos.querySelectorAll('button').forEach((item) => {
+                const ativo = item === botao;
+                item.setAttribute('aria-pressed', String(ativo));
+                item.className = ativo
+                    ? 'rounded-lg py-2 text-xs font-bold transition bg-amber-500 text-zinc-950'
+                    : 'rounded-lg py-2 text-xs font-bold transition text-zinc-400 hover:text-zinc-200';
+            });
+
+            form.action = cadastro ? '/cliente/cadastrar' : '/cliente/acessar';
+            grupoNome.hidden = !cadastro;
+            inputNome.required = cadastro;
+            termo.hidden = !cadastro;
+
+            if (cadastro) {
+                labelNasc.textContent = 'Data de nascimento completa';
+                inputNasc.type = 'date';
+                inputNasc.removeAttribute('pattern');
+                inputNasc.removeAttribute('minlength');
+                inputNasc.removeAttribute('maxlength');
+                inputNasc.removeAttribute('inputmode');
+                inputNasc.placeholder = '';
+                inputNasc.autocomplete = 'bday';
+                avancar.textContent = 'Cadastrar e Agendar';
+            } else {
+                labelNasc.textContent = 'Ano de nascimento';
+                inputNasc.type = 'text';
+                inputNasc.setAttribute('pattern', '[0-9]{4}');
+                inputNasc.setAttribute('minlength', '4');
+                inputNasc.setAttribute('maxlength', '4');
+                inputNasc.setAttribute('inputmode', 'numeric');
+                inputNasc.placeholder = 'Ex: 1995';
+                inputNasc.autocomplete = 'bday-year';
+                avancar.textContent = 'Entrar e Agendar';
+            }
+        });
+    })();
+</script>
 {% endblock %}

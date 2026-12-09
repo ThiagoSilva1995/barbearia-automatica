@@ -70,7 +70,16 @@ async def salvar_config(request: Request, db: AsyncSession = Depends(get_db)):
     config.horario_fim_manha = form.get("horario_fim_manha")
     config.horario_inicio_tarde = form.get("horario_inicio_tarde")
     config.horario_fim_tarde = form.get("horario_fim_tarde")
-    config.intervalo_minutos = int(form.get("intervalo_minutos", 30))
+    intervalo_raw = form.get("intervalo_minutos")
+    if intervalo_raw is not None and str(intervalo_raw).strip() != "":
+        try:
+            intervalo_int = int(str(intervalo_raw).strip())
+            if 5 <= intervalo_int <= 240:
+                config.intervalo_minutos = intervalo_int
+        except ValueError:
+            pass
+    elif config.intervalo_minutos is None:
+        config.intervalo_minutos = 30
 
     # Mensagens
     config.msg_aniversario = form.get("msg_aniversario")
@@ -160,6 +169,11 @@ async def perfil_trocar_senha(request: Request, db: AsyncSession = Depends(get_d
     if senha_atual != senha_correta_db:
         return RedirectResponse(
             url="/admin/perfil?erro=Senha+atual+incorreta", status_code=303
+        )
+
+    if not nova_senha or not str(nova_senha).strip():
+        return RedirectResponse(
+            url="/admin/perfil?erro=A+nova+senha+não+pode+ficar+vazia", status_code=303
         )
 
     if nova_senha != confirmar_senha:

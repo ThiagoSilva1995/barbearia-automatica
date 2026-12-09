@@ -2,73 +2,77 @@
 {% block title %}Editar Cliente - Gestão de Barbearia{% endblock %}
 
 {% block content %}
-<div class="max-w-2xl mx-auto">
-    <div class="mb-6 flex justify-between items-center">
-        <h1 class="text-3xl font-bold text-gray-800">✏️ Editar Cliente</h1>
-        <a href="/cadastrar-cliente" class="text-gray-600 hover:text-gray-900 underline">Voltar ao Cadastro</a>
+{% set veio_da_lista = origem == 'lista' %}
+{% set retorno = url_retorno if veio_da_lista else '/cadastrar-cliente' %}
+<div class="mx-auto max-w-2xl">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 sm:mb-5">
+        <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Editar cliente</h1>
+        <a href="{{ retorno }}" class="inline-flex min-h-[44px] items-center gap-2 rounded-lg text-sm font-medium text-slate-700 hover:text-blue-800 hover:underline focus-visible:outline-blue-700">
+            <i class="fas fa-arrow-left" aria-hidden="true"></i> {{ 'Voltar à lista' if veio_da_lista else 'Voltar ao cadastro' }}
+        </a>
     </div>
 
     <!-- Mensagens de Erro -->
     {% if erro %}
-    <div class="mb-6 p-4 rounded-lg bg-red-50 border-l-4 border-red-500 text-red-800">
-        <span class="font-medium"><i class="fas fa-exclamation-circle mr-2"></i> Erro: {{ erro }}</span>
+    <div role="alert" class="mb-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-900">
+        <i class="fas fa-exclamation-circle mt-0.5 shrink-0" aria-hidden="true"></i> <span class="min-w-0 break-words">Erro: {{ erro }}</span>
     </div>
     {% endif %}
 
-    <div class="bg-white p-8 rounded-lg shadow-md">
-        <form action="/editar-cliente/{{ cliente.id }}" method="POST" class="space-y-6">
+    <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <form action="/editar-cliente/{{ cliente.id }}" method="POST" class="space-y-4">
+            {% if veio_da_lista %}
+            <input type="hidden" name="origem" value="lista">
+            <input type="hidden" name="q" value="{{ q }}">
+            <input type="hidden" name="pagina" value="{{ pagina }}">
+            {% endif %}
 
             <!-- Nome Completo -->
             <div>
-                <label for="nome" class="block text-sm font-medium text-gray-700 mb-1">Nome Completo</label>
+                <label for="nome" class="mb-2 block text-sm font-semibold text-slate-900">Nome completo</label>
                 <input type="text" id="nome" name="nome" required placeholder="Ex: João da Silva"
                     value="{{ cliente.nome }}"
-                    class="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition outline-none">
+                    class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
             </div>
 
             <!-- Telefone -->
             <div>
-                <label for="telefone" class="block text-sm font-medium text-gray-700 mb-1">Número de Telefone
-                    (WhatsApp)</label>
+                <label for="telefone" class="mb-2 block text-sm font-semibold text-slate-900">WhatsApp</label>
                 <input type="tel" id="telefone" name="telefone" required inputmode="numeric" pattern="[0-9]*"
-                    placeholder="Ex: 11999999999" value="{{ cliente.telefone }}"
-                    class="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition outline-none">
-                <p class="text-xs text-gray-500 mt-1">Digite apenas números. O sistema adicionará o código do país
+                    placeholder="Ex: 11999999999" value="{{ cliente.telefone }}" aria-describedby="telefone-ajuda"
+                    class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                <p id="telefone-ajuda" class="mt-1.5 text-sm text-slate-600">Digite apenas números. O sistema adicionará o código do país
                     automaticamente.</p>
             </div>
 
             <!-- Data de Nascimento -->
             <div>
-                <label for="data_nascimento" class="block text-sm font-medium text-gray-700 mb-1">Data de
-                    Nascimento</label>
+                <label for="data_nascimento" class="mb-2 block text-sm font-semibold text-slate-900">Data de nascimento</label>
                 <input type="date" id="data_nascimento" name="data_nascimento" required
                     value="{{ cliente.data_nascimento.strftime('%Y-%m-%d') }}"
-                    class="w-full px-4 py-3 rounded-lg border border-gray-300 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition outline-none">
+                    class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
             </div>
 
             <!-- Informações do Cliente -->
-            <div class="bg-gray-50 p-4 rounded-lg">
-                <h3 class="text-sm font-semibold text-gray-700 mb-2">📊 Informações do Cliente</h3>
-                <div class="grid grid-cols-2 gap-4 text-sm">
-                    <div>
-                        <span class="text-gray-500">ID do Cliente:</span>
-                        <span class="ml-2 font-medium text-gray-900">#{{ cliente.id }}</span>
-                    </div>
-                    <div>
-                        <span class="text-gray-500">Cadastro criado em:</span>
-                        <span class="ml-2 font-medium text-gray-900">{{ cliente.data_nascimento.strftime('%d/%m/%Y') }}</span>
-                    </div>
+            <dl class="grid gap-2 rounded-xl bg-slate-50 p-3 text-sm sm:grid-cols-2">
+                <div>
+                    <dt class="text-slate-600">ID do cliente</dt>
+                    <dd class="font-semibold text-slate-900">#{{ cliente.id }}</dd>
                 </div>
-            </div>
+                <div>
+                    <dt class="text-slate-600">Nascimento salvo</dt>
+                    <dd class="font-semibold tabular-nums text-slate-900">{{ cliente.data_nascimento.strftime('%d/%m/%Y') }}</dd>
+                </div>
+            </dl>
 
             <!-- Botões de Ação -->
-            <div class="pt-4 flex gap-3">
+            <div class="grid gap-2 sm:flex sm:justify-end">
                 <button type="submit"
-                    class="flex-1 bg-blue-600 text-white font-bold py-3 px-4 rounded-lg hover:bg-blue-700 transition shadow-md transform hover:-translate-y-0.5 duration-200">
-                    💾 Salvar Alterações
+                    class="inline-flex min-h-[48px] items-center justify-center rounded-xl bg-blue-700 px-4 py-2 text-base font-semibold text-white hover:bg-blue-800 focus-visible:outline-blue-700">
+                    Salvar alterações
                 </button>
-                <a href="/cadastrar-cliente"
-                    class="flex-1 bg-gray-300 text-gray-700 font-bold py-3 px-4 rounded-lg hover:bg-gray-400 transition text-center">
+                <a href="{{ retorno }}"
+                    class="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-slate-300 bg-white px-4 py-2 text-base font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-blue-700">
                     Cancelar
                 </a>
             </div>
@@ -76,11 +80,11 @@
     </div>
 
     <!-- Card Informativo -->
-    <div class="mt-6 p-4 bg-yellow-50 text-yellow-800 rounded-lg border border-yellow-100 flex items-start gap-3">
-        <i class="fas fa-info-circle text-yellow-600 mt-1"></i>
+    <div class="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-900">
+        <i class="fas fa-info-circle mt-0.5 shrink-0" aria-hidden="true"></i>
         <div class="text-sm">
-            <p class="font-bold mb-1">Atenção ao editar</p>
-            <p class="opacity-90">Ao alterar o telefone, certifique-se de que está correto, pois é usado para
+            <p class="mb-1 font-semibold">Atenção ao editar</p>
+            <p>Ao alterar o telefone, certifique-se de que está correto, pois é usado para
                 comunicação via WhatsApp. A data de nascimento é usada para enviar parabéns automáticos.</p>
         </div>
     </div>
@@ -89,10 +93,10 @@
 <!-- Script para Máscara de Telefone -->
 <script>
     const telInput = document.getElementById('telefone');
-    telInput.addEventListener('input', function (e) {
-        // Remove tudo que não é dígito
-        let x = e.target.value.replace(/\D/g, '');
-        e.target.value = x;
-    });
+    function limparTelefone() {
+        telInput.value = telInput.value.replace(/\D/g, '');
+    }
+    limparTelefone();
+    telInput.addEventListener('input', limparTelefone);
 </script>
 {% endblock %}

@@ -1,5 +1,5 @@
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 from app.models.auditoria import AuditoriaAgendamento
 from app.models.agendamento import Agendamento
 from app.models.cliente import Cliente
@@ -21,18 +21,22 @@ async def registrar_auditoria(
     usuario_id: int = None,
     usuario_nome: str = None,
     detalhes: dict = None,
-    ip_origem: str = None
+    ip_origem: str = None,
+    *,
+    snapshot: dict = None,
 ):
     """Registra uma operação na tabela de auditoria"""
     try:
-        # Buscar dados do agendamento se fornecido
-        cliente_nome = None
-        barbeiro_nome = None
-        data_agd = None
-        hora_agd = None
-        servicos = None
-        
-        if agendamento:
+        # Buscar dados do agendamento se fornecido (ou usar snapshot pré-extraído antes de delete)
+        cliente_nome = snapshot.get("cliente_nome") if snapshot else None
+        barbeiro_nome = snapshot.get("barbeiro_nome") if snapshot else None
+        data_agd = snapshot.get("data_agendamento") if snapshot else None
+        hora_agd = snapshot.get("hora_agendamento") if snapshot else None
+        servicos = snapshot.get("servicos") if snapshot else None
+        if snapshot and agendamento_id is None:
+            agendamento_id = snapshot.get("agendamento_id")
+
+        if agendamento is not None and snapshot is None:
             agendamento_id = agendamento.id
             data_agd = agendamento.data.isoformat() if agendamento.data else None
             hora_agd = agendamento.hora.strftime("%H:%M") if agendamento.hora else None
@@ -55,7 +59,11 @@ async def registrar_auditoria(
                     barbeiro_nome = barbeiro.nome
             
             if agendamento.servicos:
-                servicos = agendamento.servicos
+                # Converte objetos Servico em lista de dicionários serializáveis em JSON
+                servicos = [
+                    {"id": s.id, "nome": s.nome, "preco": float(s.preco) if s.preco else 0.0}
+                    for s in agendamento.servicos
+                ]
         
         auditoria = AuditoriaAgendamento(
             agendamento_id=agendamento_id,
@@ -84,17 +92,7 @@ async def registrar_auditoria(
         return None
 
 
-async def buscar_auditoria(
-    db: AsyncSession,
-    data_inicio: datetime = None,
-    data_fim: datetime = None,
-    acao: str = None,
-    agendamento_id: int = None,
-    limite: int = 100
-):
-    """Busca registros de auditoria com filtros"""
-    query = select(AuditoriaAgendamento)
-    
+def _filtrar_auditoria(query, data_inicio, data_fim, acao, agendamento_id):
     if data_inicio:
         query = query.where(AuditoriaAgendamento.criada_em >= data_inicio)
     if data_fim:
@@ -103,8 +101,33 @@ async def buscar_auditoria(
         query = query.where(AuditoriaAgendamento.acao == acao)
     if agendamento_id:
         query = query.where(AuditoriaAgendamento.agendamento_id == agendamento_id)
-    
-    query = query.order_by(AuditoriaAgendamento.criada_em.desc()).limit(limite)
-    
+    return query
+
+
+async def buscar_auditoria(
+    db: AsyncSession,
+    data_inicio: datetime = None,
+    data_fim: datetime = None,
+    acao: str = None,
+    agendamento_id: int = None,
+    limite: int = 100,
+    *, deslocamento: int = 0
+):
+    """Busca registros de auditoria com filtros"""
+    if type(deslocamento) is not int or deslocamento < 0:
+        raise ValueError("O deslocamento deve ser inteiro não negativo.")
+    query = _filtrar_auditoria(select(AuditoriaAgendamento), data_inicio, data_fim, acao, agendamento_id)
+    query = query.order_by(AuditoriaAgendamento.criada_em.desc(), AuditoriaAgendamento.id.desc()).limit(limite).offset(deslocamento)
+
     result = await db.execute(query)
     return result.scalars().all()
+
+
+async def resumir_auditoria(db: AsyncSession, data_inicio: datetime = None,
+                           data_fim: datetime = None, acao: str = None,
+                           agendamento_id: int = None) -> dict:
+    """Contagem por ação no resultado completo, sem limitar à página."""
+    query = _filtrar_auditoria(select(AuditoriaAgendamento.acao, func.count(AuditoriaAgendamento.id)),
+                              data_inicio, data_fim, acao, agendamento_id)
+    result = await db.execute(query.group_by(AuditoriaAgendamento.acao))
+    return dict(result.all())

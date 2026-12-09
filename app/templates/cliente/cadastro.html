@@ -2,69 +2,73 @@
 {% block title %}Cadastro{% endblock %}
 
 {% block content %}
-<div class="flex flex-col items-center justify-center min-h-[60vh] animate-fade-in">
-
-    <div class="w-full card-modern p-8 max-w-md text-center space-y-6">
-        <div>
-            <h2 class="text-2xl font-extrabold text-slate-900">Complete seu Cadastro</h2>
-            <p class="text-slate-500 text-sm mt-1">É rapidinho, só para gente te conhecer!</p>
+<div class="mx-auto max-w-md w-full animate-fade-in">
+    <div class="rounded-2xl border border-zinc-800/90 bg-zinc-950/95 p-5 shadow-2xl space-y-4">
+        <div class="flex items-center gap-3 border-b border-zinc-800/80 pb-3">
+            <div class="h-10 w-10 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 text-base shrink-0">
+                <i class="fas fa-user-plus" aria-hidden="true"></i>
+            </div>
+            <div class="min-w-0">
+                <h1 class="text-sm font-bold uppercase tracking-wider text-amber-400">Barbearia do Thales</h1>
+                <h2 class="text-base font-bold text-zinc-100 leading-tight">Complete seu Cadastro</h2>
+                <p class="text-xs text-zinc-400">É rapidinho, só para gente te conhecer!</p>
+            </div>
         </div>
 
-        {% if request.query_params.get('erro') %}
-        <div
-            class="bg-red-50 text-red-600 px-4 py-3 rounded-xl text-sm font-medium border border-red-100 flex items-center gap-2 text-left">
-            <i class="fas fa-exclamation-circle"></i> {{ request.query_params.get('erro') }}
+        {% set erro = request.query_params.get('erro') %}
+        {% if erro %}
+        <div role="alert" class="flex items-start gap-2 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-300">
+            <i class="fas fa-exclamation-circle mt-0.5 shrink-0" aria-hidden="true"></i>
+            <span class="min-w-0 break-words">{{ erro|e }}</span>
         </div>
         {% endif %}
 
-        <form action="/cliente/cadastrar" method="POST" class="space-y-4 text-left">
+        <form action="/cliente/cadastrar" method="POST" class="space-y-3.5 text-left">
 
             <!-- WhatsApp (Somente Leitura) -->
-            <div class="space-y-1.5">
-                <label class="text-xs font-bold text-slate-500 uppercase tracking-wide ml-1">Seu WhatsApp</label>
-                <div class="relative">
-                    <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <i class="fab fa-whatsapp text-green-500"></i>
-                    </div>
-                    <input type="tel" name="telefone" value="{{ telefone or '' }}" readonly
-                        class="input-modern w-full pl-10 pr-4 bg-slate-100 text-slate-500 cursor-not-allowed font-mono">
+            <div>
+                <div class="flex items-center justify-between mb-1.5">
+                    <label for="cadastro-telefone" class="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-300">
+                        <i class="fab fa-whatsapp text-emerald-400" aria-hidden="true"></i>
+                        Seu WhatsApp
+                    </label>
+                    <a href="/cliente" class="text-xs font-medium text-amber-400 hover:text-amber-300 underline-offset-2 hover:underline">
+                        Alterar número
+                    </a>
                 </div>
+                <input type="tel" id="cadastro-telefone" name="telefone" value="{{ telefone or '' }}" readonly
+                    class="w-full min-h-[46px] rounded-xl border border-zinc-800 bg-zinc-900/60 px-3.5 py-2.5 text-sm text-zinc-400 font-mono cursor-not-allowed focus:outline-none">
             </div>
 
             <!-- Nome Completo -->
-            <div class="space-y-1.5">
-                <label class="text-xs font-bold text-slate-700 ml-1">Nome Completo</label>
-                <div class="relative">
-                    <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <i class="far fa-user text-slate-400"></i>
-                    </div>
-                    <input type="text" name="nome" placeholder="Ex: João da Silva" required autocomplete="name"
-                        class="input-modern w-full pl-10 pr-4 focus:ring-2 focus:ring-blue-500/20">
-                </div>
+            <div>
+                <label for="cadastro-nome" class="block text-xs font-semibold text-zinc-300 mb-1.5">Nome Completo</label>
+                <input type="text" id="cadastro-nome" name="nome" placeholder="Ex: João da Silva" required maxlength="100" autocomplete="name"
+                    class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-amber-500">
             </div>
 
             <!-- Data de Nascimento -->
-            <div class="space-y-1.5">
-                <label class="text-xs font-bold text-slate-700 ml-1">Data de Nascimento</label>
-                <div class="relative">
-                    <div class="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                        <i class="far fa-calendar-alt text-slate-400"></i>
-                    </div>
-                    <input type="date" name="data_nascimento" required autocomplete="bday"
-                        class="input-modern w-full pl-10 pr-4 focus:ring-2 focus:ring-blue-500/20 [color-scheme:light]">
-                </div>
+            <div>
+                <label for="cadastro-data-nascimento" class="block text-xs font-semibold text-zinc-300 mb-1.5">Data de Nascimento</label>
+                <input type="date" id="cadastro-data-nascimento" name="data_nascimento" value="{{ data_nascimento | default('', true) }}" required autocomplete="bday"
+                    style="color-scheme: dark;"
+                    class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 focus:outline-none focus:border-amber-500">
+                {% if ano_nascimento %}
+                <p class="mt-1.5 text-xs text-amber-300/90">Ano informado: {{ ano_nascimento }}. Complete a data de nascimento.</p>
+                {% endif %}
             </div>
 
             <!-- Botão de Ação -->
             <button type="submit"
-                class="btn-primary text-lg mt-6 flex items-center justify-center gap-2 shadow-lg shadow-green-500/20 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700">
-                Finalizar e Agendar <i class="fas fa-arrow-right"></i>
+                class="w-full min-h-[48px] mt-2 rounded-xl bg-amber-500 hover:bg-amber-400 py-2.5 text-sm font-bold text-zinc-950 transition flex items-center justify-center gap-2">
+                Finalizar e Agendar <i class="fas fa-arrow-right" aria-hidden="true"></i>
             </button>
         </form>
 
-        <p class="text-[10px] text-slate-400 text-center leading-relaxed pt-4 border-t border-slate-100">
-            Seus dados estão seguros e serão usados apenas para confirmar seus agendamentos e enviar parabéns! 🔒
-        </p>
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900/80 p-3 text-xs text-zinc-400 leading-relaxed text-center">
+            <i class="fas fa-lock text-amber-400/80 mr-1" aria-hidden="true"></i>
+            Seus dados estão seguros e serão usados apenas para confirmar seus agendamentos e enviar parabéns!
+        </div>
     </div>
 </div>
 {% endblock %}

@@ -2,97 +2,111 @@
 {% block title %}Editar Agendamento{% endblock %}
 
 {% block content %}
-<div class="flex justify-between items-center mb-6 mt-2">
-    <div>
-        <h2 class="text-xl font-bold text-slate-800">Editar Agendamento</h2>
-        <p class="text-sm text-slate-500">Alterar dia ou horário</p>
-    </div>
-    <a href="/cliente/meus-agendamentos" class="text-xs text-slate-500 hover:text-slate-800">Cancelar</a>
-</div>
+{% macro opcao_horario(hora, selecionada=false) %}
+<label class="cursor-pointer">
+    <input type="radio" name="hora" value="{{ hora }}" class="peer sr-only" required{% if selecionada %} checked{% endif %}>
+    <span class="flex min-h-[44px] items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 px-1 text-sm font-semibold tabular-nums text-zinc-200 hover:border-amber-500/60 peer-focus-visible:ring-2 peer-focus-visible:ring-amber-500 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-zinc-950 peer-checked:border-amber-500 peer-checked:bg-amber-500 peer-checked:text-zinc-950 transition">
+        {{ hora }}
+    </span>
+</label>
+{% endmacro %}
 
-<!-- ✅ MODAL DE ERRO (POPUP) - Igual ao da tela de agendamento -->
-{% if request.query_params.get("erro") %}
-<div id="errorModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm animate-fade-in">
-    <div class="bg-white rounded-2xl shadow-2xl p-6 max-w-sm w-full mx-4 transform transition-all scale-100">
-        <div class="text-center">
-            <div class="mx-auto flex items-center justify-center h-12 w-12 rounded-full bg-red-100 mb-4">
-                <i class="fas fa-exclamation-triangle text-red-600 text-xl"></i>
-            </div>
-            <h3 class="text-lg font-bold text-gray-900 mb-2">Atenção!</h3>
-            <p class="text-sm text-gray-600 mb-6">{{ request.query_params.get("erro") }}</p>
-            <!-- type="button" garante que não envie o form -->
-            <button type="button" onclick="document.getElementById('errorModal').style.display='none'" 
-                class="w-full inline-flex justify-center rounded-xl border border-transparent shadow-sm px-4 py-2 bg-red-600 text-base font-medium text-white hover:bg-red-700 focus:outline-none sm:text-sm">
-                Entendi, vou ajustar
-            </button>
+<div class="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 sm:mb-5">
+    <div class="flex items-center gap-3">
+        <div class="h-10 w-10 rounded-xl bg-amber-500/15 border border-amber-500/40 flex items-center justify-center text-amber-400 text-base shrink-0">
+            <i class="fas fa-calendar-alt" aria-hidden="true"></i>
+        </div>
+        <div>
+            <p class="text-xs font-bold uppercase tracking-wider text-amber-400">Alteração de horário</p>
+            <h2 class="text-xl font-bold leading-tight text-zinc-100 sm:text-2xl">Editar agendamento</h2>
         </div>
     </div>
+    <a href="/cliente/meus-agendamentos" class="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-3.5 text-sm font-semibold text-zinc-300 hover:border-amber-500/40 hover:text-amber-300 transition">
+        <i class="fas fa-arrow-left" aria-hidden="true"></i> Voltar
+    </a>
 </div>
-{% endif %}
-<form action="/cliente/editar/{{ agendamento.id }}" method="POST" class="space-y-5">
+
+{% with campo_foco_erro = 'edicao-data' %}
+{% include "cliente/aviso_erro_agendamento.html" %}
+{% endwith %}
+{% set hora_atual = agendamento.hora.strftime('%H:%M') %}
+<form id="form-edicao-agendamento" action="/cliente/editar/{{ agendamento.id }}" method="POST"
+    data-hora-atual="{{ hora_atual }}" class="grid gap-4 sm:grid-cols-2">
 
     <!-- Data -->
-    <div class="card-modern p-5">
-        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 block">Nova Data</label>
-        <input type="date" name="data" value="{{ agendamento.data.strftime('%Y-%m-%d') }}"
-            min="{{ hoje.strftime('%Y-%m-%d') }}" required
-            class="input-modern w-full text-center font-semibold text-slate-700">
+    <div class="rounded-2xl border border-zinc-800/90 bg-zinc-950/95 min-w-0 p-4 shadow-xl">
+        <label for="edicao-data" class="mb-2 block text-xs font-semibold uppercase tracking-wide text-zinc-400">Data</label>
+        <input type="date" id="edicao-data" name="data" value="{{ agendamento.data.strftime('%Y-%m-%d') }}"
+            min="{{ hoje.strftime('%Y-%m-%d') }}" required style="color-scheme: dark;"
+            class="w-full min-h-[48px] min-w-0 cursor-pointer rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm font-semibold text-zinc-100 focus:outline-none focus:border-amber-500">
     </div>
 
     <!-- Barbeiro -->
-    <div class="card-modern p-5">
-        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 block">Profissional</label>
-        <select name="barbeiro" required class="input-modern w-full appearance-none font-medium text-slate-700">
-            {% for barb in barbeiros %}
-            <option value="{{ barb.id }}" {% if barb.id==agendamento.barbeiro_id %}selected{% endif %}>
-                {{ barb.nome }}
-            </option>
-            {% endfor %}
-        </select>
+    <div class="rounded-2xl border border-zinc-800/90 bg-zinc-950/95 min-w-0 p-4 shadow-xl">
+        <label for="edicao-barbeiro" class="mb-2 block text-xs font-semibold uppercase tracking-wide text-zinc-400">Profissional</label>
+        <div class="relative">
+            <select id="edicao-barbeiro" name="barbeiro" required
+                class="w-full min-h-[48px] cursor-pointer appearance-none rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 pr-10 text-sm font-medium text-zinc-100 focus:outline-none focus:border-amber-500">
+                {% for barb in barbeiros %}
+                <option value="{{ barb.id }}" {% if barb.id==agendamento.barbeiro_id %}selected{% endif %}>
+                    {{ barb.nome }}
+                </option>
+                {% endfor %}
+            </select>
+            <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3.5 text-zinc-400" aria-hidden="true">
+                <i class="fas fa-chevron-down text-xs"></i>
+            </div>
+        </div>
     </div>
 
     <!-- Horário -->
-    <div class="card-modern p-5">
-        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 block">Novo Horário</label>
-        <div class="grid grid-cols-3 gap-2">
+    <div class="rounded-2xl border border-zinc-800/90 bg-zinc-950/95 min-w-0 p-4 shadow-xl sm:col-span-2">
+        <h3 class="mb-2 text-sm font-bold uppercase tracking-wide text-zinc-200">Horários sugeridos</h3>
+        <p id="edicao-horarios-status" role="status" tabindex="-1" class="text-sm text-zinc-400">
+            {% if not horarios_sugeridos %}Nenhum horário sugerido.{% endif %}
+        </p>
+        <button type="button" id="edicao-horarios-repetir" hidden
+            class="mt-2 min-h-[44px] rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 text-sm font-semibold text-amber-300 hover:bg-amber-500/20">
+            Tentar novamente
+        </button>
+        <div id="edicao-grade-horarios" class="grid grid-cols-2 gap-2 min-[360px]:grid-cols-3 sm:grid-cols-4 [&:not(:empty)]:mt-2">
             {% for hora in horarios_sugeridos %}
-            <label class="cursor-pointer">
-                <input type="radio" name="hora" value="{{ hora }}" class="peer sr-only" required {% if
-                    hora==agendamento.hora.strftime('%H:%M') %}checked{% endif %}>
-                <div
-                    class="text-center py-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-600 font-bold text-sm peer-checked:bg-yellow-500 peer-checked:text-white peer-checked:border-yellow-500 transition-all hover:bg-slate-100">
-                    {{ hora }}
-                </div>
-            </label>
+            {{ opcao_horario(hora, hora == hora_atual) }}
             {% endfor %}
         </div>
+        <template id="edicao-opcao-horario">{{ opcao_horario('') }}</template>
     </div>
 
     <!-- Serviços -->
-    <div class="card-modern p-5">
-        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 block">Serviços</label>
-        <div class="space-y-2 max-h-60 overflow-y-auto">
+    <div class="rounded-2xl border border-zinc-800/90 bg-zinc-950/95 min-w-0 p-4 shadow-xl sm:col-span-2">
+        <h3 class="mb-3 text-sm font-bold uppercase tracking-wide text-zinc-200">Serviços</h3>
+        <div class="space-y-2 max-h-60 overflow-y-auto custom-scroll pr-1">
             {% for serv in servicos %}
             <label
-                class="flex items-center justify-between p-3 rounded-xl border border-slate-100 bg-slate-50 hover:bg-white cursor-pointer">
-                <div class="flex items-center gap-3">
+                class="flex min-h-[48px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/90 p-3 hover:border-amber-500/50 has-[:checked]:border-amber-500 has-[:checked]:bg-amber-500/10 transition">
+                <div class="flex min-w-0 items-center gap-3">
                     <input type="checkbox" name="servico" value="{{ serv.id }}"
-                        class="w-5 h-5 text-yellow-500 rounded focus:ring-yellow-500" {% if serv.id in
+                        class="h-5 w-5 shrink-0 cursor-pointer accent-amber-500" {% if serv.id in
                         servicos_atuais_ids %}checked{% endif %}>
-                    <span class="font-medium text-slate-700">{{ serv.nome }}</span>
+                    <span class="min-w-0 break-words text-sm font-medium text-zinc-100">{{ serv.nome }}</span>
                 </div>
-                <span class="font-bold text-slate-600 text-xs">R$ {{ "%.2f"|format(serv.preco) }}</span>
+                <span class="shrink-0 whitespace-nowrap text-sm font-bold text-amber-400">R$ {{ "%.2f"|format(serv.preco) }}</span>
             </label>
             {% endfor %}
         </div>
     </div>
 
-    <button type="submit"
-        class="btn-primary text-lg mt-8 flex items-center justify-center gap-2 shadow-xl shadow-yellow-500/20 bg-gradient-to-r from-yellow-500 to-orange-600 hover:from-yellow-600 hover:to-orange-700">
-        <i class="fas fa-sync-alt"></i> Confirmar Alteração e Avisar
+    {% if exibir_promocoes_cliente|default(false) %}
+    {% include "cliente/resumo_promocoes.html" %}
+    {% endif %}
+
+    <button type="submit"{% if not horarios_sugeridos %} disabled{% endif %}
+        class="w-full flex min-h-[50px] items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-sm font-bold text-zinc-950 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500 sm:col-span-2">
+        <i class="fas fa-sync-alt" aria-hidden="true"></i> Confirmar alteração
     </button>
-    <p class="text-xs text-center text-gray-500 mt-2">
-        <i class="fas fa-info-circle"></i> O WhatsApp abrirá para você enviar a confirmação da mudança.
+    <p class="text-center text-xs text-zinc-400 sm:col-span-2">
+        <i class="fas fa-info-circle text-amber-400/80 mr-1" aria-hidden="true"></i> Após salvar, o sistema tenta enviar a confirmação pelo WhatsApp.
     </p>
 </form>
+<script src="/static/js/horarios_edicao_cliente.js" defer></script>
 {% endblock %}

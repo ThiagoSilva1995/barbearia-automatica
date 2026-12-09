@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}Notificações - Gestão de Barbearia{% endblock %}
+{% block content %}
+{% set total_carregado = notificacoes|length %}
+{% set dados_pagina = paginacao|default(none) %}
+<div class="mx-auto max-w-5xl space-y-6">
+    <header class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <h1 class="text-2xl font-bold text-slate-900">Notificações</h1>
+            <p class="mt-1 text-sm text-slate-600">Avisos compartilhados com a equipe. A leitura e a exclusão valem para todos.</p>
+        </div>
+        <a href="/agendamentos" class="text-sm font-semibold text-blue-600 hover:underline">Voltar à agenda</a>
+    </header>
+
+    <div id="notificacoes-feedback" role="status" aria-live="polite" class="rounded-lg border p-3 text-sm" hidden></div>
+
+    <section class="flex flex-wrap items-end gap-4 rounded-xl border border-slate-200 bg-white p-4" aria-label="Ações das notificações">
+        <div>
+            <label for="filtro-notificacoes" class="mb-1 block text-sm font-medium text-slate-700">Mostrar nesta página</label>
+            <select id="filtro-notificacoes" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                <option value="todas">Todas</option>
+                <option value="nao-lidas">Não lidas</option>
+                <option value="lidas">Lidas</option>
+            </select>
+        </div>
+        <p role="status" class="self-center text-sm tabular-nums text-slate-600">
+            <span id="notificacoes-contagem">{{ total_carregado }} {{ 'aviso' if total_carregado == 1 else 'avisos' }}</span> nesta página
+        </p>
+        <button id="notificacoes-ler-todas" type="button" class="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700">Marcar todas como lidas</button>
+        {% if dados_pagina %}
+        <div class="flex w-full flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
+            <p class="text-sm tabular-nums text-slate-700">
+                {{ dados_pagina.total }} {{ 'aviso' if dados_pagina.total == 1 else 'avisos' }} no total
+            </p>
+            {% if dados_pagina.total_paginas > 1 %}
+            <nav aria-label="Paginação de notificações" class="flex flex-wrap items-center gap-2 text-sm">
+                {% if dados_pagina.tem_anterior %}
+                <a rel="prev" href="/notificacoes/?pagina={{ dados_pagina.pagina - 1 }}"
+                    class="inline-flex min-h-[44px] items-center rounded-lg border border-slate-300 px-3 font-semibold text-blue-700 hover:bg-blue-50 focus-visible:outline-blue-700">Anterior</a>
+                {% endif %}
+                <span aria-current="page" class="px-1 tabular-nums text-slate-600">Página {{ dados_pagina.pagina }} de {{ dados_pagina.total_paginas }}</span>
+                {% if dados_pagina.tem_proxima %}
+                <a rel="next" href="/notificacoes/?pagina={{ dados_pagina.pagina + 1 }}"
+                    class="inline-flex min-h-[44px] items-center rounded-lg border border-slate-300 px-3 font-semibold text-blue-700 hover:bg-blue-50 focus-visible:outline-blue-700">Próxima</a>
+                {% endif %}
+            </nav>
+            {% endif %}
+        </div>
+        {% endif %}
+    </section>
+
+    <div id="lista-notificacoes"{% if dados_pagina %} data-pagina="{{ dados_pagina.pagina }}"{% endif %} class="space-y-3">
+        {% for n in notificacoes %}
+        <article data-notificacao-id="{{ n.id }}" data-lida="{{ 'true' if n.lida else 'false' }}" data-notificacao-link="{{ n.link or '' }}"
+            class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+            <div class="flex flex-wrap items-start justify-between gap-4">
+                <div class="flex min-w-0 flex-1 gap-3">
+                    <span class="text-2xl" aria-hidden="true">{{ n.icone or '🔔' }}</span>
+                    <div class="min-w-0 space-y-1">
+                        <h2 class="break-words font-semibold text-slate-900">{{ n.titulo }}</h2>
+                        {% if n.mensagem %}<p class="whitespace-pre-line break-words text-sm text-slate-600">{{ n.mensagem }}</p>{% endif %}
+                        <div class="flex flex-wrap gap-3 text-xs text-slate-500">
+                            <span data-notificacao-estado>{{ 'Lida' if n.lida else 'Não lida' }}</span>
+                            {% if n.criada_em %}<time datetime="{{ n.criada_em.isoformat() }}">{{ n.criada_em.strftime('%d/%m/%Y %H:%M') }}</time>{% endif %}
+                        </div>
+                    </div>
+                </div>
+                <div class="flex flex-wrap gap-2">
+                    {% if n.link and n.link != '#' %}<button type="button" data-notificacao-acao="abrir" class="rounded-lg border border-blue-200 px-3 py-2 text-sm text-blue-700">Abrir</button>{% endif %}
+                    <button type="button" data-notificacao-acao="ler" {% if n.lida %}hidden{% endif %} class="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-700">Marcar como lida</button>
+                    <button type="button" data-notificacao-acao="excluir" class="rounded-lg border border-red-200 px-3 py-2 text-sm text-red-700">Excluir</button>
+                </div>
+            </div>
+        </article>
+        {% endfor %}
+    </div>
+    <p id="notificacoes-vazio" {% if notificacoes %}hidden{% endif %} class="rounded-xl border border-dashed border-slate-300 p-8 text-center text-slate-500">Nenhuma notificação para mostrar.</p>
+
+    <section class="space-y-3 rounded-xl border border-slate-200 bg-white p-4" aria-labelledby="titulo-limpeza-notificacoes">
+        <h2 id="titulo-limpeza-notificacoes" class="font-semibold text-slate-900">Limpar avisos antigos</h2>
+        <p class="text-sm text-slate-600">Exclui os avisos anteriores ao período escolhido para toda a equipe.</p>
+        <div class="flex flex-wrap items-end gap-3">
+            <div>
+                <label for="notificacoes-dias" class="mb-1 block text-sm text-slate-700">Mais antigos que (dias)</label>
+                <input id="notificacoes-dias" type="number" min="1" max="3650" step="1" value="30" class="w-28 rounded-lg border border-slate-300 px-3 py-2 text-sm">
+            </div>
+            <button id="notificacoes-limpar-antigas" type="button" class="rounded-lg border border-red-300 px-4 py-2 text-sm font-semibold text-red-700">Limpar antigos</button>
+        </div>
+    </section>
+</div>
+<script src="/static/js/notificacoes_pagina.js"></script>
+{% endblock %}

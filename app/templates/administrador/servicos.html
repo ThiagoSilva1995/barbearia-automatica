@@ -2,135 +2,136 @@
 {% block title %}Serviços - Gestão de Barbearia{% endblock %}
 
 {% block content %}
-<div class="max-w-6xl mx-auto">
-    <div class="flex justify-between items-center mb-6">
-        <h1 class="text-3xl font-bold text-gray-800">✂️ Gestão de Serviços</h1>
-        {% if request.session.get('is_admin') %}
-        <a href="/home" class="text-gray-600 hover:text-gray-900 underline">Voltar ao Painel</a>
-        {% else %}
-        <a href="/home" class="text-gray-600 hover:text-gray-900 underline">Voltar ao Início</a>
-        {% endif %}
+<div class="mx-auto max-w-6xl">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 sm:mb-5">
+        <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Serviços</h1>
+        <a href="/home" class="inline-flex min-h-[44px] items-center gap-2 rounded-lg text-sm font-medium text-slate-700 hover:text-blue-800 hover:underline focus-visible:outline-blue-700">
+            <i class="fas fa-arrow-left" aria-hidden="true"></i>
+            {% if request.session.get('is_admin') %}Voltar ao painel{% else %}Voltar ao início{% endif %}
+        </a>
     </div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <!-- Coluna 1: Formulário de Cadastro/Edição -->
-        <div class="lg:col-span-1">
-            <div class="bg-white p-6 rounded-lg shadow-md sticky top-24">
-                <h2 class="text-xl font-bold text-gray-800 mb-4 border-b pb-2">
-                    {% if servico_editando %}✏️ Editar Serviço{% else %}➕ Novo Serviço{% endif %}
-                </h2>
-                <form action="/servicos" method="POST" class="space-y-4">
-                    <!-- Campo oculto para identificar edição -->
+    {% if msg %}
+    <div role="status" class="mb-4 flex items-start gap-2 rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-900">
+        <i class="fas fa-check-circle mt-0.5 shrink-0" aria-hidden="true"></i> <span class="min-w-0 break-words">{{ msg|e }}</span>
+    </div>
+    {% endif %}
+    {% if erro %}
+    <div role="alert" class="mb-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-900">
+        <i class="fas fa-exclamation-triangle mt-0.5 shrink-0" aria-hidden="true"></i> <span class="min-w-0 break-words">{{ erro|e }}</span>
+    </div>
+    {% endif %}
+
+    <div class="grid items-start gap-4 lg:grid-cols-3">
+        <div class="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm lg:sticky lg:top-24">
+            <h2 class="mb-4 text-lg font-semibold text-slate-900">
+                {% if servico_editando %}Editar serviço{% else %}Novo serviço{% endif %}
+            </h2>
+            <form action="/servicos" method="POST" class="space-y-4">
+                {% if servico_editando %}
+                <input type="hidden" name="servico_id" value="{{ servico_editando.id }}">
+                {% endif %}
+
+                <div>
+                    <label for="servico-nome" class="mb-2 block text-sm font-semibold text-slate-900">Nome do serviço</label>
+                    <input type="text" id="servico-nome" name="nome" required placeholder="Ex: Corte social"
+                        value="{{ servico_editando.nome if servico_editando else '' }}"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+
+                <div>
+                    <label for="servico-preco" class="mb-2 block text-sm font-semibold text-slate-900">Preço (R$)</label>
+                    <input type="number" id="servico-preco" name="preco" step="0.01" required placeholder="0.00"
+                        value="{{ servico_editando.preco if servico_editando else '' }}"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+
+                <div>
+                    <label for="servico-duracao" class="mb-2 block text-sm font-semibold text-slate-900">Duração estimada (minutos)</label>
+                    <input type="number" id="servico-duracao" name="duracao_minutos" min="0" max="180" step="5" required
+                        value="{{ servico_editando.duracao_minutos if servico_editando else '30' }}"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+
+                <div>
+                    <label for="servico-categoria" class="mb-2 block text-sm font-semibold text-slate-900">Categoria (opcional)</label>
+                    <select id="servico-categoria" name="categoria"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                        {% set cat_atual = servico_editando.categoria if servico_editando and servico_editando.categoria else '' %}
+                        <option value="" {% if not cat_atual %}selected{% endif %}>Outros (padrão)</option>
+                        <option value="Cortes" {% if cat_atual == 'Cortes' %}selected{% endif %}>Cortes</option>
+                        <option value="Barba" {% if cat_atual == 'Barba' %}selected{% endif %}>Barba</option>
+                        <option value="Combos" {% if cat_atual == 'Combos' %}selected{% endif %}>Combos</option>
+                    </select>
+                </div>
+
+                <div>
+                    <label for="servico-imagem" class="mb-2 block text-sm font-semibold text-slate-900">Foto do corte (URL opcional)</label>
+                    <input type="text" id="servico-imagem" name="imagem_url" maxlength="500" placeholder="/static/img/corte.jpg ou https://..."
+                        value="{{ servico_editando.imagem_url if servico_editando and servico_editando.imagem_url else '' }}"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+
+                <div class="grid gap-2">
+                    <button type="submit"
+                        class="min-h-[48px] w-full rounded-xl bg-blue-700 px-4 py-2 text-base font-semibold text-white hover:bg-blue-800 focus-visible:outline-blue-700">
+                        {% if servico_editando %}Salvar alterações{% else %}Cadastrar serviço{% endif %}
+                    </button>
                     {% if servico_editando %}
-                    <input type="hidden" name="servico_id" value="{{ servico_editando.id }}">
+                    <a href="/servicos"
+                        class="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-blue-700">
+                        Cancelar
+                    </a>
                     {% endif %}
-
-                    <div>
-                        <label class="block text-sm font-medium text-gray-700 mb-1">Nome do Serviço</label>
-                        <input type="text" name="nome" required placeholder="Ex: Corte Social, Barba..."
-                            value="{{ servico_editando.nome if servico_editando else '' }}"
-                            class="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-                    </div>
-
-                    <div>
-                        <label class="block text-sm font-medium text-gray-700 mb-1">Preço (R$)</label>
-                        <input type="number" step="0.01" name="preco" required placeholder="0.00"
-                            value="{{ servico_editando.preco if servico_editando else '' }}"
-                            class="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-                    </div>
-
-                    <div>
-                        <label class="block text-sm font-medium text-gray-700 mb-1">⏱️ Duração Estimada
-                            (minutos)</label>
-                        <input type="number" name="duracao_minutos" min="0" max="180" step="5" value="30" required
-                            value="{{ servico_editando.duracao_minutos if servico_editando else '30' }}"
-                            class="w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none">
-                        <p class="text-xs text-gray-500 mt-1">Tempo que o barbeiro levará para executar.</p>
-                    </div>
-
-                    <div class="flex gap-2">
-                        <button type="submit"
-                            class="flex-1 bg-blue-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-blue-700 transition shadow-md">
-                            {% if servico_editando %}💾 Salvar Alterações{% else %}✅ Cadastrar Serviço{% endif %}
-                        </button>
-                        {% if servico_editando %}
-                        <a href="/servicos"
-                            class="flex-1 bg-gray-200 text-gray-700 font-bold py-2 px-4 rounded-lg hover:bg-gray-300 transition text-center">
-                            ❌ Cancelar
-                        </a>
-                        {% endif %}
-                    </div>
-                </form>
-            </div>
+                </div>
+            </form>
         </div>
 
-        <!-- Coluna 2: Lista de Serviços -->
-        <div class="lg:col-span-2">
-            <div class="bg-white rounded-lg shadow-md overflow-hidden">
-                <div class="px-6 py-4 bg-gray-50 border-b flex justify-between items-center">
-                    <h2 class="text-lg font-bold text-gray-800">Serviços Disponíveis</h2>
-                    <span class="text-sm text-gray-500">{{ servicos|length }} itens</span>
-                </div>
-
-                <div class="overflow-x-auto">
-                    <table class="min-w-full divide-y divide-gray-200">
-                        <thead class="bg-gray-50">
-                            <tr>
-                                <th
-                                    class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                                    Serviço</th>
-                                <th
-                                    class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                                    Preço</th>
-                                <th
-                                    class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                                    ⏱️ Duração</th>
-                                <th
-                                    class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                                    Ações</th>
-                            </tr>
-                        </thead>
-                        <tbody class="bg-white divide-y divide-gray-200">
-                            {% if servicos %}
-                            {% for s in servicos %}
-                            <tr class="hover:bg-gray-50 transition">
-                                <td class="px-6 py-4 whitespace-nowrap">
-                                    <div class="text-sm font-medium text-gray-900">{{ s.nome }}</div>
-                                </td>
-                                <td class="px-6 py-4 whitespace-nowrap">
-                                    <div class="text-sm font-bold text-gray-900">R$ {{ "%.2f"|format(s.preco) }}</div>
-                                </td>
-                                <td class="px-6 py-4 whitespace-nowrap">
-                                    <div class="text-sm text-gray-600 font-medium">{{ s.duracao_minutos or 30 }} min
-                                    </div>
-                                </td>
-                                <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium space-x-2">
-                                    <!-- ✅ BOTÃO EDITAR -->
-                                    <a href="?editar={{ s.id }}" class="text-blue-600 hover:text-blue-800"
-                                        title="Editar">
-                                        <i class="fas fa-edit"></i> Editar
-                                    </a>
-                                    <!-- BOTÃO EXCLUIR -->
-                                    <a href="/excluir-servico/{{ s.id }}"
-                                        onclick="return confirm('Tem certeza que deseja excluir {{ s.nome }}?')"
-                                        class="text-red-600 hover:text-red-800" title="Excluir">
-                                        <i class="fas fa-trash-alt"></i>
-                                    </a>
-                                </td>
-                            </tr>
-                            {% endfor %}
-                            {% else %}
-                            <tr>
-                                <td colspan="4" class="px-6 py-10 text-center text-gray-500">
-                                    <i class="fas fa-cut text-4xl mb-3 text-gray-300"></i>
-                                    <p>Nenhum serviço cadastrado ainda.</p>
-                                </td>
-                            </tr>
-                            {% endif %}
-                        </tbody>
-                    </table>
-                </div>
+        <div class="min-w-0 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+                <h2 id="servicos-cadastrados-titulo" class="text-lg font-semibold text-slate-900">Serviços cadastrados</h2>
+                <span class="text-sm tabular-nums text-slate-600">{{ servicos|length }} {{ 'serviço' if servicos|length == 1 else 'serviços' }}</span>
             </div>
+            <table role="table" aria-labelledby="servicos-cadastrados-titulo" class="block w-full md:table">
+                <thead role="rowgroup" class="hidden bg-slate-50 md:table-header-group">
+                    <tr role="row">
+                        <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Serviço</th>
+                        <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Preço</th>
+                        <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Duração</th>
+                        <th role="columnheader" scope="col" class="px-4 py-3 text-right text-sm font-semibold text-slate-700">Ações</th>
+                    </tr>
+                </thead>
+                <tbody role="rowgroup" class="grid gap-2 p-3 md:table-row-group md:divide-y md:divide-slate-200 md:p-0">
+                    {% for s in servicos %}
+                    <tr role="row" class="grid min-w-0 gap-1 rounded-xl border border-slate-200 p-3 md:table-row md:border-0 md:p-0 md:hover:bg-slate-50">
+                        <td role="cell" class="min-w-0 font-semibold text-slate-900 [overflow-wrap:anywhere] md:px-4 md:py-3 md:text-sm">{{ s.nome }}</td>
+                        <td role="cell" class="text-sm font-semibold tabular-nums text-slate-900 md:whitespace-nowrap md:px-4 md:py-3">
+                            <span class="sr-only md:hidden">Preço: </span>R$ {{ "%.2f"|format(s.preco)|replace('.', ',') }}
+                        </td>
+                        <td role="cell" class="text-sm tabular-nums text-slate-600 md:whitespace-nowrap md:px-4 md:py-3">
+                            <span class="md:hidden">Duração: </span>{{ s.duracao_minutos or 30 }} min
+                        </td>
+                        <td role="cell" class="mt-1 text-sm md:whitespace-nowrap md:px-4 md:py-2 md:text-right">
+                            <a href="?editar={{ s.id }}" title="Editar"
+                                class="inline-flex min-h-[44px] items-center rounded-lg bg-blue-50 px-3 font-semibold text-blue-800 hover:bg-blue-100 focus-visible:outline-blue-700">
+                                Editar
+                            </a>
+                            <a href="/excluir-servico/{{ s.id }}" title="Excluir"
+                                data-nome-exclusao="{{ s.nome|e }}"
+                                class="inline-flex min-h-[44px] items-center rounded-lg px-3 font-medium text-red-700 hover:bg-red-50 focus-visible:outline-red-700">
+                                Excluir
+                            </a>
+                        </td>
+                    </tr>
+                    {% else %}
+                    <tr role="row" class="block md:table-row">
+                        <td role="cell" colspan="4" class="block px-4 py-8 text-center text-sm font-medium text-slate-600 md:table-cell">
+                            Nenhum serviço cadastrado ainda.
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
         </div>
     </div>
 </div>

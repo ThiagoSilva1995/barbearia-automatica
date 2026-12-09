@@ -6,22 +6,35 @@ def format_phone_for_storage(phone: str) -> str:
     """
     Padroniza telefone para armazenamento no banco:
     - Remove tudo que não é dígito
-    - Garante prefixo 55 (Brasil)
+    - Retorna "" se não houver dígitos válidos
+    - Preserva DDD 55 nacional (10/11 dígitos) adicionando DDI 55
+    - Normaliza prefixo internacional 0055 + nacional (10/11 dígitos)
     - Retorna apenas dígitos: 5573999999999
     """
-    # Remove tudo que não é dígito
-    digits = re.sub(r"\D", "", phone)
+    digits = re.sub(r"\D", "", phone or "")
+    if not digits:
+        return ""
 
-    # Remove zeros à esquerda após o código do país (se houver)
-    digits = digits.lstrip("0")
+    if digits.startswith("0055") and len(digits[4:]) in (10, 11):
+        return "55" + digits[4:]
 
-    # Se não tem 55 no início, adiciona
-    if not digits.startswith("55"):
-        digits = "55" + digits
+    if digits.startswith("0") and not digits.startswith("00") and len(digits[1:]) in (10, 11):
+        return "55" + digits[1:]
 
-    # Garante que tem pelo menos 13 dígitos (55 + DDD + 9 dígitos)
-    # Se tiver mais (ex: código de operadora), mantém como está
-    return digits
+    if len(digits) in (10, 11):
+        return "55" + digits
+
+    if len(digits) in (12, 13) and digits.startswith("55"):
+        return digits
+
+    digits_sem_zeros = digits.lstrip("0")
+    if not digits_sem_zeros:
+        return ""
+
+    if not digits_sem_zeros.startswith("55"):
+        return "55" + digits_sem_zeros
+
+    return digits_sem_zeros
 
 
 def format_phone_for_display(phone: str) -> str:
@@ -30,11 +43,12 @@ def format_phone_for_display(phone: str) -> str:
     Entrada: 5573999999999
     Saída: +55 (73) 99999-9999  ou  +55 (73) 9999-9999
     """
-    # Remove tudo que não é dígito para garantir
-    digits = re.sub(r"\D", "", phone)
+    digits = re.sub(r"\D", "", phone or "")
+    if not digits:
+        return ""
 
-    # Remove 55 do início para formatar o resto
-    if digits.startswith("55"):
+    # Só remove DDI 55 quando houver 12+ dígitos (preserva DDD 55 nacional de 10/11 dígitos)
+    if len(digits) >= 12 and digits.startswith("55"):
         digits = digits[2:]
 
     # Separa DDD e número

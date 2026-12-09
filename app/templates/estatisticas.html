@@ -1,156 +1,222 @@
 {% extends "base.html" %}
 {% block title %}Relatórios e Dashboard{% endblock %}
 
+{% macro reais(valor) -%}
+R$ {{ "{:,.2f}".format(valor)|replace(',', '#')|replace('.', ',')|replace('#', '.') }}
+{%- endmacro %}
+
+{% macro valores_registrados_promocoes(valores) %}
+<dl data-relatorio-promocoes class="mb-2 space-y-1 text-sm text-slate-800">
+    {% for campo, rotulo in [('bruto', 'Bruto registrado'), ('desconto', 'Desconto registrado'), ('liquido', 'Líquido registrado')] %}
+    <div class="flex flex-wrap justify-between gap-x-3 gap-y-1">
+        <dt>{{ rotulo }}</dt>
+        <dd class="font-semibold tabular-nums text-slate-900 [overflow-wrap:anywhere]">{{ reais(valores[campo]) }}</dd>
+    </div>
+    {% endfor %}
+</dl>
+{% endmacro %}
+
+{% macro valores_por_origem(registrado, estimado, rotulo_pago, rotulo_estimado, detalhe=none) %}
+{% if detalhe %}
+    {{ valores_registrados_promocoes(detalhe.registrado) }}
+{% endif %}
+<dl class="mt-1 space-y-1 text-xs text-slate-600">
+    {% if not detalhe %}
+    <div>
+        <dt class="inline">{{ rotulo_pago }}</dt>
+        <dd class="inline font-semibold text-slate-800 [overflow-wrap:anywhere]">{{ reais(registrado) }}</dd>
+    </div>
+    {% endif %}
+    <div>
+        <dt class="inline">{{ rotulo_estimado }}</dt>
+        <dd class="inline font-semibold text-slate-800 [overflow-wrap:anywhere]">{{ reais(detalhe.estimado.valor_estimado if detalhe else estimado) }}</dd>
+    </div>
+</dl>
+{% endmacro %}
+
 {% block content %}
-<div class="max-w-7xl mx-auto space-y-8">
+{% set dados_financeiros = financeiro|default(none) %}
+{% set historico_habilitado = dados_financeiros and dados_financeiros.historico_habilitado %}
+{% set exibir_origens_promocoes = historico_habilitado and exibir_promocoes_relatorio|default(false) %}
+{% set dados_promocoes = dados_financeiros.promocoes|default(none) if exibir_origens_promocoes else none %}
+{% set rotulo_pago = 'Efetivamente pago' if exibir_origens_promocoes else 'Registrado' %}
+{% set rotulo_estimado = 'Estimativa legada' if exibir_origens_promocoes else 'Estimado' %}
+{% if historico_habilitado %}
+    {% set origens_periodo = [(rotulo_pago, dados_financeiros.periodo.registrado), (rotulo_estimado, dados_financeiros.periodo.estimado)] %}
+{% elif dados_financeiros %}
+    {% set origens_periodo = [('Estimado', dados_financeiros.periodo.estimado)] %}
+{% else %}
+    {% set origens_periodo = [('Estimado', {'servicos': cortes_periodo, 'produtos': prods_periodo})] %}
+{% endif %}
+<div class="mx-auto max-w-6xl space-y-4">
+    <div>
+        <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Dashboard financeiro</h1>
+        <p class="mt-1.5 text-sm tabular-nums text-slate-700">
+            Período de <strong class="font-semibold text-slate-900">{{ data_ini_display }} a {{ data_fim_display }}</strong>
+        </p>
+        <p class="mt-1 text-sm text-slate-600">
+            {% if exibir_origens_promocoes %}
+            Pagamentos registrados mostram o valor efetivamente cobrado. As estimativas legadas usam os preços atuais do catálogo.
+            {% elif historico_habilitado %}
+            Os totais incluem valores registrados no pagamento e estimativas pelos preços atuais do catálogo.
+            {% else %}
+            Os valores deste relatório são estimados pelos preços atuais do catálogo.
+            {% endif %}
+        </p>
+    </div>
 
-    <!-- Cabeçalho e Filtros -->
-    <div
-        class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white p-6 rounded-xl shadow-sm border border-gray-100">
-        <div>
-            <h1 class="text-2xl font-bold text-gray-800">📊 Dashboard Financeiro</h1>
-            <p class="text-sm text-gray-500 mt-1">
-                Período: <span class="font-bold text-blue-600">{{ data_ini_display }} até {{ data_fim_display }}</span>
+    <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <nav aria-label="Filtros de período" class="flex flex-wrap gap-2">
+            {% for tipo, rotulo in [('hoje', 'Hoje'), ('semana', 'Esta semana'), ('mes', 'Este mês'), ('ano', 'Este ano')] %}
+            <a href="?tipo={{ tipo }}" {% if periodo_atual == tipo %}aria-current="page"{% endif %}
+                class="inline-flex min-h-[44px] items-center rounded-lg px-3 text-sm font-semibold focus-visible:outline-blue-700 {% if periodo_atual == tipo %}bg-blue-700 text-white{% else %}bg-slate-100 text-slate-800 hover:bg-slate-200{% endif %}">
+                {{ rotulo }}
+            </a>
+            {% endfor %}
+            <button type="button" aria-controls="filtro-personalizado" aria-expanded="{{ 'true' if periodo_atual == 'personalizado' else 'false' }}"
+                onclick="this.setAttribute('aria-expanded', String(!document.getElementById('filtro-personalizado').classList.toggle('hidden')))"
+                class="inline-flex min-h-[44px] items-center gap-2 rounded-lg border px-3 text-sm font-semibold focus-visible:outline-blue-700 {% if periodo_atual == 'personalizado' %}border-blue-700 bg-blue-50 text-blue-900{% else %}border-slate-300 text-slate-800 hover:bg-slate-50{% endif %}">
+                <i class="far fa-calendar" aria-hidden="true"></i> Personalizado
+            </button>
+        </nav>
+        <div id="filtro-personalizado" class="mt-3 border-t border-slate-200 pt-3 {% if periodo_atual != 'personalizado' %}hidden{% endif %}">
+            <form action="/estatisticas" method="GET" class="grid gap-3 sm:grid-cols-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+                <div class="min-w-0">
+                    <label for="estatisticas-inicio" class="mb-2 block text-sm font-semibold text-slate-900">Data inicial</label>
+                    <input type="date" id="estatisticas-inicio" name="inicio" required
+                        value="{{ request.query_params.get('inicio', '') if periodo_atual == 'personalizado' else '' }}"
+                        class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+                <div class="min-w-0">
+                    <label for="estatisticas-fim" class="mb-2 block text-sm font-semibold text-slate-900">Data final</label>
+                    <input type="date" id="estatisticas-fim" name="fim" required
+                        value="{{ request.query_params.get('fim', '') if periodo_atual == 'personalizado' else '' }}"
+                        class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+                <button type="submit" class="min-h-[44px] rounded-lg bg-slate-800 px-4 text-sm font-semibold text-white hover:bg-slate-700 focus-visible:outline-blue-700 sm:col-span-2 md:col-span-1">
+                    Filtrar
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <section class="min-w-0 rounded-2xl border border-green-200 bg-green-50 p-4 sm:col-span-2">
+            <h2 class="text-sm font-semibold text-green-900">
+                {% if exibir_origens_promocoes %}Total do período (inclui estimativas)
+                {% elif historico_habilitado %}Faturamento total do período
+                {% else %}Faturamento estimado do período{% endif %}
+            </h2>
+            <p class="mt-1.5 text-3xl font-bold leading-tight tabular-nums text-green-950 [overflow-wrap:anywhere] sm:text-4xl">
+                {{ reais(dados_financeiros.periodo.total if dados_financeiros else total_periodo) }}
             </p>
-        </div>
-
-        <div class="flex flex-wrap gap-2">
-            <a href="?tipo=hoje"
-                class="px-4 py-2 rounded-lg text-sm font-medium transition {% if periodo_atual == 'hoje' %}bg-blue-600 text-white shadow-md{% else %}bg-gray-100 text-gray-600 hover:bg-gray-200{% endif %}">Hoje</a>
-            <a href="?tipo=semana"
-                class="px-4 py-2 rounded-lg text-sm font-medium transition {% if periodo_atual == 'semana' %}bg-blue-600 text-white shadow-md{% else %}bg-gray-100 text-gray-600 hover:bg-gray-200{% endif %}">Esta
-                Semana</a>
-            <a href="?tipo=mes"
-                class="px-4 py-2 rounded-lg text-sm font-medium transition {% if periodo_atual == 'mes' %}bg-blue-600 text-white shadow-md{% else %}bg-gray-100 text-gray-600 hover:bg-gray-200{% endif %}">Este
-                Mês</a>
-            <a href="?tipo=ano"
-                class="px-4 py-2 rounded-lg text-sm font-medium transition {% if periodo_atual == 'ano' %}bg-blue-600 text-white shadow-md{% else %}bg-gray-100 text-gray-600 hover:bg-gray-200{% endif %}">Este
-                Ano</a>
-
-            <button onclick="document.getElementById('filtro-personalizado').classList.toggle('hidden')"
-                class="px-4 py-2 rounded-lg text-sm font-medium bg-indigo-50 text-indigo-600 hover:bg-indigo-100 transition">
-                📅 Personalizado
-            </button>
-        </div>
-    </div>
-
-    <!-- Formulário de Data Personalizada (Oculto por padrão) -->
-    <div id="filtro-personalizado" class="hidden bg-indigo-50 p-4 rounded-xl border border-indigo-100 animate-fade-in">
-        <form action="/estatisticas" method="GET" class="flex flex-col md:flex-row gap-4 items-end">
-            <div class="flex-1 w-full">
-                <label class="block text-xs font-bold text-indigo-800 uppercase mb-1">Data Inicial</label>
-                <input type="date" name="inicio" required
-                    class="w-full p-2 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none">
-            </div>
-            <div class="flex-1 w-full">
-                <label class="block text-xs font-bold text-indigo-800 uppercase mb-1">Data Final</label>
-                <input type="date" name="fim" required
-                    class="w-full p-2 border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none">
-            </div>
-            <button type="submit"
-                class="w-full md:w-auto px-6 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg transition shadow-md">
-                Filtrar
-            </button>
-        </form>
-    </div>
-
-    <!-- Cards Principais (Resumo do Período Selecionado) -->
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
-        <!-- Card Faturamento -->
-        <div class="bg-white p-6 rounded-xl shadow-sm border-l-4 border-green-500">
-            <p class="text-sm font-medium text-gray-500 uppercase">Faturamento Total</p>
-            <p class="text-3xl font-bold text-gray-800 mt-2">R$ {{ "%.2f"|format(total_periodo) }}</p>
-            <div class="mt-4 flex justify-between text-sm">
-                <span class="text-gray-500">Cortes: <span class="font-semibold text-gray-700">R$ {{
-                        "%.2f"|format(cortes_periodo) }}</span></span>
-            </div>
-            <div class="flex justify-between text-sm mt-1">
-                <span class="text-gray-500">Produtos: <span class="font-semibold text-gray-700">R$ {{
-                        "%.2f"|format(prods_periodo) }}</span></span>
-            </div>
-        </div>
-
-        <!-- Card Atendimentos -->
-        <div class="bg-white p-6 rounded-xl shadow-sm border-l-4 border-blue-500">
-            <p class="text-sm font-medium text-gray-500 uppercase">Atendimentos Realizados</p>
-            <p class="text-3xl font-bold text-gray-800 mt-2">{{ qtd_atendimentos }}</p>
-            <p class="text-xs text-gray-400 mt-4">No período selecionado</p>
-        </div>
-
-        <!-- Card Comparativo Rápido -->
-        <div class="bg-white p-6 rounded-xl shadow-sm border-l-4 border-purple-500">
-            <p class="text-sm font-medium text-gray-500 uppercase">Visão Geral (Mês Atual)</p>
-            <p class="text-2xl font-bold text-gray-800 mt-2">R$ {{ "%.2f"|format(total_mes) }}</p>
-            <div class="mt-2 text-xs text-gray-500">
-                Semana: <span class="font-bold text-gray-700">R$ {{ "%.2f"|format(total_semana) }}</span>
-            </div>
-        </div>
-    </div>
-
-    <!-- Tabela de Desempenho por Barbeiro -->
-    <div class="bg-white rounded-xl shadow-sm overflow-hidden border border-gray-100">
-        <div class="px-6 py-4 bg-gray-50 border-b border-gray-100 flex justify-between items-center">
-            <h2 class="text-lg font-bold text-gray-800">🏆 Desempenho da Equipe</h2>
-            <span class="text-xs text-gray-500 bg-white px-2 py-1 rounded border">Reset automático (Semana/Mês)</span>
-        </div>
-        <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-gray-200">
-                <thead class="bg-gray-50">
-                    <tr>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-                            Barbeiro</th>
-                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                            Faturamento Semana</th>
-                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                            Faturamento Mês</th>
-                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase tracking-wider">
-                            Total Geral (Período)</th>
-                    </tr>
-                </thead>
-                <tbody class="bg-white divide-y divide-gray-200">
-                    {% if desempenho_barbeiros %}
-                    {% for nome, dados in desempenho_barbeiros.items() %}
-                    <tr class="hover:bg-gray-50 transition">
-                        <td class="px-6 py-4 whitespace-nowrap">
-                            <div class="flex items-center">
-                                <div
-                                    class="h-8 w-8 rounded-full bg-blue-100 flex items-center justify-center text-blue-600 font-bold text-xs mr-3">
-                                    {{ nome[0] }}
-                                </div>
-                                <span class="text-sm font-medium text-gray-900">{{ nome }}</span>
-                            </div>
-                        </td>
-                        <td class="px-6 py-4 whitespace-nowrap text-right">
-                            <span
-                                class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-green-100 text-green-800">
-                                R$ {{ "%.2f"|format(dados.semana) }}
-                            </span>
-                        </td>
-                        <td class="px-6 py-4 whitespace-nowrap text-right">
-                            <span
-                                class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-blue-100 text-blue-800">
-                                R$ {{ "%.2f"|format(dados.mes) }}
-                            </span>
-                        </td>
-                        <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-bold text-gray-700">
-                            <!-- Cálculo simples para exibição no período selecionado seria complexo sem refazer a query, 
-                                     então mostramos o total geral acumulado ou deixamos em branco se não for o período total.
-                                     Para simplificar, vamos mostrar o valor do período selecionado se coincidir, ou deixar traço. 
-                                     Aqui vou colocar um traço pois o cálculo específico por barbeiro no período customizado exigiria mais uma query. -->
-                            <span class="text-gray-400">-</span>
-                        </td>
-                    </tr>
-                    {% endfor %}
+            <div class="mt-3 grid gap-3 border-t border-green-200 pt-3{% if historico_habilitado %} sm:grid-cols-2{% endif %}">
+                {% for rotulo, valores in origens_periodo %}
+                <div class="min-w-0 [overflow-wrap:anywhere]">
+                    {% if historico_habilitado %}
+                    <h3 class="text-sm font-semibold text-green-900">{{ rotulo }}</h3>
+                    {% if dados_promocoes and loop.first %}
+                    {{ valores_registrados_promocoes(dados_promocoes.periodo.registrado) }}
+                    {% elif dados_promocoes %}
+                    <p class="mb-2 font-bold tabular-nums text-green-950">{{ reais(dados_promocoes.periodo.estimado.valor_estimado) }}</p>
+                    <p class="mb-2 text-xs text-green-900">Desconto histórico desconhecido.</p>
                     {% else %}
-                    <tr>
-                        <td colspan="4" class="px-6 py-8 text-center text-gray-500">
-                            Nenhum barbeiro cadastrado ou nenhum atendimento realizado.
-                        </td>
-                    </tr>
+                    <p class="mb-2 font-bold tabular-nums text-green-950">{{ reais(valores.total) }}</p>
                     {% endif %}
-                </tbody>
-            </table>
+                    {% endif %}
+                    <dl class="grid gap-2 text-sm{% if not historico_habilitado %} sm:grid-cols-2{% endif %}">
+                        <div>
+                            <dt class="text-green-900">Serviços</dt>
+                            <dd class="font-semibold tabular-nums text-green-950">{{ reais(valores.servicos) }}</dd>
+                        </div>
+                        <div>
+                            <dt class="text-green-900">Produtos</dt>
+                            <dd class="font-semibold tabular-nums text-green-950">{{ reais(valores.produtos) }}</dd>
+                        </div>
+                    </dl>
+                </div>
+                {% endfor %}
+            </div>
+        </section>
+
+        <section class="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="text-sm font-semibold text-slate-700">Atendimentos pagos no período</h2>
+            <p class="mt-1.5 text-3xl font-bold tabular-nums text-slate-900">{{ dados_financeiros.periodo.atendimentos if dados_financeiros else qtd_atendimentos }}</p>
+            {% if historico_habilitado %}
+            <dl class="mt-2 space-y-1 text-sm text-slate-600">
+                <div class="flex flex-wrap items-baseline gap-x-2">
+                    <dt>{{ 'Com valor registrado' if exibir_origens_promocoes else 'Valores registrados' }}</dt>
+                    <dd class="font-semibold tabular-nums text-slate-900">{{ dados_financeiros.periodo.registrado.atendimentos }}</dd>
+                </div>
+                <div class="flex flex-wrap items-baseline gap-x-2">
+                    <dt>{{ 'Com valor estimado' if exibir_origens_promocoes else 'Valores estimados' }}</dt>
+                    <dd class="font-semibold tabular-nums text-slate-900">{{ dados_financeiros.periodo.estimado.atendimentos }}</dd>
+                </div>
+            </dl>
+            {% endif %}
+        </section>
+
+        <section class="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm [overflow-wrap:anywhere]">
+            <h2 class="text-sm font-semibold text-slate-700">{{ 'Faturamento no mês atual' if historico_habilitado else 'Faturamento estimado no mês atual' }}</h2>
+            <p class="mt-1.5 text-2xl font-bold tabular-nums text-slate-900">{{ reais(dados_financeiros.mes.total if dados_financeiros else total_mes) }}</p>
+            {% if historico_habilitado %}
+            {{ valores_por_origem(dados_financeiros.mes.registrado.total, dados_financeiros.mes.estimado.total, rotulo_pago, rotulo_estimado, dados_promocoes.mes if dados_promocoes else none) }}
+            {% endif %}
+            <div class="mt-3 border-t border-slate-200 pt-2">
+                <h3 class="text-sm font-semibold text-slate-700">Semana atual</h3>
+                <p class="font-semibold tabular-nums text-slate-900">{{ reais(dados_financeiros.semana.total if dados_financeiros else total_semana) }}</p>
+                {% if historico_habilitado %}
+                {{ valores_por_origem(dados_financeiros.semana.registrado.total, dados_financeiros.semana.estimado.total, rotulo_pago, rotulo_estimado, dados_promocoes.semana if dados_promocoes else none) }}
+                {% endif %}
+            </div>
+        </section>
+    </div>
+
+    <div class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <div class="border-b border-slate-200 px-4 py-3">
+            <h2 id="estatisticas-equipe-titulo" class="text-lg font-semibold text-slate-900">{{ 'Faturamento por barbeiro' if historico_habilitado else 'Faturamento estimado por barbeiro' }}</h2>
+            <p class="mt-1 text-sm text-slate-600">Valores de serviços pagos na semana e no mês atuais.</p>
         </div>
+        <table role="table" aria-labelledby="estatisticas-equipe-titulo" class="block w-full md:table md:table-fixed">
+            <thead role="rowgroup" class="hidden bg-slate-50 md:table-header-group">
+                <tr role="row">
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Barbeiro</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-right text-sm font-semibold text-slate-700">Semana atual</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-right text-sm font-semibold text-slate-700">Mês atual</th>
+                </tr>
+            </thead>
+            <tbody role="rowgroup" class="grid gap-2 p-3 md:table-row-group md:divide-y md:divide-slate-200 md:p-0">
+                {% set equipe = dados_financeiros.barbeiros if dados_financeiros else desempenho_barbeiros.items() %}
+                {% for profissional in equipe %}
+                {% set nome = profissional.barbeiro_nome if dados_financeiros else profissional[0] %}
+                {% set dados = profissional if dados_financeiros else profissional[1] %}
+                <tr role="row" class="grid min-w-0 gap-2 rounded-xl border border-slate-200 p-3 md:table-row md:border-0 md:p-0 md:hover:bg-slate-50">
+                    <td role="cell" class="min-w-0 font-semibold text-slate-900 [overflow-wrap:anywhere] md:px-4 md:py-3 md:align-top">
+                        {{ nome }}
+                        {% if dados_financeiros and profissional.barbeiro_id is not none %}
+                        <span class="block text-xs font-normal text-slate-600">ID {{ profissional.barbeiro_id }}</span>
+                        {% endif %}
+                    </td>
+                    {% for chave, rotulo in [('semana', 'Semana atual'), ('mes', 'Mês atual')] %}
+                    {% set valores = dados[chave] %}
+                    <td role="cell" class="min-w-0 text-sm tabular-nums text-slate-800 [overflow-wrap:anywhere] md:px-4 md:py-3 md:text-right md:align-top">
+                        <span class="block text-slate-600 md:hidden">{{ rotulo }}</span>
+                        <span class="font-semibold">{{ reais(valores.total if dados_financeiros else valores) }}</span>
+                        {% if historico_habilitado %}
+                        {{ valores_por_origem(valores.registrado, valores.estimado, rotulo_pago, rotulo_estimado) }}
+                        {% endif %}
+                    </td>
+                    {% endfor %}
+                </tr>
+                {% else %}
+                <tr role="row" class="block md:table-row">
+                    <td role="cell" colspan="3" class="block px-4 py-8 text-center text-sm font-medium text-slate-600 md:table-cell">
+                        Nenhum barbeiro cadastrado.
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
     </div>
 </div>
 {% endblock %}

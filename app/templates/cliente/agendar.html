@@ -1,119 +1,185 @@
 {% extends "cliente/base_cliente.html" %}
 {% block title %}Agendar Horário{% endblock %}
+{% block content_width %}max-w-2xl{% endblock %}
 
 {% block content %}
 
-<!-- ✅ MODAL DE ERRO (POPUP) - MOVIDO PARA FORA DO FORMULÁRIO -->
-{% if request.query_params.get("erro") %}
-<div id="errorModal" class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm animate-fade-in">
-    <div class="bg-white rounded-2xl shadow-2xl p-6 max-w-sm w-full mx-4 transform transition-all scale-100">
-        <div class="text-center">
-            <div class="mx-auto flex items-center justify-center h-12 w-12 rounded-full bg-red-100 mb-4">
-                <i class="fas fa-exclamation-triangle text-red-600 text-xl"></i>
-            </div>
-            <h3 class="text-lg font-bold text-gray-900 mb-2">Atenção!</h3>
-            <p class="text-sm text-gray-600 mb-6">{{ request.query_params.get("erro") }}</p>
-            <!-- type="button" garante que não envie o form -->
-            <button type="button" onclick="document.getElementById('errorModal').style.display='none'" 
-                class="w-full inline-flex justify-center rounded-xl border border-transparent shadow-sm px-4 py-2 bg-red-600 text-base font-medium text-white hover:bg-red-700 focus:outline-none sm:text-sm">
-                Entendi, vou ajustar
-            </button>
+<div class="mx-auto max-w-md rounded-2xl border border-zinc-800 bg-zinc-950 p-4 shadow-2xl space-y-3">
+    <div class="flex items-center justify-between gap-2 pb-2 border-b border-zinc-800">
+        <div>
+            <div class="text-xs font-bold uppercase tracking-wider text-amber-400">Agendamento Rápido</div>
+            <h2 class="text-lg font-bold text-zinc-100">Agendar horário</h2>
         </div>
+        <span id="badge-passo-agendar" class="rounded-full bg-amber-500/15 border border-amber-500/40 px-2.5 py-1 text-xs font-bold text-amber-400">Passo 1 de 3</span>
     </div>
+
+    <div class="grid grid-cols-3 gap-1.5" aria-hidden="true">
+        <div id="prog-step-1" class="h-1.5 rounded-full bg-amber-500"></div>
+        <div id="prog-step-2" class="h-1.5 rounded-full bg-zinc-800"></div>
+        <div id="prog-step-3" class="h-1.5 rounded-full bg-zinc-800"></div>
+    </div>
+{% with campo_foco_erro = 'titulo-etapa-1' %}
+{% include "cliente/aviso_erro_agendamento.html" %}
+{% endwith %}
+<div id="aviso-passo-agendar" role="alert" tabindex="-1" hidden
+    class="rounded-xl border border-red-500/40 bg-red-950/70 px-3 py-2.5 text-xs font-medium text-red-200 focus-visible:outline-amber-500"></div>
+{% if exibir_familia|default(false) %}
+<div class="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2" role="group" aria-label="Tipo de agendamento">
+    <button type="button" id="btn-modo-individual" aria-pressed="true"
+        class="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-amber-500 bg-amber-500 px-3 py-2 text-sm font-bold text-zinc-950 shadow-sm transition">
+        <i class="fas fa-user" aria-hidden="true"></i> Só para mim
+    </button>
+    <button type="button" id="btn-modo-familia" aria-pressed="false"
+        class="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm font-semibold text-zinc-300 hover:bg-zinc-800 transition">
+        <i class="fas fa-users" aria-hidden="true"></i> Família / mais de uma pessoa
+    </button>
 </div>
 {% endif %}
+<form action="/cliente/agendar/confirmar" method="POST" class="space-y-4" id="form-agendamento">
 
-<!-- ✅ INÍCIO DO FORMULÁRIO -->
-<form action="/cliente/agendar/confirmar" method="POST" class="space-y-5" id="form-agendamento">
-
-    <!-- 1. Data -->
-    <div class="card-modern p-5">
-        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 block">Quando?</label>
-        <input type="date" id="data_input" name="data" value="{{ data_selecionada.strftime('%Y-%m-%d') }}"
-            min="{{ hoje.strftime('%Y-%m-%d') }}" onchange="atualizarHorarios()"
-            class="input-modern w-full text-center font-semibold text-slate-700 cursor-pointer">
-    </div>
-
-    <!-- 2. Barbeiro -->
-    <div class="card-modern p-5">
-        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 block">Quem vai te atender?</label>
-        <div class="relative">
-            <select id="barbeiro_input" name="barbeiro" required onchange="atualizarHorarios()"
-                class="input-modern w-full appearance-none font-medium text-slate-700 cursor-pointer pr-8">
-                <option value="" disabled {% if not barbeiro_selecionado %}selected{% endif %}>Toque para escolher...
-                </option>
+    <!-- PASSO 2: Data e Barbeiro -->
+    <div id="etapa-2" hidden class="hidden space-y-3">
+        <h3 id="titulo-etapa-2" tabindex="-1" class="text-base font-semibold text-zinc-100">Profissional e data</h3>
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900 p-3">
+            <label for="barbeiro_input" class="mb-2 block text-xs font-bold text-zinc-300">Escolha o profissional</label>
+            <select id="barbeiro_input" name="barbeiro" required onchange="limparAvisoPasso(); atualizarHorarios()"
+                class="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm font-medium text-zinc-100 focus:outline-none focus:border-amber-500 cursor-pointer">
+                <option value="" disabled {% if not barbeiro_selecionado %}selected{% endif %}>Toque para escolher...</option>
                 {% for barb in barbeiros %}
-                <option value="{{ barb.id }}" {% if barbeiro_selecionado==barb.id %}selected{% endif %}>{{ barb.nome }}
-                </option>
+                <option value="{{ barb.id }}" {% if barbeiro_selecionado==barb.id %}selected{% endif %}>{{ barb.nome }}</option>
                 {% endfor %}
             </select>
-            <div class="absolute inset-y-0 right-0 flex items-center px-4 pointer-events-none text-slate-400">
-                <i class="fas fa-chevron-down text-xs"></i>
+        </div>
+
+        <div class="rounded-xl border border-zinc-800 bg-zinc-900 p-3 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+                <label for="data_input" class="block text-xs font-bold text-zinc-300">Escolha a data (Seg a Sáb)</label>
+                <button type="button" onclick="var w=document.getElementById('wrap-data-manual'); w.hidden=!w.hidden;"
+                    class="text-[11px] font-semibold text-amber-400 hover:underline">Outra data</button>
             </div>
+            <div id="grade-datas-semana" class="grid grid-cols-6 gap-1.5" data-hoje="{{ hoje.strftime('%Y-%m-%d') }}"></div>
+            <div id="wrap-data-manual" hidden>
+                <input type="date" id="data_input" name="data" value="{{ data_selecionada.strftime('%Y-%m-%d') }}"
+                    min="{{ hoje.strftime('%Y-%m-%d') }}" onchange="sincronizarGradeDatas(); atualizarHorarios()"
+                    class="w-full min-h-[42px] rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs font-semibold text-zinc-100 focus:outline-none focus:border-amber-500 cursor-pointer">
+            </div>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 pt-2 border-t border-zinc-800">
+            <button type="button" onclick="irParaPasso(1)" class="rounded-xl border border-zinc-700 px-3.5 py-2.5 text-xs font-semibold text-zinc-200">← Voltar</button>
+            <button type="button" onclick="avancarParaHorarios()"
+                class="rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-zinc-950">Ver horários →</button>
         </div>
     </div>
 
-    <!-- 3. Serviços -->
-    <div class="card-modern p-5 pb-2">
-        <label class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3 block">O que vamos fazer?</label>
+    <!-- PASSO 1: Serviços -->
+    <div id="etapa-1" class="space-y-3">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h3 id="titulo-etapa-1" tabindex="-1" class="text-base font-semibold text-zinc-100">Serviços</h3>
+            {% if ultimo_corte %}
+            <button type="button" id="btn-repetir-ultimo"
+                data-servicos="{{ ultimo_corte.servico_ids|join(',') }}"
+                data-barbeiro="{{ ultimo_corte.barbeiro_id or '' }}"
+                onclick="(function(btn){
+                    var ids = (btn.dataset.servicos || '').split(',').filter(Boolean);
+                    document.querySelectorAll('.service-checkbox').forEach(function(cb){ cb.checked = ids.indexOf(cb.value) !== -1; });
+                    var barb = document.getElementById('barbeiro_input');
+                    if (barb && btn.dataset.barbeiro) { barb.value = btn.dataset.barbeiro; }
+                    if (typeof atualizarDuracaoTotal === 'function') atualizarDuracaoTotal();
+                    if (typeof atualizarHorarios === 'function') atualizarHorarios();
+                })(this)"
+                class="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-semibold text-amber-400 hover:bg-amber-500/20 transition">
+                <i class="fas fa-bolt" aria-hidden="true"></i>
+                Repetir último ({{ ultimo_corte.servicos_nomes|join(' + ') }})
+            </button>
+            {% endif %}
+        </div>
         
-        <div class="space-y-2 max-h-60 overflow-y-auto custom-scroll pr-1" id="lista-servicos">
+        <div class="mb-3 space-y-2">
+            <input type="text" id="busca-servicos" placeholder="Buscar corte ou serviço..."
+                oninput="filtrarServicosCatalogo()"
+                class="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3.5 py-2.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-amber-500">
+            <div id="abas-categorias" class="flex gap-1.5 overflow-x-auto pb-1">
+                {% for cat in ['Todos', 'Cortes', 'Barba', 'Combos', 'Outros'] %}
+                <button type="button" data-cat="{{ cat }}" aria-pressed="{{ 'true' if loop.first else 'false' }}"
+                    onclick="selecionarCategoriaServico(this)"
+                    class="shrink-0 rounded-full px-3 py-1 text-xs font-bold {{ 'bg-amber-500 text-zinc-950 border border-amber-500' if loop.first else 'bg-zinc-900 text-zinc-400 border border-zinc-800' }}">
+                    {{ cat }}
+                </button>
+                {% endfor %}
+            </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-80 overflow-y-auto custom-scroll pr-1" id="lista-servicos">
             {% for serv in servicos %}
-            <label
-                class="flex items-center justify-between p-3 rounded-xl border border-slate-100 bg-slate-50 hover:bg-white hover:border-blue-200 hover:shadow-sm transition cursor-pointer group">
-                <div class="flex items-center gap-3">
-                    <div
-                        class="w-5 h-5 rounded border-2 border-slate-300 flex items-center justify-center group-has-[:checked]:bg-blue-600 group-has-[:checked]:border-blue-600 transition">
-                        <input type="checkbox" name="servico" value="{{ serv.id }}" class="hidden peer service-checkbox"
-                            data-duracao="{{ serv.duracao_minutos }}"
-                            onchange="atualizarDuracaoTotal(); atualizarHorarios()" 
-                            {% if serv.id in servicos_selecionados_ids %}checked{% endif %}>
-                        <i class="fas fa-check text-white text-xs opacity-0 peer-checked:opacity-100 transition"></i>
-                    </div>
-                    <span class="font-medium text-slate-700 group-hover:text-slate-900">{{ serv.nome }}</span>
+            <label data-categoria="{{ serv.categoria or 'Outros' }}" data-nome="{{ serv.nome|lower }}"
+                class="flex flex-col justify-between gap-2 p-3 rounded-xl border border-zinc-800 bg-zinc-900/90 hover:border-amber-500/50 has-[:checked]:border-amber-500 has-[:checked]:bg-amber-500/10 transition cursor-pointer group">
+                <input type="checkbox" name="servico" value="{{ serv.id }}" class="sr-only peer service-checkbox"
+                    data-duracao="{{ serv.duracao_minutos }}"
+                    onchange="limparAvisoPasso(); atualizarDuracaoTotal(); atualizarHorarios()"
+                    {% if serv.id in servicos_selecionados_ids %}checked{% endif %}>
+                <div class="relative h-20 w-full rounded-lg overflow-hidden bg-zinc-800 flex items-center justify-center">
+                    {% if serv.imagem_url %}
+                    <img src="{{ serv.imagem_url }}" alt="{{ serv.nome }}" loading="lazy" class="h-full w-full object-cover">
+                    {% else %}
+                    <i class="fas fa-cut text-zinc-500 text-lg" aria-hidden="true"></i>
+                    {% endif %}
+                    <span class="hidden group-has-[:checked]:inline-flex absolute top-1.5 right-1.5 h-5 w-5 items-center justify-center rounded-full bg-amber-500 text-zinc-950 text-[10px] font-bold">✓</span>
                 </div>
-                <div class="text-right">
-                    <span class="font-bold text-blue-600 bg-blue-50 px-2 py-1 rounded-lg text-xs">R$ {{ "%.2f"|format(serv.preco) }}</span>
-                    <span class="text-xs text-slate-400 block mt-0.5">{{ serv.duracao_minutos }}min</span>
+                <div class="min-w-0">
+                    <span class="block font-semibold text-sm text-zinc-100 leading-snug">{{ serv.nome }}</span>
+                    {% if serv.categoria %}
+                    <span class="text-xs text-zinc-400">{{ serv.categoria }}</span>
+                    {% endif %}
+                </div>
+                <div class="flex items-center justify-between pt-1 border-t border-zinc-800/80">
+                    <span class="text-xs text-zinc-400">{{ serv.duracao_minutos }} min</span>
+                    <span class="text-sm font-bold text-amber-400">R$ {{ "%.2f"|format(serv.preco) }}</span>
                 </div>
             </label>
             {% endfor %}
         </div>
 
-        <!-- Mensagem de Duração Dinâmica -->
-        <div class="mt-3 text-xs text-slate-500 text-center bg-slate-50 py-2 rounded-lg border border-slate-100">
-            ⏱️ Duração dos serviços: <strong id="display-duracao" class="text-blue-700">{{ duracao_total }} min</strong> 
-            <span class="text-slate-400">(+10min buffer)</span>
+        <!-- Mensagem de Duração Dinâmica + Continuar -->
+        <div class="flex items-center justify-between gap-2 pt-2 border-t border-zinc-800">
+            <div class="text-xs text-zinc-400">
+                ⏱️ Duração: <strong id="display-duracao" class="text-amber-400">{{ duracao_total }} min</strong>
+            </div>
+            <button type="button" onclick="avancarParaDataProfissional()"
+                class="rounded-xl bg-amber-500 hover:bg-amber-400 px-4 py-2.5 text-xs font-bold text-zinc-950 transition">
+                Continuar →
+            </button>
         </div>
     </div>
 
-    <!-- 4. Horários (Área Dinâmica) -->
-    <div class="card-modern p-5 {% if not servicos_selecionados_ids %}opacity-60 grayscale{% endif %}" id="card-horarios">
+    <!-- PASSO 3: Horários (Área Dinâmica) -->
+    <div id="etapa-3" hidden class="hidden space-y-3">
+    <div class="rounded-2xl border border-zinc-800 bg-zinc-900 min-w-0 p-4 !opacity-100 {% if not servicos_selecionados_ids %}opacity-60 grayscale{% endif %}" id="card-horarios">
         <div class="flex justify-between items-end mb-3">
-            <label class="text-xs font-bold text-slate-400 uppercase tracking-wider">Horários Livres</label>
-            <span id="contador-horarios" class="text-xs font-bold text-green-600 bg-green-50 px-2 py-1 rounded-md hidden"></span>
+            <h3 id="titulo-etapa-3" tabindex="-1" class="text-base font-semibold text-zinc-100">Horários disponíveis</h3>
+            <span id="contador-horarios" class="text-xs font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-1 rounded-md hidden"></span>
         </div>
 
-        <div id="container-horarios" class="min-h-[100px]">
+        <div id="container-horarios">
             {% if not servicos_selecionados_ids %}
-            <div class="text-center py-8 bg-blue-50 rounded-xl border-2 border-dashed border-blue-200">
-                <p class="text-blue-600 font-bold text-sm">👆 Selecione um serviço acima para ver os horários</p>
+            <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-5 text-center">
+                <p class="text-sm font-medium text-amber-300">Selecione um serviço acima para ver os horários.</p>
             </div>
             <input type="hidden" name="hora" value="">
 
             {% elif not horarios_livres %}
-            <div class="text-center py-8 bg-amber-50 rounded-xl border border-amber-100">
-                <p class="text-amber-600 font-bold text-sm">😕 Nenhum horário disponível.</p>
-                <p class="text-amber-500 text-xs mt-1">Tente outro dia ou reduza os serviços.</p>
+            <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-5 text-center">
+                <p class="text-sm font-semibold text-amber-300">Nenhum horário disponível.</p>
+                <p class="mt-1 text-sm text-zinc-300">Tente outro dia ou reduza os serviços.</p>
             </div>
             <input type="hidden" name="hora" value="">
 
             {% else %}
-            <div class="grid grid-cols-3 gap-2">
+            <div class="grid grid-cols-2 gap-2 min-[360px]:grid-cols-3 sm:grid-cols-4">
                 {% for hora in horarios_livres %}
                 <label class="cursor-pointer">
                     <input type="radio" name="hora" value="{{ hora }}" class="peer sr-only" required {% if hora_selecionada==hora %}checked{% endif %}>
-                    <div class="text-center py-3 rounded-xl border border-slate-200 bg-slate-50 text-slate-600 font-bold text-sm peer-checked:bg-blue-600 peer-checked:text-white peer-checked:border-blue-600 peer-checked:shadow-md transition-all duration-200 hover:bg-blue-50">
+                    <div class="flex min-h-[44px] items-center justify-center rounded-xl border border-zinc-700 bg-zinc-950 px-1 text-sm font-semibold tabular-nums text-zinc-100 hover:border-amber-500 peer-focus-visible:ring-2 peer-focus-visible:ring-amber-500 peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-zinc-900 peer-checked:border-amber-500 peer-checked:bg-amber-500 peer-checked:font-bold peer-checked:text-zinc-950">
                         {{ hora }}
                     </div>
                 </label>
@@ -123,13 +189,153 @@
         </div>
     </div>
 
+    {% if exibir_promocoes_cliente|default(false) %}
+    {% include "cliente/resumo_promocoes.html" %}
+    {% endif %}
+
     <!-- Botão Final -->
-    <button type="submit" class="btn-primary text-lg mt-8 flex items-center justify-center gap-2 shadow-xl shadow-green-500/20 bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700">
-        <i class="fab fa-whatsapp"></i> Agendar e Enviar Aviso
-    </button>
+    <p id="status-horarios" role="status" class="sr-only"></p>
+    <div class="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <button type="button" onclick="irParaPasso(2)"
+            class="inline-flex min-h-[48px] items-center justify-center rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-sm font-semibold text-zinc-300 transition hover:bg-zinc-800">
+            ← Voltar
+        </button>
+        <button type="submit" id="btn-agendar"
+            class="flex min-h-[52px] flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-base font-bold text-zinc-950 shadow-sm transition hover:bg-emerald-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500 disabled:shadow-none">
+            <i class="fab fa-whatsapp"></i> Agendar e Enviar Aviso
+        </button>
+    </div>
+    </div>
 </form>
 
+{% if exibir_familia|default(false) %}
+{% set ns_fam = namespace(deps=[], barbos=[], servs=[]) %}
+{% for d in dependentes_cliente|default([]) %}
+    {% set _ = ns_fam.deps.append({'id': d.id, 'nome': d.nome, 'parentesco': d.parentesco}) %}
+{% endfor %}
+{% for b in barbeiros %}
+    {% set _ = ns_fam.barbos.append({'id': b.id, 'nome': b.nome}) %}
+{% endfor %}
+{% for s in servicos %}
+    {% set _ = ns_fam.servs.append({'id': s.id, 'nome': s.nome, 'preco': s.preco|float, 'duracao_minutos': s.duracao_minutos|int}) %}
+{% endfor %}
+{% set cliente_nome_fam = cliente.nome if cliente is defined and cliente else request.session.get('cliente_nome', 'Cliente') %}
+<section id="familia-cliente-painel" class="hidden space-y-4" aria-label="Agendamento em família">
+    <div id="familia-erro" role="alert" tabindex="-1" class="hidden rounded-xl border border-red-500/40 bg-red-950/60 p-3 text-sm font-medium text-red-200"></div>
+    <p id="familia-status" role="status" class="sr-only"></p>
+
+    <!-- 1. Quem vai cortar -->
+    <div class="rounded-2xl border border-zinc-800 bg-zinc-900 space-y-3 p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-base font-semibold text-zinc-100">1. Quem vai cortar?</h3>
+            <button type="button" id="btn-abrir-novo-dependente"
+                class="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-semibold text-amber-300 hover:bg-amber-500/20">
+                <i class="fas fa-plus" aria-hidden="true"></i> Adicionar filho / acompanhante
+            </button>
+        </div>
+
+        <div id="form-novo-dependente" class="hidden space-y-3 rounded-xl border border-amber-500/30 bg-zinc-950 p-3">
+            <div class="grid gap-3 sm:grid-cols-2">
+                <label for="novo-dep-nome" class="block text-xs font-semibold text-zinc-300">
+                    Nome
+                    <input type="text" id="novo-dep-nome" maxlength="100" placeholder="Ex.: Lucas"
+                        class="mt-1 block min-h-[44px] w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-amber-500 focus:outline-none">
+                </label>
+                <label for="novo-dep-parentesco" class="block text-xs font-semibold text-zinc-300">
+                    Parentesco (opcional)
+                    <input type="text" id="novo-dep-parentesco" maxlength="40" placeholder="Ex.: Filho, Irmão"
+                        class="mt-1 block min-h-[44px] w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-amber-500 focus:outline-none">
+                </label>
+            </div>
+            <div class="flex flex-wrap gap-2">
+                <button type="button" id="btn-salvar-dependente"
+                    class="inline-flex min-h-[44px] items-center rounded-lg bg-amber-500 px-4 text-sm font-bold text-zinc-950 hover:bg-amber-400">
+                    Salvar pessoa
+                </button>
+                <button type="button" id="btn-cancelar-dependente"
+                    class="inline-flex min-h-[44px] items-center rounded-lg border border-zinc-700 bg-zinc-900 px-3 text-sm font-medium text-zinc-300 hover:bg-zinc-800">
+                    Cancelar
+                </button>
+            </div>
+        </div>
+
+        <div id="familia-lista-pessoas" class="space-y-2"></div>
+    </div>
+
+    <!-- 2. Modo de atendimento -->
+    <div class="rounded-2xl border border-zinc-800 bg-zinc-900 space-y-3 p-4">
+        <h3 class="text-base font-semibold text-zinc-100">2. Como prefere agendar?</h3>
+        <div class="grid gap-2">
+            <label class="flex min-h-[48px] cursor-pointer items-start gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-3 hover:border-amber-500/60">
+                <input type="radio" id="modo-familia-sequencia" name="modo_familia" value="mesmo_barbeiro" checked class="mt-1 h-4 w-4 shrink-0 accent-amber-500">
+                <span class="min-w-0 text-sm text-zinc-200">
+                    <strong class="block font-semibold text-zinc-100">Mesmo barbeiro em sequência</strong>
+                    <span class="text-xs text-zinc-400">Um horário seguido do outro com o mesmo profissional.</span>
+                </span>
+            </label>
+            <label class="flex min-h-[48px] cursor-pointer items-start gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-3 hover:border-amber-500/60">
+                <input type="radio" id="modo-familia-diferentes" name="modo_familia" value="individual" class="mt-1 h-4 w-4 shrink-0 accent-amber-500">
+                <span class="min-w-0 text-sm text-zinc-200">
+                    <strong class="block font-semibold text-zinc-100">Barbeiros diferentes (inclusive no mesmo horário)</strong>
+                    <span class="text-xs text-zinc-400">Escolha o profissional e o horário individualmente para cada pessoa.</span>
+                </span>
+            </label>
+        </div>
+    </div>
+
+    <!-- 3. Data e profissional único -->
+    <div class="rounded-2xl border border-zinc-800 bg-zinc-900 grid gap-4 p-4 sm:grid-cols-2">
+        <div class="min-w-0">
+            <label for="familia-data" class="mb-2 block text-sm font-semibold text-zinc-200">Data</label>
+            <input type="date" id="familia-data" value="{{ data_selecionada.strftime('%Y-%m-%d') }}"
+                min="{{ hoje.strftime('%Y-%m-%d') }}"
+                class="min-h-[48px] w-full min-w-0 cursor-pointer rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm font-semibold text-zinc-100 focus:border-amber-500 focus:outline-none">
+        </div>
+        <div id="familia-barbeiro-unico-wrap" class="min-w-0">
+            <label for="familia-barbeiro-unico" class="mb-2 block text-sm font-semibold text-zinc-200">Profissional</label>
+            <select id="familia-barbeiro-unico"
+                class="min-h-[48px] w-full cursor-pointer rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm font-medium text-zinc-100 focus:border-amber-500 focus:outline-none">
+                {% for barb in barbeiros %}
+                <option value="{{ barb.id }}" {% if barbeiro_selecionado == barb.id or (not barbeiro_selecionado and loop.first) %}selected{% endif %}>{{ barb.nome }}</option>
+                {% endfor %}
+            </select>
+        </div>
+    </div>
+
+    <!-- 4. Serviços (e barbeiro/horário individual quando aplicável) por pessoa -->
+    <div class="rounded-2xl border border-zinc-800 bg-zinc-900 space-y-3 p-4">
+        <h3 class="text-base font-semibold text-zinc-100">3. Serviços por pessoa</h3>
+        <div id="familia-participantes-config" class="space-y-3"></div>
+    </div>
+
+    <!-- 5. Horários em sequência (somente modo mesmo barbeiro) -->
+    <div id="familia-horarios-seq-card" class="rounded-2xl border border-zinc-800 bg-zinc-900 space-y-3 p-4">
+        <h3 class="text-base font-semibold text-zinc-100">4. Horário inicial em sequência</h3>
+        <div id="familia-horarios-sequencia"></div>
+    </div>
+
+    {% if exibir_promocoes_cliente|default(false) %}
+        {% include 'cliente/resumo_cotacao_familia.html' %}
+    {% endif %}
+    <button type="button" id="btn-confirmar-familia" disabled
+        class="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-xl bg-amber-500 px-4 py-3 text-base font-bold text-zinc-950 shadow-sm transition hover:bg-amber-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500 disabled:shadow-none">
+        <i class="fab fa-whatsapp" aria-hidden="true"></i>
+        <span data-familia-confirmar-rotulo>{% if exibir_promocoes_cliente|default(false) %}Conferir preço da família{% else %}Confirmar agendamento da família{% endif %}</span>
+    </button>
+</section>
+<script type="application/json" id="familia-cliente-dados">{{ {'cliente': {'nome': cliente_nome_fam}, 'dependentes': ns_fam.deps, 'barbeiros': ns_fam.barbos, 'servicos': ns_fam.servs}|tojson }}</script>
+<script src="/static/js/familia_agendamentos.js?v=20261207" defer></script>
+{% endif %}
+
 <script>
+    let consultaHorarios = 0;
+
+    function atualizarBotaoAgendamento() {
+        const formulario = document.getElementById('form-agendamento');
+        formulario.querySelector('button[type="submit"]').disabled =
+            !formulario.querySelector('input[type="radio"][name="hora"]:checked');
+    }
+
     // ✅ FUNÇÃO 1: Atualiza a duração TOTAL em tempo real sem recarregar
     function atualizarDuracaoTotal() {
         let total = 0;
@@ -146,23 +352,30 @@
 
     // ✅ FUNÇÃO 2: Atualiza horários via AJAX
     async function atualizarHorarios() {
+        const consulta = ++consultaHorarios;
         const data = document.getElementById('data_input').value;
         const barbeiro = document.getElementById('barbeiro_input').value;
         const servicosSelecionados = Array.from(document.querySelectorAll('input[name="servico"]:checked')).map(cb => cb.value);
         const container = document.getElementById('container-horarios');
         const cardHorarios = document.getElementById('card-horarios');
         const contador = document.getElementById('contador-horarios');
+        const status = document.getElementById('status-horarios');
 
         if (!data || !barbeiro || servicosSelecionados.length === 0) {
-            container.innerHTML = `<div class="text-center py-8 bg-blue-50 rounded-xl border-2 border-dashed border-blue-200"><p class="text-blue-600 font-bold text-sm">👆 Selecione um serviço acima</p></div>`;
+            const mensagem = 'Selecione a data, o barbeiro e pelo menos um serviço.';
+            container.innerHTML = `<div class="text-center py-8 bg-blue-50 rounded-xl border-2 border-dashed border-blue-200"><p class="text-blue-600 font-bold text-sm">${mensagem}</p></div>`;
+            status.textContent = mensagem;
             cardHorarios.classList.add('opacity-60', 'grayscale');
             contador.classList.add('hidden');
+            atualizarBotaoAgendamento();
             return;
         }
 
         cardHorarios.classList.remove('opacity-60', 'grayscale');
         container.innerHTML = `<div class="text-center py-8"><i class="fas fa-spinner fa-spin text-3xl text-blue-600"></i><p class="mt-2 text-slate-500 text-sm">Calculando...</p></div>`;
         contador.classList.add('hidden');
+        status.textContent = 'Carregando horários.';
+        atualizarBotaoAgendamento();
 
         try {
             const params = new URLSearchParams();
@@ -174,26 +387,180 @@
             if (!response.ok) throw new Error('Erro na rede');
 
             const htmlText = await response.text();
+            if (consulta !== consultaHorarios) return;
             const parser = new DOMParser();
             const doc = parser.parseFromString(htmlText, 'text/html');
             
             const novoContainer = doc.getElementById('container-horarios');
             const novoContador = doc.getElementById('contador-horarios');
 
-            if (novoContainer) {
-                container.innerHTML = novoContainer.innerHTML;
-                if (novoContador) {
-                    contador.innerHTML = novoContador.innerHTML;
-                    contador.classList.remove('hidden');
-                }
+            if (!novoContainer) throw new Error('Resposta sem a lista de horários');
+
+            container.innerHTML = novoContainer.innerHTML;
+            if (novoContador?.textContent.trim()) {
+                contador.innerHTML = novoContador.innerHTML;
+                contador.classList.remove('hidden');
             }
+            const quantidade = container.querySelectorAll('input[type="radio"][name="hora"]').length;
+            status.textContent = quantidade ? `Horários disponíveis: ${quantidade}.` : 'Nenhum horário disponível.';
+            atualizarBotaoAgendamento();
         } catch (error) {
+            if (consulta !== consultaHorarios) return;
             console.error(error);
-            container.innerHTML = `<div class="text-center py-8 text-red-500">Erro ao carregar horários.</div>`;
+            container.innerHTML = `<div class="text-center py-8 text-red-700">Erro ao carregar horários.
+                <button type="button" class="block mx-auto mt-2 underline" onclick="atualizarHorarios()">Tentar novamente</button></div>`;
+            status.textContent = 'Erro ao carregar horários. Tente novamente.';
         }
     }
 
-    // Inicializa a duração correta ao carregar a página
-    document.addEventListener('DOMContentLoaded', atualizarDuracaoTotal);
+    function sincronizarGradeDatas() {
+        var grade = document.getElementById('grade-datas-semana');
+        var input = document.getElementById('data_input');
+        if (!grade || !input) return;
+        var hojeStr = grade.dataset.hoje;
+        var p = hojeStr.split('-').map(Number);
+        var hojeDt = new Date(p[0], p[1] - 1, p[2]);
+        var diaSemana = hojeDt.getDay(); // 0=Dom, 1=Seg .. 6=Sab
+        var segundaAtual = new Date(hojeDt);
+        if (diaSemana === 0) {
+            segundaAtual.setDate(hojeDt.getDate() + 1);
+        } else {
+            segundaAtual.setDate(hojeDt.getDate() - (diaSemana - 1));
+        }
+        var nomes = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
+        var html = '';
+        for (var s = 0; s < 2; s++) {
+            for (var d = 0; d < 6; d++) {
+                var dt = new Date(segundaAtual);
+                dt.setDate(segundaAtual.getDate() + s * 7 + d);
+                var iso = dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
+                var ddmm = String(dt.getDate()).padStart(2, '0') + '/' + String(dt.getMonth() + 1).padStart(2, '0');
+                var passado = iso < hojeStr;
+                var ativo = iso === input.value;
+                if (passado) {
+                    html += '<button type="button" disabled class="rounded-lg border border-zinc-800/60 bg-zinc-950/50 py-1.5 px-1 text-center opacity-40 cursor-not-allowed">'
+                        + '<div class="text-[10px] font-semibold text-zinc-500">' + nomes[d] + '</div>'
+                        + '<div class="text-[11px] font-bold text-zinc-500">' + ddmm + '</div></button>';
+                } else {
+                    html += '<button type="button" onclick="selecionarDataGrade(\'' + iso + '\')" class="rounded-lg border py-1.5 px-1 text-center transition '
+                        + (ativo ? 'border-amber-500 bg-amber-500 text-zinc-950' : 'border-zinc-700 bg-zinc-950 text-zinc-200 hover:border-amber-500/50') + '">'
+                        + '<div class="text-[10px] font-semibold ' + (ativo ? 'text-zinc-950' : 'text-zinc-400') + '">' + nomes[d] + '</div>'
+                        + '<div class="text-[11px] font-bold">' + ddmm + '</div></button>';
+                }
+            }
+        }
+        grade.innerHTML = html;
+    }
+
+    function selecionarDataGrade(iso) {
+        var input = document.getElementById('data_input');
+        if (!input) return;
+        input.value = iso;
+        sincronizarGradeDatas();
+        if (typeof atualizarHorarios === 'function') atualizarHorarios();
+    }
+
+    function normalizarTextoBusca(texto) {
+        return String(texto || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .trim()
+            .toLowerCase();
+    }
+
+    function filtrarServicosCatalogo() {
+        var campo = document.getElementById('busca-servicos');
+        var q = normalizarTextoBusca(campo ? campo.value : '');
+        var catBtn = document.querySelector('#abas-categorias [aria-pressed="true"]');
+        var cat = catBtn ? catBtn.dataset.cat : 'Todos';
+        document.querySelectorAll('#lista-servicos label').forEach(function (el) {
+            var okCat = (cat === 'Todos') || ((el.dataset.categoria || 'Outros') === cat);
+            var okNome = !q || normalizarTextoBusca(el.dataset.nome).indexOf(q) !== -1;
+            el.style.display = (okCat && okNome) ? '' : 'none';
+        });
+    }
+
+    function selecionarCategoriaServico(btn) {
+        document.querySelectorAll('#abas-categorias button').forEach(function (b) {
+            var ativo = (b === btn);
+            b.setAttribute('aria-pressed', ativo ? 'true' : 'false');
+            b.className = ativo
+                ? 'shrink-0 rounded-full px-3 py-1 text-xs font-bold bg-amber-500 text-zinc-950 border border-amber-500'
+                : 'shrink-0 rounded-full px-3 py-1 text-xs font-bold bg-zinc-900 text-zinc-400 border border-zinc-800';
+        });
+        filtrarServicosCatalogo();
+    }
+
+    function mostrarAvisoPasso(mensagem) {
+        var aviso = document.getElementById('aviso-passo-agendar');
+        if (!aviso) return;
+        aviso.textContent = mensagem;
+        aviso.hidden = false;
+        aviso.focus();
+    }
+
+    function limparAvisoPasso() {
+        var aviso = document.getElementById('aviso-passo-agendar');
+        if (!aviso) return;
+        aviso.textContent = '';
+        aviso.hidden = true;
+    }
+
+    function avancarParaDataProfissional() {
+        if (!document.querySelector('.service-checkbox:checked')) {
+            mostrarAvisoPasso('Escolha ao menos um corte ou serviço.');
+            return;
+        }
+        irParaPasso(2);
+    }
+
+    function avancarParaHorarios() {
+        var barb = document.getElementById('barbeiro_input');
+        if (!barb || !barb.value) {
+            mostrarAvisoPasso('Escolha um profissional.');
+            return;
+        }
+        atualizarHorarios();
+        irParaPasso(3);
+    }
+
+    function irParaPasso(passo) {
+        limparAvisoPasso();
+        [1, 2, 3].forEach(function (i) {
+            var el = document.getElementById('etapa-' + i);
+            if (el) {
+                el.hidden = (i !== passo);
+                el.classList.toggle('hidden', i !== passo);
+            }
+        });
+        [1, 2, 3].forEach(function (i) {
+            var bar = document.getElementById('prog-step-' + i);
+            if (bar) bar.className = 'h-1.5 rounded-full ' + (i <= passo ? 'bg-amber-500' : 'bg-zinc-800');
+        });
+        var badge = document.getElementById('badge-passo-agendar');
+        if (badge) badge.textContent = 'Passo ' + passo + ' de 3';
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        var tituloEtapa = document.getElementById('titulo-etapa-' + passo);
+        if (tituloEtapa) {
+            tituloEtapa.focus({ preventScroll: true });
+        } else {
+            var etapaAtual = document.getElementById('etapa-' + passo);
+            var focavel = etapaAtual && etapaAtual.querySelector('h2, h3, input, select, button');
+            if (focavel) focavel.focus({ preventScroll: true });
+        }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+        sincronizarGradeDatas();
+        atualizarDuracaoTotal();
+        atualizarBotaoAgendamento();
+        const formulario = document.getElementById('form-agendamento');
+        formulario.addEventListener('change', atualizarBotaoAgendamento);
+        formulario.addEventListener('submit', (evento) => {
+            if (!formulario.querySelector('input[type="radio"][name="hora"]:checked')) {
+                evento.preventDefault();
+            }
+        });
+    });
 </script>
 {% endblock %}

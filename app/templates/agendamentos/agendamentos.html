@@ -3,22 +3,46 @@
 {% block title %}Agenda - Gestão de Barbearia{% endblock %}
 
 {% block content %}
-<div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-6 gap-4">
-    <h1 class="text-3xl font-bold text-gray-800">📅 Agenda de Agendamentos</h1>
-    <a href="/marcar-horario"
-        class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg shadow transition flex items-center gap-2">
-        <i class="fas fa-plus"></i> Novo Agendamento
+{% set sufixo_retorno = '?' ~ query_retorno if query_retorno|default(false) else '' %}
+<div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+    <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Agenda de agendamentos</h1>
+    <a href="/marcar-horario{{ sufixo_retorno }}"
+        class="inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2 rounded-xl bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700">
+        <i class="fas fa-plus" aria-hidden="true"></i> Novo agendamento
     </a>
 </div>
 
+{% set erro_agenda = request.query_params.get('erro') %}
+{% set msg_agenda = request.query_params.get('msg') or '' %}
+{% set avisos_agenda = {
+    'sucesso': 'Agendamento criado.',
+    'removido': 'Agendamento removido.',
+    'Agendamento atualizado com sucesso': 'Agendamento atualizado.',
+    'Parabéns enviados!': 'Envio manual de aniversário registrado.',
+    'Agendamento em família criado!': 'Agendamento em família criado.'
+} %}
+{% set aviso_agenda = avisos_agenda.get(msg_agenda) %}
+{% if msg_agenda.startswith('Pagamento confirmado! Total: R$ ') %}
+    {% set aviso_agenda = msg_agenda %}
+{% endif %}
+{% if erro_agenda %}
+<div role="alert" class="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-900">
+    {{ erro_agenda|e }}
+</div>
+{% elif aviso_agenda %}
+<div role="status" class="mb-4 break-words rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-900">
+    {{ aviso_agenda|e }}
+</div>
+{% endif %}
+
 <!-- Filtros -->
-<div class="bg-white p-4 rounded-lg shadow mb-6">
-    <form action="/agendamentos" method="GET" class="flex flex-col md:flex-row gap-4 items-end">
-        <div class="w-full md:w-1/3">
-            <label class="block text-sm font-medium text-gray-700 mb-1">Filtrar por Barbeiro</label>
-            <select name="barbeiro"
-                class="w-full border-gray-300 rounded-md shadow-sm p-2 border focus:ring-blue-500 focus:border-blue-500">
-                <option value="">Todos os Barbeiros</option>
+<div class="mb-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+    <form action="/agendamentos" method="GET" class="grid gap-3 sm:grid-cols-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] md:items-end">
+        <div class="min-w-0">
+            <label for="agenda-barbeiro" class="mb-2 block text-sm font-semibold text-slate-900">Barbeiro</label>
+            <select id="agenda-barbeiro" name="barbeiro"
+                class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                <option value="">Todos os barbeiros</option>
                 {% for barbeiro in barbeiros %}
                 <option value="{{ barbeiro.id }}" {% if barbeiro_selecionado==barbeiro.id %}selected{% endif %}>
                     {{ barbeiro.nome }}
@@ -26,73 +50,126 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="w-full md:w-1/3">
-            <label class="block text-sm font-medium text-gray-700 mb-1">Filtrar por Data</label>
-            <input type="date" name="data" value="{{ data_filter or '' }}"
-                class="w-full border-gray-300 rounded-md shadow-sm p-2 border focus:ring-blue-500 focus:border-blue-500">
+        <div class="min-w-0">
+            <label for="agenda-data" class="mb-2 block text-sm font-semibold text-slate-900">Data</label>
+            <input type="date" id="agenda-data" name="data" value="{{ data_filter or '' }}"
+                class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
         </div>
-        <button type="submit"
-            class="w-full md:w-auto bg-gray-800 text-white px-6 py-2 rounded-md hover:bg-gray-700 transition">Filtrar</button>
-        <a href="/agendamentos"
-            class="w-full md:w-auto text-center bg-gray-200 text-gray-700 px-6 py-2 rounded-md hover:bg-gray-300 transition">Limpar</a>
+        <div class="grid grid-cols-2 gap-2 sm:col-span-2 md:col-span-1">
+            <button type="submit"
+                class="min-h-[44px] rounded-lg bg-slate-800 px-4 text-sm font-semibold text-white hover:bg-slate-700 focus-visible:outline-blue-700">Filtrar</button>
+            <a href="/agendamentos"
+                class="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-300 px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline-blue-700">Limpar</a>
+        </div>
     </form>
 </div>
 
 <!-- BLOCO DE ANIVERSARIANTES COMPACTO -->
 {% if aniversariantes_do_dia %}
-<div class="mb-4 bg-purple-50 border-l-4 border-purple-500 p-3 rounded shadow-sm">
-    <h3 class="text-sm font-bold text-purple-800 mb-2 flex items-center">
-        <i class="fas fa-birthday-cake mr-2"></i> Aniversariantes de Hoje ({{ aniversariantes_do_dia|length }})
-    </h3>
+{% set rotulos_envio = {
+    'pendente': 'Na fila de envio',
+    'reservado': 'Aguardando envio',
+    'enviando': 'Envio em andamento',
+    'aceito_api': 'Aceito pela API do WhatsApp',
+    'rejeitado': 'Envio rejeitado',
+    'incerto': 'Resultado incerto',
+    'cancelado': 'Envio automático cancelado',
+    'manual_iniciado': 'Envio manual iniciado',
+    'manual_declarado': 'Envio manual registrado',
+    'aguardando_janela': 'Aguardando horário de envio automático',
+    'janela_encerrada': 'Horário de envio automático encerrado',
+    'telefone_invalido': 'Telefone inválido'
+} %}
+<section aria-labelledby="aniversariantes-titulo" class="mb-4 rounded-2xl border border-purple-200 bg-purple-50 p-3">
+    <h2 id="aniversariantes-titulo" class="mb-2 flex items-center gap-2 text-sm font-semibold text-purple-900">
+        <i class="fas fa-birthday-cake" aria-hidden="true"></i> Aniversariantes de hoje ({{ aniversariantes_do_dia|length }})
+    </h2>
+    {% if not envios_duraveis_ativo or aniversariantes_do_dia|selectattr('pode_enviar_manual')|list %}
+    <p class="mb-2 text-sm text-purple-900">Ao voltar do WhatsApp, atualize a agenda para conferir o estado do envio.</p>
+    {% endif %}
     <div class="space-y-2">
         {% for item in aniversariantes_do_dia %}
+        {% set pode_enviar = not envios_duraveis_ativo or item.pode_enviar_manual %}
+        {% set pode_marcar = not envios_duraveis_ativo or item.pode_marcar_manual %}
         <div id="aniv-item-{{ item.cliente.id }}"
-            class="flex items-center justify-between bg-white p-2 rounded border border-purple-100 text-sm transition-all duration-300 ease-in-out">
-            <div class="flex items-center gap-3 overflow-hidden">
-                <div
-                    class="bg-purple-100 text-purple-600 w-8 h-8 rounded-full flex items-center justify-center flex-shrink-0 font-bold text-xs">
-                    {{ item.cliente.nome[0] }}
-                </div>
-                <div class="truncate">
-                    <p class="font-bold text-gray-800 truncate">{{ item.cliente.nome }}</p>
-                    <p class="text-xs text-gray-500">{{ item.cliente.telefone_formatado }}</p>
-                </div>
+            class="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-purple-100 bg-white p-3 text-sm">
+            <div class="min-w-0 flex-1 basis-48">
+                <p class="break-words font-semibold text-slate-900">{{ item.cliente.nome }}</p>
+                <p class="text-xs tabular-nums text-slate-600">{{ item.cliente.telefone_formatado }}</p>
+                {% if envios_duraveis_ativo %}
+                <p class="mt-1.5 inline-flex rounded-full bg-purple-100 px-2 py-1 text-xs font-semibold text-purple-900">
+                    {{ rotulos_envio.get(item.estado_envio, 'Estado indisponível') }}
+                </p>
+                {% if item.motivo_bloqueio %}
+                <p class="mt-1 break-words text-xs text-slate-700">{{ item.motivo_bloqueio|e }}</p>
+                {% endif %}
+                {% endif %}
             </div>
-            <div class="flex items-center gap-2 flex-shrink-0 ml-2">
-                <a href="/enviar-parabens-whatsapp/{{ item.cliente.id }}" target="_blank"
-                    onclick="setTimeout(() => { const el = document.getElementById('aniv-item-{{ item.cliente.id }}'); if(el) { el.style.opacity = '0'; el.style.transform = 'translateX(20px)'; setTimeout(() => el.remove(), 300); } }, 100);"
-                    class="bg-green-500 hover:bg-green-600 text-white px-3 py-1.5 rounded text-xs font-bold transition flex items-center shadow-sm">
-                    <i class="fab fa-whatsapp mr-1.5"></i> Enviar
+            {% if pode_enviar or pode_marcar %}
+            <div class="flex flex-wrap items-center gap-2">
+                {% if pode_enviar %}
+                <a href="/enviar-parabens-whatsapp/{{ item.cliente.id }}" target="_blank" rel="noopener"
+                    class="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-green-800 px-3 text-sm font-semibold text-white hover:bg-green-900 focus-visible:outline-green-800">
+                    <i class="fab fa-whatsapp" aria-hidden="true"></i> Abrir WhatsApp
                 </a>
-                <a href="/marcar-parabens-enviado/{{ item.cliente.id }}"
-                    onclick="document.getElementById('aniv-item-{{ item.cliente.id }}').remove();"
-                    class="text-gray-400 hover:text-blue-600 p-1.5 rounded transition" title="Já enviei manualmente">
-                    <i class="fas fa-check-circle"></i>
+                {% endif %}
+                {% if pode_marcar %}
+                <a href="/marcar-parabens-enviado/{{ item.cliente.id }}" title="Já enviei manualmente"
+                    class="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-3 text-sm font-medium text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-700">
+                    <i class="fas fa-check-circle" aria-hidden="true"></i> Já enviei
                 </a>
+                {% endif %}
             </div>
+            {% endif %}
         </div>
         {% endfor %}
     </div>
-</div>
+</section>
 {% endif %}
 
 <!-- Tabela de Agendamentos (Desktop) e Cards (Mobile) -->
-<div class="bg-white rounded-lg shadow overflow-hidden">
+<div>
     
     <!-- 📱 VERSÃO MOBILE: Cards -->
-    <div class="md:hidden p-4 space-y-4">
+    <div class="grid gap-3 md:grid-cols-2 xl:hidden">
         {% if agendamentos %}
-        {% for agd in agendamentos %}
+        {% set periodos = [
+            ('manha', 'Manhã', agendamentos|selectattr('hora.hour', 'lt', 12)|list),
+            ('tarde', 'Tarde', agendamentos|selectattr('hora.hour', 'ge', 12)|selectattr('hora.hour', 'lt', 18)|list),
+            ('noite', 'Noite', agendamentos|selectattr('hora.hour', 'ge', 18)|list)
+        ] %}
+        <nav aria-label="Períodos da agenda" class="rounded-2xl border border-slate-200 bg-white p-3 md:col-span-2">
+            <p class="mb-2 text-sm font-semibold text-slate-900">
+                {{ agendamentos|length }} {{ 'agendamento' if agendamentos|length == 1 else 'agendamentos' }}
+            </p>
+            <div class="flex flex-wrap gap-2">
+                {% for ancora, titulo, reservas in periodos if reservas %}
+                <a href="#agenda-periodo-{{ ancora }}"
+                    class="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-blue-50 px-3 text-sm font-semibold text-blue-800 hover:bg-blue-100 focus-visible:outline-blue-700">
+                    {{ titulo }}
+                    <span class="rounded-full bg-white px-2 py-0.5 text-xs tabular-nums">{{ reservas|length }}</span>
+                </a>
+                {% endfor %}
+            </div>
+        </nav>
+        {% for ancora, titulo, reservas in periodos if reservas %}
+        <h2 id="agenda-periodo-{{ ancora }}" tabindex="-1"
+            class="mt-2 scroll-mt-24 text-sm font-semibold text-slate-900 md:col-span-2">{{ titulo }}</h2>
+        {% for agd in reservas %}
         {% set is_destaque = request.query_params.get('destaque') and request.query_params.get('destaque')|int == agd.id %}
-        <div id="agendamento-card-{{ agd.id }}" class="bg-white rounded-lg border {% if is_destaque %}border-yellow-400 bg-yellow-50{% else %}border-gray-200{% endif %} shadow-sm p-4 transition-all duration-300">
+        {% set info_grupo = grupos_mapa.get(agd.id) if exibir_familia|default(false) and grupos_mapa is defined and grupos_mapa is mapping else none %}
+        <div id="agendamento-card-{{ agd.id }}" class="flex min-w-0 flex-col rounded-2xl border {% if is_destaque %}border-yellow-400 bg-yellow-50{% else %}border-slate-200 bg-white{% endif %} p-3 shadow-sm transition-all duration-300">
             
             <!-- Cabeçalho do Card: Horário e Status -->
-            <div class="flex justify-between items-start mb-3">
-                <div class="flex flex-col">
-                    <span class="text-2xl font-bold text-blue-900">{{ agd.hora_inicio_str or agd.hora.strftime('%H:%M') }}</span>
-                    <span class="text-xs text-blue-600 font-medium">até {{ agd.hora_fim_str or '–' }}</span>
+            <div class="mb-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <div class="flex flex-wrap items-baseline gap-x-1.5 tabular-nums">
+                    <span class="text-xl font-bold leading-tight text-slate-900">{{ agd.hora_inicio_str or agd.hora.strftime('%H:%M') }}</span>
+                    <span class="whitespace-nowrap text-sm font-medium text-slate-600">até {{ agd.hora_fim_str or '–' }}</span>
                 </div>
-                <div>
+                <div class="flex flex-wrap items-center justify-end gap-1.5">
+                    {% if info_grupo and info_grupo.total_grupo > 1 %}
+                    <span data-agenda-familia-badge class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-800">Família ({{ info_grupo.total_grupo }})</span>
+                    {% endif %}
                     {% if agd.pago %}
                     <span class="px-2 py-1 text-xs font-bold rounded-full bg-green-100 text-green-800 border border-green-200">Pago</span>
                     {% elif agd.is_confirmed %}
@@ -103,58 +180,65 @@
                 </div>
             </div>
 
-            <!-- Informações do Cliente -->
-            <div class="mb-3 pb-3 border-b border-gray-100">
-                <p class="font-bold text-gray-800 text-lg truncate">{{ agd.cliente.nome }}</p>
-                <p class="text-sm text-gray-500 flex items-center gap-1">
-                    <i class="fas fa-phone text-xs"></i> {{ agd.cliente.telefone_formatado }}
-                </p>
-            </div>
-
-            <!-- Detalhes do Serviço -->
-            <div class="mb-4 space-y-1">
-                <p class="text-sm text-gray-600 flex items-center gap-2">
-                    <i class="fas fa-user-tie text-blue-500 w-4"></i>
-                    <span class="font-medium">{{ agd.barbeiro.nome }}</span>
-                </p>
-                <p class="text-sm text-gray-600 flex items-start gap-2">
-                    <i class="fas fa-cut text-blue-500 w-4 mt-0.5"></i>
-                    <span class="flex-1">
-                        {% for servico in agd.servicos %}
-                            {{ servico.nome }}{% if not loop.last %}, {% endif %}
-                        {% endfor %}
-                    </span>
-                </p>
+            <!-- Cliente e detalhes do atendimento -->
+            <div class="grow">
+                <p class="break-words font-semibold leading-snug text-slate-900">{{ agd.cliente.nome }}</p>
+                {% if info_grupo and info_grupo.eh_dependente %}
+                <p data-agenda-atendido class="mt-0.5 break-words text-xs font-semibold text-indigo-800">Atendido: {{ info_grupo.nome_atendido }}</p>
+                {% endif %}
+                <div class="mt-1 flex flex-wrap items-start gap-x-3 gap-y-1 text-sm leading-snug text-slate-600">
+                    <p class="flex max-w-full items-baseline gap-1.5">
+                        <i class="fas fa-phone w-4 shrink-0 text-center text-xs" aria-hidden="true"></i>
+                        <span class="min-w-0 break-words">{{ agd.cliente.telefone_formatado }}</span>
+                    </p>
+                    <p class="flex max-w-full items-baseline gap-1.5">
+                        <i class="fas fa-user-tie w-4 shrink-0 text-center text-xs" aria-hidden="true"></i>
+                        <span class="min-w-0 break-words font-medium">{{ agd.barbeiro.nome }}</span>
+                    </p>
+                    <p class="flex max-w-full items-baseline gap-1.5">
+                        <i class="fas fa-cut w-4 shrink-0 text-center text-xs" aria-hidden="true"></i>
+                        <span class="min-w-0 break-words">
+                            {% for servico in agd.servicos %}
+                                {{ servico.nome }}{% if not loop.last %}, {% endif %}
+                            {% endfor %}
+                        </span>
+                    </p>
+                </div>
             </div>
 
             <!-- Botões de Ação -->
-            <div class="flex gap-2 pt-2">
+            <div class="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-200 pt-2">
                 {% if not agd.pago %}
-                <a href="/confirmar-pagamento/{{ agd.id }}" class="flex-1 bg-green-50 text-green-700 border border-green-200 py-2.5 rounded-lg text-center text-sm font-bold hover:bg-green-100 transition flex items-center justify-center gap-1">
-                    <i class="fas fa-dollar-sign"></i> Pagar
+                <a href="/confirmar-pagamento/{{ agd.id }}{{ sufixo_retorno }}" class="inline-flex min-h-[44px] flex-1 basis-16 items-center justify-center gap-1 rounded-lg bg-green-800 px-2 text-sm font-semibold text-white hover:bg-green-900 focus-visible:outline-green-800">
+                    <i class="fas fa-dollar-sign" aria-hidden="true"></i> Pagar
                 </a>
                 {% endif %}
-                <a href="/editar-agendamento/{{ agd.id }}" class="flex-1 bg-blue-50 text-blue-700 border border-blue-200 py-2.5 rounded-lg text-center text-sm font-bold hover:bg-blue-100 transition flex items-center justify-center gap-1">
-                    <i class="fas fa-edit"></i> Editar
+                {% if not agd.pago %}
+                <a href="/editar-agendamento/{{ agd.id }}{{ sufixo_retorno }}" class="inline-flex min-h-[44px] flex-1 basis-16 items-center justify-center gap-1 rounded-lg bg-blue-50 px-2 text-sm font-semibold text-blue-800 hover:bg-blue-100 focus-visible:outline-blue-700">
+                    <i class="fas fa-edit" aria-hidden="true"></i> Editar
                 </a>
-                <a href="/remover-agendamento/{{ agd.id }}" onclick="return confirm('Tem certeza que deseja excluir?')" class="flex-1 bg-red-50 text-red-700 border border-red-200 py-2.5 rounded-lg text-center text-sm font-bold hover:bg-red-100 transition flex items-center justify-center gap-1">
-                    <i class="fas fa-trash-alt"></i>
+                <a href="/remover-agendamento/{{ agd.id }}{{ sufixo_retorno }}" class="inline-flex min-h-[44px] flex-1 basis-16 items-center justify-center gap-1 rounded-lg px-2 text-sm font-medium text-red-700 hover:bg-red-50 focus-visible:outline-red-700">
+                    <i class="fas fa-trash-alt" aria-hidden="true"></i> Excluir
                 </a>
+                {% else %}
+                <span class="text-sm text-slate-600">Atendimento encerrado</span>
+                {% endif %}
             </div>
         </div>
         {% endfor %}
+        {% endfor %}
         {% else %}
-        <div class="text-center py-12">
-            <div class="w-20 h-20 bg-gray-100 rounded-full flex items-center justify-center mx-auto mb-4">
-                <i class="fas fa-calendar-times text-3xl text-gray-400"></i>
+        <div class="rounded-2xl border border-slate-200 bg-white px-4 py-8 text-center md:col-span-2">
+            <div class="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-blue-50 text-blue-700">
+                <i class="fas fa-calendar-times" aria-hidden="true"></i>
             </div>
-            <p class="text-gray-500 font-medium">Nenhum agendamento encontrado.</p>
+            <p class="font-medium text-slate-700">Nenhum agendamento encontrado para os filtros selecionados.</p>
         </div>
         {% endif %}
     </div>
 
     <!-- 💻 VERSÃO DESKTOP: Tabela -->
-    <div class="hidden md:block overflow-x-auto">
+    <div class="hidden overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm xl:block">
         <table class="min-w-full divide-y divide-gray-200">
             <thead class="bg-gray-50">
                 <tr>
@@ -177,6 +261,7 @@
                 {% for agd in agendamentos %}
                 {# ✅ Destaque visual para agendamento vindo da notificação #}
                 {% set is_destaque = request.query_params.get('destaque') and request.query_params.get('destaque')|int == agd.id %}
+                {% set info_grupo = grupos_mapa.get(agd.id) if exibir_familia|default(false) and grupos_mapa is defined and grupos_mapa is mapping else none %}
                 <tr class="hover:bg-gray-50 transition {% if is_destaque %}bg-yellow-50 border-l-4 border-yellow-400{% endif %}" {% if is_destaque %}id="agendamento-destaque"{% endif %}>
                     <!-- ✅ COLUNA HORÁRIO: Centralizado e sem data -->
                     <td class="px-6 py-4 whitespace-nowrap text-center">
@@ -192,11 +277,19 @@
                         </div>
                     </td>
 
-                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700">
-                        {{ agd.cliente.nome }}
-                        <div class="text-xs text-gray-500">{{ agd.cliente.telefone_formatado }}</div>
+                    <td class="break-words px-6 py-4 text-sm font-medium text-slate-900">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <span>{{ agd.cliente.nome }}</span>
+                            {% if info_grupo and info_grupo.total_grupo > 1 %}
+                            <span data-agenda-familia-badge class="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-800">Família ({{ info_grupo.total_grupo }})</span>
+                            {% endif %}
+                        </div>
+                        {% if info_grupo and info_grupo.eh_dependente %}
+                        <div data-agenda-atendido class="mt-0.5 text-xs font-semibold text-indigo-800">Atendido: {{ info_grupo.nome_atendido }}</div>
+                        {% endif %}
+                        <div class="text-xs font-normal text-slate-600">{{ agd.cliente.telefone_formatado }}</div>
                     </td>
-                    <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-700">{{ agd.barbeiro.nome }}</td>
+                    <td class="break-words px-6 py-4 text-sm text-slate-700">{{ agd.barbeiro.nome }}</td>
                     <td class="px-6 py-4 text-sm text-gray-600">
                         <ul class="list-disc list-inside">
                             {% for servico in agd.servicos %}<li>{{ servico.nome }}</li>{% endfor %}
@@ -216,24 +309,25 @@
                     </td>
                     <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
                         {% if not agd.pago %}
-                        <a href="/confirmar-pagamento/{{ agd.id }}"
-                            class="text-green-600 hover:text-green-900 font-bold mr-2">
-                            <i class="fas fa-dollar-sign"></i> Pagar
+                        <a href="/confirmar-pagamento/{{ agd.id }}{{ sufixo_retorno }}"
+                            class="inline-flex min-h-[44px] items-center gap-1 rounded-lg bg-green-800 px-3 font-semibold text-white hover:bg-green-900 focus-visible:outline-green-800">
+                            <i class="fas fa-dollar-sign" aria-hidden="true"></i> Pagar
+                        </a>
+
+                        <a href="/editar-agendamento/{{ agd.id }}{{ sufixo_retorno }}"
+                            class="inline-flex h-11 w-11 items-center justify-center rounded-lg text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-700"
+                            title="Editar" aria-label="Editar">
+                            <i class="fas fa-edit" aria-hidden="true"></i>
+                        </a>
+
+                        <a href="/remover-agendamento/{{ agd.id }}{{ sufixo_retorno }}"
+                            class="inline-flex h-11 w-11 items-center justify-center rounded-lg text-red-700 hover:bg-red-50 focus-visible:outline-red-700"
+                            title="Excluir" aria-label="Excluir">
+                            <i class="fas fa-trash-alt" aria-hidden="true"></i>
                         </a>
                         {% else %}
-                        <span class="text-gray-400 mr-2 text-xs"><i class="fas fa-check"></i> Pago</span>
+                        <span class="text-xs text-slate-600">Atendimento encerrado</span>
                         {% endif %}
-
-                        <a href="/editar-agendamento/{{ agd.id }}" class="text-blue-600 hover:text-blue-900 mr-2"
-                            title="Editar">
-                            <i class="fas fa-edit"></i>
-                        </a>
-
-                        <a href="/remover-agendamento/{{ agd.id }}"
-                            onclick="return confirm('Tem certeza que deseja excluir?')"
-                            class="text-red-600 hover:text-red-900" title="Excluir">
-                            <i class="fas fa-trash-alt"></i>
-                        </a>
                     </td>
                 </tr>
                 {% endfor %}
@@ -265,26 +359,28 @@
         }
     }
     
-    // ✅ Destacar agendamento vindo da notificação
+    // ✅ Destacar agendamento vindo da notificação (funciona em mobile/tablet e desktop)
     document.addEventListener('DOMContentLoaded', function() {
-        const destaque = document.getElementById('agendamento-destaque');
-        if (destaque) {
-            // Scroll até o agendamento destacado
-            destaque.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            
-            // Animação de pulse por 5 segundos
-            destaque.style.transition = 'background-color 0.5s';
+        const destaqueId = new URLSearchParams(window.location.search).get('destaque');
+        const cardMobile = destaqueId ? document.getElementById('agendamento-card-' + destaqueId) : null;
+        const linhaDesktop = document.getElementById('agendamento-destaque');
+        const alvo = (cardMobile && cardMobile.offsetParent !== null)
+            ? cardMobile
+            : ((linhaDesktop && linhaDesktop.offsetParent !== null) ? linhaDesktop : (cardMobile || linhaDesktop));
+        if (alvo) {
+            alvo.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            alvo.style.transition = 'background-color 0.5s';
             let count = 0;
             const interval = setInterval(() => {
                 if (count % 2 === 0) {
-                    destaque.style.backgroundColor = '#fef3c7'; // Amarelo claro
+                    alvo.style.backgroundColor = '#fef3c7';
                 } else {
-                    destaque.style.backgroundColor = '#fef9c3'; // Amarelo muito claro
+                    alvo.style.backgroundColor = '#fef9c3';
                 }
                 count++;
                 if (count >= 10) {
                     clearInterval(interval);
-                    destaque.style.backgroundColor = '#fefce8'; // Amarelo permanente
+                    alvo.style.backgroundColor = '#fefce8';
                 }
             }, 500);
         }

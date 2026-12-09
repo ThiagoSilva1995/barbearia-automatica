@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from datetime import date, time
 from typing import List, Optional
 
@@ -39,5 +39,4 @@ class AgendamentoResponse(AgendamentoBase):
     barbeiro: Optional[dict] = Field(None, description="Dados do barbeiro (se carregado)")
     servicos: Optional[List[dict]] = Field(None, description="Lista de serviços (se carregado)")
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

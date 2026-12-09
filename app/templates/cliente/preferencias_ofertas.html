@@ -1,0 +1,131 @@
+{% set estados_rotulo = {
+    'nao_autorizado': 'Não autorizado',
+    'pendente_verificacao': 'Aguardando confirmação',
+    'ativo': 'Autorizado',
+    'revogado': 'Descadastrado',
+    'telefone_invalido': 'Telefone inválido',
+} %}
+{% set estados_descricao = {
+    'nao_autorizado': 'Você ainda não autorizou o recebimento de avisos de promoções pelo WhatsApp.',
+    'pendente_verificacao': 'Enviamos um código para o seu WhatsApp. Confirme os 6 dígitos abaixo para ativar.',
+    'ativo': 'Seu WhatsApp está confirmado para receber avisos de promoções.',
+    'revogado': 'Você optou por não receber avisos promocionais pelo WhatsApp.',
+    'telefone_invalido': 'Seu cadastro precisa de um telefone válido com DDD antes de ativar os avisos.',
+} %}
+{% set classe_badge = 'badge-' ~ estado if estado in estados_rotulo else 'badge-nao_autorizado' %}
+<!doctype html>
+<html lang="pt-BR">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Preferências de ofertas — Barbearia do Thales</title>
+    <link rel="stylesheet" href="/static/css/ofertas_cliente.css">
+</head>
+<body>
+    <header class="topo">
+        <div class="topo-inner">
+            <div>
+                <p class="marca">Barbearia do Thales</p>
+                <p class="submarca">Área do cliente</p>
+            </div>
+            <a href="/cliente" class="link-voltar">Voltar</a>
+        </div>
+    </header>
+
+    <main class="conteudo">
+        <div class="cabecalho-pagina">
+            <h1>Preferências de ofertas</h1>
+            <p>Escolha se deseja receber avisos de promoções pelo WhatsApp. Seus agendamentos e lembretes do atendimento não mudam.</p>
+        </div>
+
+        {% if msg_sucesso|default(none) %}
+        <div class="alerta alerta-sucesso" role="status"{% if msg_codigo|default(none) %} data-msg-codigo="{{ msg_codigo }}"{% endif %}>
+            {{ msg_sucesso }}
+        </div>
+        {% endif %}
+
+        {% if erro|default(none) %}
+        <div class="alerta alerta-erro" role="alert"{% if codigo_erro|default(none) %} data-erro-codigo="{{ codigo_erro }}"{% endif %}>
+            {{ erro }}
+        </div>
+        {% endif %}
+
+        <section class="card" aria-labelledby="titulo-status-ofertas">
+            <div class="status-linha">
+                <h2 id="titulo-status-ofertas" class="status-rotulo">Situação atual</h2>
+                <span class="badge {{ classe_badge }}" data-preferencia-estado="{{ estado }}">
+                    {{ estados_rotulo.get(estado, estado) }}
+                </span>
+            </div>
+            <p class="texto-apoio">{{ estados_descricao.get(estado, 'Confira abaixo o estado das suas preferências de ofertas.') }}</p>
+            <p class="telefone-info">
+                {% if telefone_mascarado %}
+                Telefone cadastrado: <strong data-preferencia-telefone>{{ telefone_mascarado }}</strong>
+                {% else %}
+                Telefone cadastrado não informado ou fora do formato válido com DDD.
+                {% endif %}
+            </p>
+        </section>
+
+        {% if desafio_id|default(none) %}
+        <section class="card card-destaque" aria-labelledby="titulo-confirmar-codigo" data-secao-confirmar-codigo>
+            <h2 id="titulo-confirmar-codigo">Confirmar código de 6 dígitos</h2>
+            <p class="texto-apoio">Digite o código enviado para o seu WhatsApp cadastrado. O código vale por 5 minutos.</p>
+            <form action="/cliente/preferencias/ofertas/confirmar-posse" method="post" class="form-stack">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="desafio_id" value="{{ desafio_id }}">
+                <label for="ofertas-codigo" class="campo-rotulo">Código de verificação</label>
+                <input id="ofertas-codigo" name="codigo" type="text" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" placeholder="000000" required class="input-codigo"{% if codigo_erro|default(none) == 'codigo_incorreto' %} aria-invalid="true"{% endif %}>
+                <button type="submit" class="btn btn-primario">Confirmar código</button>
+            </form>
+        </section>
+        {% endif %}
+
+        {% if estado != 'ativo' %}
+        <section class="card" aria-labelledby="titulo-solicitar-codigo" data-secao-solicitar-codigo>
+            <h2 id="titulo-solicitar-codigo">{{ 'Solicitar novo código' if desafio_id|default(none) else 'Autorizar avisos de promoções' }}</h2>
+            {% if verificacao_disponivel %}
+            <form action="/cliente/preferencias/ofertas/verificar-posse" method="post" class="form-stack">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="ofertas_texto_versao" value="{{ texto_versao }}">
+                <label class="aceite-box">
+                    <input type="checkbox" name="ofertas_aceite" value="1" required>
+                    <span>{{ texto_aceite }}</span>
+                </label>
+                <button type="submit" class="btn {{ 'btn-secundario' if desafio_id|default(none) else 'btn-primario' }}">
+                    {{ 'Solicitar novo código' if desafio_id|default(none) else 'Solicitar código' }}
+                </button>
+            </form>
+            <p class="texto-apoio">A ativação só é concluída após a confirmação do código de 6 dígitos no seu WhatsApp.</p>
+            {% elif estado == 'telefone_invalido' %}
+            <div class="alerta alerta-aviso" role="status">
+                Não é possível enviar o código porque o telefone do cadastro está incompleto ou inválido. Atualize seu telefone com DDD na barbearia para continuar.
+            </div>
+            {% else %}
+            <div class="alerta alerta-aviso" role="status">
+                A verificação de ofertas está temporariamente indisponível. Tente novamente mais tarde.
+            </div>
+            {% endif %}
+        </section>
+        {% endif %}
+
+        <section class="card card-revogar" aria-labelledby="titulo-revogar-ofertas" data-secao-revogar>
+            <h2 id="titulo-revogar-ofertas">{{ 'Cancelar avisos de promoções' if estado == 'ativo' else 'Recusar avisos de promoções' }}</h2>
+            <p class="texto-apoio">Você pode optar por não receber avisos promocionais quando quiser. Seus agendamentos continuam normais.</p>
+            <form action="/cliente/preferencias/ofertas" method="post">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="acao" value="revogar">
+                <button type="submit" class="btn btn-revogar">Não receber ofertas</button>
+            </form>
+        </section>
+
+        <p class="voltar-wrap">
+            <a href="/cliente" class="link-voltar">Voltar para a área do cliente</a>
+        </p>
+    </main>
+
+    <footer class="rodape">
+        <p>&copy; 2026 Barbearia do Thales</p>
+    </footer>
+</body>
+</html>

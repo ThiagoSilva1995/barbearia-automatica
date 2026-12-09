@@ -3,100 +3,176 @@
 {% block title %}Confirmar Pagamento - Gestão de Barbearia{% endblock %}
 
 {% block content %}
-<div class="max-w-5xl mx-auto">
-    <div class="mb-6 flex justify-between items-center">
-        <h1 class="text-3xl font-bold text-gray-800">💰 Confirmar Pagamento</h1>
-        <a href="/agendamentos" class="text-gray-600 hover:text-gray-900 underline">Voltar à Agenda</a>
+{% set resumo_promocoes_ativo = exibir_promocoes_pagamento|default(false) %}
+<div class="mx-auto max-w-5xl">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 sm:mb-5">
+        <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Confirmar pagamento</h1>
+        <a href="{{ url_retorno|default('/agendamentos', true) }}" class="inline-flex min-h-[44px] items-center gap-2 rounded-lg text-sm font-medium text-slate-700 hover:text-blue-800 hover:underline focus-visible:outline-blue-700">
+            <i class="fas fa-arrow-left" aria-hidden="true"></i> Voltar à agenda
+        </a>
     </div>
 
     <!-- Card do Cliente -->
-    <div class="bg-white p-6 rounded-lg shadow-md mb-6 border-l-4 border-blue-500">
-        <div class="flex justify-between items-start">
-            <div>
-                <h2 class="text-xl font-bold text-gray-800">{{ agendamento.cliente.nome }}</h2>
-                <p class="text-gray-600">{{ agendamento.cliente.telefone_formatado }}</p>
-            </div>
-            <div class="text-right">
-                <p class="text-sm text-gray-500">Agendamento</p>
-                <p class="font-bold text-gray-800">{{ agendamento.data.strftime('%d/%m/%Y') }} às {{
-                    agendamento.hora.strftime('%H:%M') }}</p>
-                <p class="text-sm text-gray-500">Barbeiro: {{ agendamento.barbeiro.nome }}</p>
-            </div>
+    <div class="mb-4 grid gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2">
+        <div class="min-w-0">
+            <h2 class="break-words text-lg font-semibold leading-snug text-slate-900">{{ agendamento.cliente.nome }}</h2>
+            <p class="text-sm text-slate-600">{{ agendamento.cliente.telefone_formatado }}</p>
+        </div>
+        <div class="min-w-0 sm:text-right">
+            <p class="font-semibold tabular-nums text-slate-900">{{ agendamento.data.strftime('%d/%m/%Y') }} às {{
+                agendamento.hora.strftime('%H:%M') }}</p>
+            <p class="break-words text-sm text-slate-600">Barbeiro: {{ agendamento.barbeiro.nome }}</p>
         </div>
     </div>
 
+    {% set erro_pagamento = request.query_params.get('erro') %}
+    {% if erro_pagamento %}
+    <div role="alert" class="mb-4 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 p-4 text-red-900">
+        <i class="fas fa-exclamation-circle mt-0.5 shrink-0" aria-hidden="true"></i>
+        <div class="min-w-0">
+            <p class="text-sm font-semibold">Pagamento não confirmado</p>
+            <p class="mt-1 break-words text-sm">{{ erro_pagamento|e }}</p>
+        </div>
+    </div>
+    {% endif %}
+
     <form action="/confirmar-pagamento/{{ agendamento.id }}" method="POST"
-        class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        class="grid grid-cols-1 gap-4 md:grid-cols-2">
+        {% if retorno_data %}
+        <input type="hidden" name="retorno_data" value="{{ retorno_data }}">
+        {% endif %}
+        {% if retorno_barbeiro %}
+        <input type="hidden" name="retorno_barbeiro" value="{{ retorno_barbeiro }}">
+        {% endif %}
 
         <!-- Coluna 1: Serviços Realizados -->
-        <div class="bg-white p-6 rounded-lg shadow-md">
-            <h3 class="text-lg font-bold text-gray-800 mb-4 border-b pb-2">✂️ Serviços Realizados</h3>
-            <p class="text-xs text-gray-500 mb-4">Selecione os cortes/serviços efetivamente feitos.</p>
+        <div class="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="text-lg font-semibold text-slate-900">Serviços realizados</h2>
+            <p class="mb-3 text-sm text-slate-600">Selecione os serviços que foram feitos.</p>
 
-            <div class="space-y-2 max-h-64 overflow-y-auto pr-2">
+            <div class="max-h-64 space-y-2 overflow-y-auto p-1">
                 {% for servico in servicos %}
                 <label
-                    class="flex items-center justify-between p-3 border rounded hover:bg-blue-50 cursor-pointer transition {% if servico in agendamento.servicos %}bg-blue-50 border-blue-300{% endif %}">
-                    <div class="flex items-center gap-3">
+                    class="flex min-h-[48px] cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 hover:border-blue-400 has-[:checked]:border-blue-500 has-[:checked]:bg-blue-50">
+                    <div class="flex min-w-0 items-center gap-2.5">
                         <input type="checkbox" name="servico" value="{{ servico.id }}"
-                            class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500 servico-check"
+                            class="h-5 w-5 shrink-0 cursor-pointer accent-blue-700 focus-visible:outline-blue-700 servico-check"
                             data-preco="{{ servico.preco }}" {% if servico in agendamento.servicos %}checked{% endif %}>
-                        <span class="font-medium text-gray-700">{{ servico.nome }}</span>
+                        <span class="min-w-0 break-words text-sm font-medium text-slate-800">{{ servico.nome }}</span>
                     </div>
-                    <span class="text-gray-600 font-mono">R$ {{ servico.preco }}</span>
+                    <span class="shrink-0 whitespace-nowrap text-sm font-semibold tabular-nums text-slate-900">R$ {{ '%.2f'|format(servico.preco)|replace('.', ',') }}</span>
                 </label>
+                {% else %}
+                <p class="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">Nenhum serviço disponível.</p>
                 {% endfor %}
             </div>
         </div>
 
         <!-- Coluna 2: Produtos Utilizados -->
-        <div class="bg-white p-6 rounded-lg shadow-md">
-            <h3 class="text-lg font-bold text-gray-800 mb-4 border-b pb-2">🧴 Produtos Utilizados (Baixa Estoque)</h3>
-            <p class="text-xs text-gray-500 mb-4">Informe a quantidade usada de cada produto.</p>
+        <div class="min-w-0 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+            <h2 class="text-lg font-semibold text-slate-900">Produtos utilizados</h2>
+            <p class="mb-3 text-sm text-slate-600">Ao confirmar, as quantidades informadas serão baixadas do estoque.</p>
 
-            <div class="space-y-3 max-h-64 overflow-y-auto pr-2">
+            <div class="max-h-64 space-y-2 overflow-y-auto p-1">
                 {% for produto in produtos %}
-                <div class="flex items-center justify-between p-3 border rounded hover:bg-green-50 transition">
-                    <div class="flex-1">
-                        <div class="font-medium text-gray-700">{{ produto.nome }}</div>
-                        <div class="text-xs text-gray-500">Estoque: {{ produto.estoque }} | Unit: R$ {{ produto.preco }}
-                        </div>
+                <div class="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3 focus-within:border-blue-500">
+                    <div class="min-w-0">
+                        <p class="break-words text-sm font-medium text-slate-900">{{ produto.nome }}</p>
+                        <p class="text-sm font-semibold tabular-nums text-slate-800">R$ {{ '%.2f'|format(produto.preco)|replace('.', ',') }} <span class="font-normal">por unidade</span></p>
+                        <p class="text-xs text-slate-600">Estoque: {{ produto.estoque }}</p>
                     </div>
-                    <div class="flex items-center gap-2">
+                    <div class="w-20 shrink-0">
                         <input type="hidden" name="produto_id" value="{{ produto.id }}">
-                        <input type="number" name="quantidade" min="0" max="{{ produto.estoque }}" value="0"
-                            class="w-16 p-1 border rounded text-center focus:ring-green-500 focus:border-green-500 produto-qtd"
+                        <label for="pagamento-quantidade-{{ produto.id }}" class="mb-1 block text-xs font-semibold text-slate-700">
+                            Qtd.<span class="sr-only"> de {{ produto.nome }}</span>
+                        </label>
+                        <input type="number" id="pagamento-quantidade-{{ produto.id }}" name="quantidade" min="0" max="{{ produto.estoque }}" value="0"
+                            class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-2 text-center text-base tabular-nums text-slate-900 focus:border-blue-700 focus:outline-blue-700 produto-qtd"
                             data-preco="{{ produto.preco }}">
                     </div>
                 </div>
+                {% else %}
+                <p class="rounded-xl bg-slate-50 p-3 text-sm text-slate-600">Nenhum produto em estoque.</p>
                 {% endfor %}
             </div>
         </div>
 
         <!-- Rodapé: Totais e Botão -->
-        <div class="md:col-span-2 bg-gray-800 text-white p-6 rounded-lg shadow-lg mt-4">
-            <div class="flex flex-col md:flex-row justify-between items-center gap-4">
-
-                <div class="text-center md:text-left space-y-1">
-                    <p class="text-sm text-gray-400">Total Serviços: <span id="total-servicos"
-                            class="font-bold text-white">R$ 0.00</span></p>
-                    <p class="text-sm text-gray-400">Total Produtos: <span id="total-produtos"
-                            class="font-bold text-white">R$ 0.00</span></p>
-                </div>
-
-                <div class="text-3xl font-bold">
-                    TOTAL FINAL: <span id="total-geral" class="text-green-400">R$ 0.00</span>
-                </div>
-
-                <button type="submit"
-                    class="bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-8 rounded-lg shadow-lg transform hover:scale-105 transition duration-200">
-                    ✅ CONFIRMAR PAGAMENTO
-                </button>
+        <div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm md:col-span-2"{% if resumo_promocoes_ativo %} data-promocoes-pagamento="{{ agendamento.id }}"{% endif %}>
+            <h2 class="mb-3 text-lg font-semibold text-slate-900">Resumo do pagamento</h2>
+            {% if resumo_promocoes_ativo %}
+            <p data-pagamento-status role="status" aria-atomic="true" tabindex="-1"
+                class="mb-3 rounded-lg bg-slate-50 px-3 py-2 text-sm text-slate-800 focus-visible:outline-blue-700">
+                Aguardando os valores do pagamento.
+            </p>
+            <button type="button" data-pagamento-repetir hidden
+                class="mb-3 min-h-[44px] rounded-lg border border-slate-300 px-3 text-sm font-semibold text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-700">
+                Atualizar valores
+            </button>
+            <a href="/login" data-pagamento-entrar hidden
+                class="mb-3 min-h-[44px] px-2 py-3 text-sm font-semibold text-blue-800 underline focus-visible:outline-blue-700">
+                Entrar novamente
+            </a>
+            <div data-pagamento-garantia hidden class="mb-3 rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+                <p class="font-semibold">Oferta garantida</p>
+                <p data-pagamento-oferta class="break-words"></p>
+                <p data-pagamento-situacao-garantia class="mt-1"></p>
             </div>
+            {% endif %}
+            <dl class="space-y-2 tabular-nums"{% if resumo_promocoes_ativo %} data-pagamento-valores aria-busy="false"{% endif %}>
+                <div class="flex justify-between gap-3 text-sm">
+                    <dt class="text-slate-600">Serviços</dt>
+                    <dd id="total-servicos" class="text-right font-semibold text-slate-900">{{ '—' if resumo_promocoes_ativo else 'R$ 0,00' }}</dd>
+                </div>
+                <div class="flex justify-between gap-3 text-sm">
+                    <dt class="text-slate-600">Produtos</dt>
+                    <dd id="total-produtos" class="text-right font-semibold text-slate-900">{{ '—' if resumo_promocoes_ativo else 'R$ 0,00' }}</dd>
+                </div>
+                {% if resumo_promocoes_ativo %}
+                <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 border-t border-slate-200 pt-2 text-sm">
+                    <dt class="text-slate-600">Subtotal bruto</dt>
+                    <dd data-pagamento-subtotal class="font-semibold text-slate-900">—</dd>
+                </div>
+                <div class="flex flex-wrap justify-between gap-x-3 gap-y-1 text-sm">
+                    <dt class="text-emerald-800">Desconto</dt>
+                    <dd data-pagamento-desconto class="font-semibold text-emerald-800">—</dd>
+                </div>
+                {% endif %}
+                <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-slate-200 pt-3">
+                    <dt class="font-semibold text-slate-900">{{ 'Total líquido' if resumo_promocoes_ativo else 'Valor total' }}</dt>
+                    <dd id="total-geral" class="text-2xl font-bold leading-tight text-green-800 sm:text-3xl">{{ '—' if resumo_promocoes_ativo else 'R$ 0,00' }}</dd>
+                </div>
+            </dl>
+            {% if resumo_promocoes_ativo and request.session.get('is_logged') is sameas true and request.session.get('user_role') in ['admin', 'super_admin'] %}
+            <fieldset data-pagamento-retirada hidden class="mt-4 rounded-lg border border-slate-200 p-3">
+                <legend class="sr-only">Retirada da garantia</legend>
+                <label for="pagamento-retirar-garantia" class="flex min-h-[44px] cursor-pointer items-center gap-2 text-sm font-semibold text-slate-900">
+                    <input type="checkbox" id="pagamento-retirar-garantia" class="h-5 w-5 shrink-0 accent-blue-700 focus-visible:outline-blue-700">
+                    Retirar garantia
+                </label>
+                <div data-pagamento-motivo hidden>
+                    <label for="pagamento-motivo-retirada" class="mb-1 block text-sm font-semibold text-slate-900">Motivo da retirada</label>
+                    <textarea id="pagamento-motivo-retirada" rows="2" aria-describedby="pagamento-motivo-ajuda"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 px-3 py-2 text-base text-slate-900 focus-visible:outline-blue-700"></textarea>
+                    <p id="pagamento-motivo-ajuda" class="mt-1 text-sm text-slate-600">Informe o motivo da retirada, com até 500 caracteres.</p>
+                </div>
+            </fieldset>
+            {% endif %}
+            {% if resumo_promocoes_ativo %}
+            <button type="button" data-pagamento-aceitar hidden
+                class="mt-4 min-h-[48px] rounded-xl border border-blue-700 px-4 py-2 text-sm font-semibold text-blue-800 hover:bg-blue-50 focus-visible:outline-blue-700">
+                Aceitar valores
+            </button>
+            {% endif %}
+            <button type="submit"{% if resumo_promocoes_ativo %} disabled{% endif %}
+                class="mt-4 flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-green-800 px-4 py-2 text-base font-semibold text-white hover:bg-green-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-800{% if resumo_promocoes_ativo %} disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-700{% endif %} sm:ml-auto sm:w-auto">
+                <i class="fas fa-check" aria-hidden="true"></i> Confirmar pagamento
+            </button>
         </div>
     </form>
 </div>
 
+{% if not resumo_promocoes_ativo %}
 <!-- Script de Cálculo em Tempo Real -->
 <script>
     function formatMoney(value) {
@@ -134,4 +210,7 @@
     // Calcular ao carregar a página (para pegar os valores iniciais)
     calculateTotal();
 </script>
+{% else %}
+<script type="module" src="/static/js/promocoes_pagamento.js"></script>
+{% endif %}
 {% endblock %}

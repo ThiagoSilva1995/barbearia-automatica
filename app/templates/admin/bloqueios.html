@@ -2,170 +2,188 @@
 {% block title %}Gestão de Bloqueios{% endblock %}
 
 {% block content %}
-<div class="max-w-4xl mx-auto space-y-6">
-    
-    <!-- Cabeçalho -->
-    <div class="flex justify-between items-center">
-        <h1 class="text-2xl font-bold text-gray-800">📅 Gestão de Feriados e Bloqueios</h1>
-        <a href="/admin/configuracoes" class="text-sm text-blue-600 hover:underline">← Voltar para Configurações</a>
+{% set volta_configuracoes = request.session.get('user_role') == 'admin' %}
+{% set tipos_bloqueio = {
+    'FECHADO': 'Fechado o dia todo',
+    'SO_MANHA': 'Só de manhã',
+    'SO_TARDE': 'Só à tarde',
+    'PERSONALIZADO': 'Horários personalizados'
+} %}
+<div class="mx-auto max-w-5xl space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <h1 class="text-2xl font-bold leading-tight text-slate-900 sm:text-3xl">Feriados e bloqueios</h1>
+        <a href="{{ '/admin/configuracoes' if volta_configuracoes else '/home' }}" class="inline-flex min-h-[44px] items-center gap-2 rounded-lg text-sm font-medium text-slate-700 hover:text-blue-800 hover:underline focus-visible:outline-blue-700">
+            <i class="fas fa-arrow-left" aria-hidden="true"></i> {{ 'Voltar às configurações' if volta_configuracoes else 'Voltar ao início' }}
+        </a>
     </div>
 
-    <!-- Formulário de Adição -->
-    <div class="bg-white p-6 rounded-xl shadow-lg border border-gray-100">
-        <h2 class="text-lg font-semibold mb-4 flex items-center gap-2">
-            <i class="fas fa-plus-circle text-blue-600"></i> Adicionar Novo Bloqueio
-        </h2>
-        
-        <form action="/admin/bloqueios/adicionar" method="POST" class="space-y-4">
-            
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <!-- Data -->
-                <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-1">Data do Bloqueio</label>
-                    <input type="date" name="data" required 
-                        class="w-full rounded-lg border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500">
-                </div>
+    {% if request.query_params.get('erro') %}
+    <div role="alert" class="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-900">
+        {{ request.query_params.get('erro')|e }}
+    </div>
+    {% endif %}
+    {% if request.query_params.get('msg') in ['sucesso', 'removido'] %}
+    <div role="status" class="rounded-xl border border-green-200 bg-green-50 p-3 text-sm text-green-900">
+        {{ 'Bloqueio salvo.' if request.query_params.get('msg') == 'sucesso' else 'Bloqueio removido.' }}
+    </div>
+    {% endif %}
 
-                <!-- Tipo -->
-                <div>
-                    <label class="block text-sm font-medium text-gray-700 mb-1">Tipo de Funcionamento</label>
-                    <select name="tipo" id="tipo-bloqueio" onchange="toggleHorarios()" 
-                        class="w-full rounded-lg border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500">
-                        <option value="FECHADO">🔴 Fechado o dia todo</option>
-                        <option value="SO_MANHA">☀️ Só Manhã (Usa padrão)</option>
-                        <option value="SO_TARDE">🌙 Só Tarde (Usa padrão)</option>
-                        <option value="PERSONALIZADO">⚙️ Horários Personalizados</option>
+    {% if bloqueio_confirmar %}
+    <section aria-labelledby="confirmar-remocao-bloqueio" class="space-y-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 sm:p-5">
+        <h2 id="confirmar-remocao-bloqueio" class="text-lg font-semibold text-amber-950">Remover este bloqueio?</h2>
+        <p class="text-sm text-amber-900">
+            <strong class="tabular-nums">{{ bloqueio_confirmar.data.strftime('%d/%m/%Y') }}</strong>
+            · {{ tipos_bloqueio.get(bloqueio_confirmar.tipo, bloqueio_confirmar.tipo) }}
+        </p>
+        {% if bloqueio_confirmar.motivo %}
+        <p class="break-words text-sm text-amber-900">{{ bloqueio_confirmar.motivo }}</p>
+        {% endif %}
+        <form action="/admin/bloqueios/remover/{{ bloqueio_confirmar.id }}" method="POST" class="grid gap-2 sm:flex">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit"
+                class="min-h-[44px] rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800 focus-visible:outline-red-700">Confirmar remoção</button>
+            <a href="/admin/bloqueios"
+                class="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-amber-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-amber-100 focus-visible:outline-blue-700">Cancelar</a>
+        </form>
+    </section>
+    {% endif %}
+
+    <section class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <h2 class="mb-4 text-lg font-semibold text-slate-900">Novo bloqueio</h2>
+        <form action="/admin/bloqueios/adicionar" method="POST" class="space-y-4">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+            <div class="grid gap-4 sm:grid-cols-2">
+                <div class="min-w-0">
+                    <label for="bloqueio-data" class="mb-2 block text-sm font-semibold text-slate-900">Data do bloqueio</label>
+                    <input type="date" id="bloqueio-data" name="data" required
+                        class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                </div>
+                <div class="min-w-0">
+                    <label for="tipo-bloqueio" class="mb-2 block text-sm font-semibold text-slate-900">Tipo de funcionamento</label>
+                    <select name="tipo" id="tipo-bloqueio" onchange="toggleHorarios()"
+                        class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+                        {% for codigo, rotulo in tipos_bloqueio.items() %}
+                        <option value="{{ codigo }}">{{ rotulo }}</option>
+                        {% endfor %}
                     </select>
                 </div>
             </div>
 
-            <!-- Campos de Horário Personalizado (Ocultos por padrão) -->
-            <div id="campos-personalizados" class="hidden bg-blue-50 p-4 rounded-lg border border-blue-100 space-y-4">
-                <p class="text-xs text-blue-600 font-bold uppercase tracking-wide">Defina os horários específicos para este dia:</p>
-                
-                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <!-- Turno da Manhã -->
-                    <div class="space-y-2">
-                        <span class="text-sm font-semibold text-gray-600">☀️ Turno da Manhã</span>
-                        <div class="flex gap-2">
-                            <div class="w-1/2">
-                                <label class="text-xs text-gray-500">Início</label>
-                                <input type="time" name="inicio_m" class="w-full rounded-md border-gray-300 shadow-sm text-sm">
+            <div id="campos-personalizados" class="hidden space-y-3 rounded-xl border border-blue-200 bg-blue-50 p-3 sm:p-4">
+                <p class="text-sm text-blue-900">Preencha o início e o fim de pelo menos um turno. Deixe vazio o turno sem expediente.</p>
+                <div class="grid gap-3 md:grid-cols-2">
+                    {% for turno, inicio, fim in [('Manhã', 'inicio_m', 'fim_m'), ('Tarde', 'inicio_t', 'fim_t')] %}
+                    <fieldset class="min-w-0 rounded-xl border border-blue-200 bg-white p-3">
+                        <legend class="px-1 text-sm font-semibold text-slate-900">{{ turno }}</legend>
+                        <div class="grid gap-3 min-[400px]:grid-cols-2">
+                            <div class="min-w-0">
+                                <label for="bloqueio-{{ inicio }}" class="mb-2 block text-sm font-medium text-slate-800">Início</label>
+                                <input type="time" id="bloqueio-{{ inicio }}" name="{{ inicio }}"
+                                    class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                             </div>
-                            <div class="w-1/2">
-                                <label class="text-xs text-gray-500">Fim</label>
-                                <input type="time" name="fim_m" class="w-full rounded-md border-gray-300 shadow-sm text-sm">
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Turno da Tarde -->
-                    <div class="space-y-2">
-                        <span class="text-sm font-semibold text-gray-600">🌙 Turno da Tarde</span>
-                        <div class="flex gap-2">
-                            <div class="w-1/2">
-                                <label class="text-xs text-gray-500">Início</label>
-                                <input type="time" name="inicio_t" class="w-full rounded-md border-gray-300 shadow-sm text-sm">
-                            </div>
-                            <div class="w-1/2">
-                                <label class="text-xs text-gray-500">Fim</label>
-                                <input type="time" name="fim_t" class="w-full rounded-md border-gray-300 shadow-sm text-sm">
+                            <div class="min-w-0">
+                                <label for="bloqueio-{{ fim }}" class="mb-2 block text-sm font-medium text-slate-800">Fim</label>
+                                <input type="time" id="bloqueio-{{ fim }}" name="{{ fim }}"
+                                    class="min-h-[44px] w-full min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
                             </div>
                         </div>
-                    </div>
-                </div>
-                <p class="text-xs text-gray-500 italic">* Deixe os campos vazios se não houver expediente naquele turno.</p>
-            </div>
-
-            <!-- Motivo -->
-            <div>
-                <label class="block text-sm font-medium text-gray-700 mb-1">Motivo / Observação (Opcional)</label>
-                <input type="text" name="motivo" placeholder="Ex: Recesso de Carnaval, Manutenção..." 
-                    class="w-full rounded-lg border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500">
-            </div>
-
-            <!-- Botão -->
-            <div class="pt-2">
-                <button type="submit" class="w-full md:w-auto bg-blue-600 text-white px-6 py-2 rounded-lg hover:bg-blue-700 transition shadow-md font-medium">
-                    Salvar Bloqueio
-                </button>
-            </div>
-        </form>
-    </div>
-
-    <!-- Lista de Bloqueios -->
-    <div class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden">
-        <div class="px-6 py-4 border-b border-gray-200 bg-gray-50">
-            <h3 class="font-semibold text-gray-700">Bloqueios Cadastrados</h3>
-        </div>
-        
-        {% if bloqueios %}
-        <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-gray-200">
-                <thead class="bg-gray-50">
-                    <tr>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Data</th>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Tipo</th>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Horários (Se Personalizado)</th>
-                        <th class="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase">Motivo</th>
-                        <th class="px-6 py-3 text-right text-xs font-medium text-gray-500 uppercase">Ações</th>
-                    </tr>
-                </thead>
-                <tbody class="bg-white divide-y divide-gray-200">
-                    {% for b in bloqueios %}
-                    <tr class="hover:bg-gray-50 transition">
-                        <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">{{ b.data.strftime('%d/%m/%Y') }}</td>
-                        <td class="px-6 py-4 whitespace-nowrap">
-                            <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full 
-                                {% if b.tipo == 'FECHADO' %}bg-red-100 text-red-800
-                                {% elif b.tipo == 'SO_MANHA' %}bg-yellow-100 text-yellow-800
-                                {% elif b.tipo == 'SO_TARDE' %}bg-purple-100 text-purple-800
-                                {% else %}bg-blue-100 text-blue-800{% endif %}">
-                                {{ b.tipo }}
-                            </span>
-                        </td>
-                        <td class="px-6 py-4 text-sm text-gray-500">
-                            {% if b.tipo == 'PERSONALIZADO' %}
-                                <div class="text-xs">
-                                    {% if b.horario_inicio_manha %}M: {{ b.horario_inicio_manha }} - {{ b.horario_fim_manha }}{% endif %}
-                                    {% if b.horario_inicio_tarde %}<br>T: {{ b.horario_inicio_tarde }} - {{ b.horario_fim_tarde }}{% endif %}
-                                </div>
-                            {% else %}
-                                -
-                            {% endif %}
-                        </td>
-                        <td class="px-6 py-4 text-sm text-gray-500">{{ b.motivo or '-' }}</td>
-                        <td class="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                            <a href="/admin/bloqueios/remover/{{ b.id }}" onclick="return confirm('Tem certeza que deseja remover este bloqueio?')" 
-                                class="text-red-600 hover:text-red-900 hover:underline">Excluir</a>
-                        </td>
-                    </tr>
+                    </fieldset>
                     {% endfor %}
-                </tbody>
-            </table>
+                </div>
+            </div>
+
+            <div>
+                <label for="bloqueio-motivo" class="mb-2 block text-sm font-semibold text-slate-900">Motivo <span class="font-normal text-slate-600">(opcional)</span></label>
+                <input type="text" id="bloqueio-motivo" name="motivo" placeholder="Ex: Recesso de Carnaval"
+                    class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-base text-slate-800 focus:border-blue-700 focus:outline-blue-700">
+            </div>
+
+            <button type="submit"
+                class="min-h-[48px] w-full rounded-xl bg-blue-700 px-4 py-2 text-base font-semibold text-white hover:bg-blue-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 sm:w-auto">
+                Salvar bloqueio
+            </button>
+        </form>
+    </section>
+
+    <section class="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <div class="border-b border-slate-200 px-4 py-3">
+            <h2 id="bloqueios-cadastrados-titulo" class="text-lg font-semibold text-slate-900">Bloqueios cadastrados</h2>
         </div>
-        {% else %}
-        <div class="p-6 text-center text-gray-500">Nenhum bloqueio cadastrado.</div>
-        {% endif %}
-    </div>
+        <table role="table" aria-labelledby="bloqueios-cadastrados-titulo" class="block w-full md:table">
+            <thead role="rowgroup" class="hidden bg-slate-50 md:table-header-group">
+                <tr role="row">
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Data</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Tipo</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Horários</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-left text-sm font-semibold text-slate-700">Motivo</th>
+                    <th role="columnheader" scope="col" class="px-4 py-3 text-right text-sm font-semibold text-slate-700">Ações</th>
+                </tr>
+            </thead>
+            <tbody role="rowgroup" class="grid gap-2 p-3 md:table-row-group md:divide-y md:divide-slate-200 md:p-0">
+                {% for b in bloqueios %}
+                <tr role="row" class="grid min-w-0 gap-1.5 rounded-xl border border-slate-200 p-3 md:table-row md:border-0 md:p-0 md:hover:bg-slate-50">
+                    <td role="cell" class="font-semibold tabular-nums text-slate-900 md:whitespace-nowrap md:px-4 md:py-3 md:text-sm">{{ b.data.strftime('%d/%m/%Y') }}</td>
+                    <td role="cell" class="md:px-4 md:py-3">
+                        <span class="inline-flex rounded-full px-2.5 py-1 text-xs font-semibold {% if b.tipo == 'FECHADO' %}bg-red-100 text-red-800{% else %}bg-blue-100 text-blue-800{% endif %}">
+                            {{ tipos_bloqueio.get(b.tipo, b.tipo) }}
+                        </span>
+                    </td>
+                    <td role="cell" class="{% if b.tipo != 'PERSONALIZADO' or not (b.horario_inicio_manha or b.horario_inicio_tarde) %}hidden md:table-cell {% endif %}space-y-1 text-sm tabular-nums text-slate-700 md:px-4 md:py-3">
+                        {% if b.tipo == 'PERSONALIZADO' and (b.horario_inicio_manha or b.horario_inicio_tarde) %}
+                            {% if b.horario_inicio_manha %}
+                            <p>Manhã <span class="whitespace-nowrap">{{ b.horario_inicio_manha }}–{{ b.horario_fim_manha or '—' }}</span></p>
+                            {% endif %}
+                            {% if b.horario_inicio_tarde %}
+                            <p>Tarde <span class="whitespace-nowrap">{{ b.horario_inicio_tarde }}–{{ b.horario_fim_tarde or '—' }}</span></p>
+                            {% endif %}
+                        {% else %}
+                            —
+                        {% endif %}
+                    </td>
+                    <td role="cell" class="{% if not b.motivo %}hidden md:table-cell {% endif %}text-sm text-slate-600 [overflow-wrap:anywhere] md:px-4 md:py-3">
+                        {% if b.motivo %}<span class="md:hidden">Motivo: </span>{{ b.motivo }}{% else %}—{% endif %}
+                    </td>
+                    <td role="cell" class="text-sm md:px-4 md:py-2 md:text-right">
+                        <a href="/admin/bloqueios/remover/{{ b.id }}"
+                            class="inline-flex min-h-[44px] items-center rounded-lg px-3 font-medium text-red-700 hover:bg-red-50 focus-visible:outline-red-700">Excluir</a>
+                    </td>
+                </tr>
+                {% else %}
+                <tr role="row" class="block md:table-row">
+                    <td role="cell" colspan="5" class="block px-4 py-8 text-center text-sm font-medium text-slate-600 md:table-cell">
+                        Nenhum bloqueio cadastrado.
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
 </div>
 
 <script>
 function toggleHorarios() {
-    const tipo = document.getElementById('tipo-bloqueio').value;
+    const personalizado = document.getElementById('tipo-bloqueio').value === 'PERSONALIZADO';
     const campos = document.getElementById('campos-personalizados');
-    
-    if (tipo === 'PERSONALIZADO') {
-        campos.classList.remove('hidden');
-        // Opcional: Tornar campos obrigatórios apenas se personalizado
-        document.querySelectorAll('#campos-personalizados input').forEach(i => i.required = true);
-    } else {
-        campos.classList.add('hidden');
-        document.querySelectorAll('#campos-personalizados input').forEach(i => i.required = false);
+    campos.classList.toggle('hidden', !personalizado);
+    const pares = [['inicio_m', 'fim_m'], ['inicio_t', 'fim_t']].map(nomes =>
+        nomes.map(nome => document.querySelector(`[name="${nome}"]`)));
+    pares.flat().forEach(input => {
+        input.required = false;
+        input.setCustomValidity('');
+    });
+    if (!personalizado) return;
+    pares.forEach(([inicio, fim]) => {
+        if (inicio.value || fim.value) inicio.required = fim.required = true;
+    });
+    if (!pares.some(([inicio, fim]) => inicio.value || fim.value)) {
+        pares[0][0].setCustomValidity('Informe ao menos um turno de funcionamento.');
     }
 }
 
-// Executa ao carregar para garantir estado correto
+document.querySelectorAll('#campos-personalizados input').forEach(input => {
+    input.addEventListener('input', toggleHorarios);
+});
 document.addEventListener('DOMContentLoaded', toggleHorarios);
 </script>
 {% endblock %}

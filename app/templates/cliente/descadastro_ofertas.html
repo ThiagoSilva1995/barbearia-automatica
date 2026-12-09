@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cancelar ofertas</title></head>
+<body><main><h1>Cancelar avisos promocionais</h1>
+{% if concluido %}<p>Solicitação processada. Ofertas pendentes serão canceladas quando aplicável. Mensagens já iniciadas podem chegar.</p>
+{% else %}<p>Confirme para não receber ofertas. Seus agendamentos e avisos do atendimento continuam disponíveis.</p>
+<form method="post" action=""><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit">Confirmar descadastro</button></form>{% endif %}
+</main></body></html>
