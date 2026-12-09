@@ -64,6 +64,7 @@ docs/
 docker-compose.yml
 Dockerfile
 .dockerignore
+docker/
 
 # Node modules (se houver)
 node_modules/

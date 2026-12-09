@@ -214,6 +214,8 @@ temp/
 # Inclui variantes como .env.production, .env.development e arquivo.env.local.
 .env.*
 *.env.*
+!.env.example
+!docker/init-databases.sql
 .envrc
 *.p12
 *.pfx
